@@ -266,6 +266,67 @@ def _build_require_token(db: SyncServerDB):
     return require_token
 
 
+def _handle_push_blob(db: SyncServerDB, vault_name: str):
+    clean_name = vault_name.strip().lower()
+    with db._get_conn() as conn:
+        has_v2 = conn.execute(
+            "SELECT 1 FROM vault_blobs_v2 WHERE vault_id = ? LIMIT 1",
+            (clean_name,),
+        ).fetchone()
+    if has_v2 is not None:
+        return jsonify({"error": "Vault has migrated to v2; v1 writes are refused."}), 409
+
+    blob_bytes = request.get_data()
+    if not blob_bytes:
+        return jsonify({"error": "Empty payload"}), 400
+
+    token_info = getattr(g, "token_info", {})
+    default_user = token_info.get("name", "")
+    token_id = token_info.get("id", "")
+
+    user_name = request.headers.get("X-Sinduk-User") or request.headers.get("X-Pacli-User") or default_user
+    result = db.save_blob(clean_name, blob_bytes, updated_by=user_name)
+    db.log_audit(token_id, clean_name, "push", request.remote_addr or "")
+
+    return jsonify(
+        {
+            "success": True,
+            "vault": clean_name,
+            "version": result["version"],
+            "checksum": result["checksum"],
+            "updated": result["updated"],
+        }
+    )
+
+
+def _handle_pull_blob(db: SyncServerDB, vault_name: str):
+    clean_name = vault_name.strip().lower()
+    blob, meta = db.get_blob(clean_name)
+
+    if blob is None or meta is None:
+        return jsonify({"error": f"Vault '{clean_name}' not found on server"}), 404
+
+    client_checksum = request.headers.get("If-None-Match", "").strip()
+    if client_checksum and client_checksum == meta["checksum"]:
+        return Response(status=304)
+
+    token_info = getattr(g, "token_info", {})
+    token_id = token_info.get("id", "")
+    db.log_audit(token_id, clean_name, "pull", request.remote_addr or "")
+
+    return Response(
+        blob,
+        mimetype="application/octet-stream",
+        headers={
+            "X-Vault-Version": str(meta["version"]),
+            "X-Vault-Checksum": str(meta["checksum"]),
+            "X-Vault-Updated-By": str(meta["updated_by"] or ""),
+            "X-Vault-Updated-At": str(meta["updated_at"]),
+            "ETag": str(meta["checksum"]),
+        },
+    )
+
+
 def _register_sync_server_routes(app: Flask, db: SyncServerDB, require_token):
     @app.route("/health", methods=["GET"])
     @app.route("/api/v1/health", methods=["GET"])
@@ -289,58 +350,12 @@ def _register_sync_server_routes(app: Flask, db: SyncServerDB, require_token):
     @app.route("/api/v1/sync/push/<vault_name>", methods=["POST"])
     @require_token
     def push_blob(vault_name):
-        vault_name = vault_name.strip().lower()
-        blob_bytes = request.get_data()
-
-        if not blob_bytes:
-            return jsonify({"error": "Empty payload"}), 400
-
-        token_info = getattr(g, "token_info", {})
-        default_user = token_info.get("name", "")
-        token_id = token_info.get("id", "")
-
-        user_name = request.headers.get("X-Sinduk-User") or request.headers.get("X-Pacli-User") or default_user
-        result = db.save_blob(vault_name, blob_bytes, updated_by=user_name)
-        db.log_audit(token_id, vault_name, "push", request.remote_addr or "")
-
-        return jsonify(
-            {
-                "success": True,
-                "vault": vault_name,
-                "version": result["version"],
-                "checksum": result["checksum"],
-                "updated": result["updated"],
-            }
-        )
+        return _handle_push_blob(db, vault_name)
 
     @app.route("/api/v1/sync/pull/<vault_name>", methods=["GET"])
     @require_token
     def pull_blob(vault_name):
-        vault_name = vault_name.strip().lower()
-        blob, meta = db.get_blob(vault_name)
-
-        if blob is None or meta is None:
-            return jsonify({"error": f"Vault '{vault_name}' not found on server"}), 404
-
-        client_checksum = request.headers.get("If-None-Match", "").strip()
-        if client_checksum and client_checksum == meta["checksum"]:
-            return Response(status=304)
-
-        token_info = getattr(g, "token_info", {})
-        token_id = token_info.get("id", "")
-        db.log_audit(token_id, vault_name, "pull", request.remote_addr or "")
-
-        return Response(
-            blob,
-            mimetype="application/octet-stream",
-            headers={
-                "X-Vault-Version": str(meta["version"]),
-                "X-Vault-Checksum": str(meta["checksum"]),
-                "X-Vault-Updated-By": str(meta["updated_by"] or ""),
-                "X-Vault-Updated-At": str(meta["updated_at"]),
-                "ETag": str(meta["checksum"]),
-            },
-        )
+        return _handle_pull_blob(db, vault_name)
 
     @app.route("/api/v1/sync/status/<vault_name>", methods=["GET"])
     @require_token
@@ -364,7 +379,7 @@ def _max_upload_bytes() -> int:
     return max(mb, 1) * 1024 * 1024
 
 
-def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
+def create_sync_server_app(db: SyncServerDB | None = None, disable_v1: bool | None = None) -> Flask:
     """
     Create Flask application for the sync server.
 
@@ -379,6 +394,15 @@ def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
 
     app = Flask("sinduk_sync_server")  # NOSONAR - python:S4502: Stateless REST API using Bearer token auth
     app.config["MAX_CONTENT_LENGTH"] = _max_upload_bytes()
+    v1_disabled = disable_v1 if disable_v1 is not None else os.environ.get("SINDUK_DISABLE_V1") == "1"
+    if v1_disabled:
+
+        @app.before_request
+        def _reject_disabled_v1():
+            if request.path.startswith("/api/v1/sync/"):
+                return jsonify({"error": "API v1 is disabled. Use /api/v2."}), 410
+            return None
+
     require_token = _build_require_token(db)
     _register_sync_server_routes(app, db, require_token)
     from .server_v2 import register_v2_routes

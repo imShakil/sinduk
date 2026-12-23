@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import urllib.parse
 import requests  # type: ignore
 import click
 
-from ..server import SERVER_DB_PATH, SyncServerDB
-from ..server_v2 import ACL_PERMS, ORG_ROLES, PRINCIPAL_KINDS, SyncServerV2Store
+from ..server_storage import ACL_PERMS, ORG_ROLES, PRINCIPAL_KINDS
 from ..sync_client import resolve_server_params
+
+_DEFAULT_SERVER_DB = os.path.expanduser("~/.config/sinduk/server/server.db")
 
 
 def _resolve_relay_client(server_url: str | None, token: str | None) -> tuple[str, dict[str, str]]:
@@ -35,10 +37,16 @@ def org():
 
 @org.command("bootstrap")
 @click.option("--name", required=True, help="Display name of the initial organization owner.")
-@click.option("--db", "db_path", default=SERVER_DB_PATH, show_default=True, help="Path to sync server SQLite DB.")
+@click.option("--db", "db_path", default=_DEFAULT_SERVER_DB, show_default=True, help="Path to sync server SQLite DB.")
 @click.option("--label", default="bootstrap-owner", show_default=True, help="Bearer token label.")
 def org_bootstrap(name: str, db_path: str, label: str):
     """Bootstrap the first organization owner principal on the local server DB."""
+    try:
+        from ..server import SyncServerDB
+        from ..server_v2 import SyncServerV2Store
+    except ImportError as exc:
+        raise click.ClickException("Server DB bootstrap requires [server] extra: pip install 'sinduk[server]'") from exc
+
     db = SyncServerDB(db_path=db_path)
     store = SyncServerV2Store(db)
     try:

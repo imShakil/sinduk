@@ -9,15 +9,26 @@ import json
 import signal
 import subprocess  # nosec B404
 import time
-from ..server import create_sync_server_app, SyncServerDB, SERVER_DIR
 from ..log import get_logger
 
 logger = get_logger("sinduk.server_cli")
 
+SERVER_DIR = os.path.expanduser("~/.config/sinduk/server")
 SERVER_PID_PATH = os.path.join(SERVER_DIR, "server.pid")
 SERVER_STATE_PATH = os.path.join(SERVER_DIR, "server_state.json")
 SERVER_LOG_PATH = os.path.join(SERVER_DIR, "server.log")
 DEFAULT_HOST = "0.0.0.0"  # nosec B104
+
+
+def _get_server_exports():
+    try:
+        from ..server import SyncServerDB, create_sync_server_app
+
+        return create_sync_server_app, SyncServerDB
+    except ImportError as exc:
+        raise click.ClickException("Sync server requires the [server] extra: pip install 'sinduk[server]'") from exc
+
+
 DEFAULT_PORT = 58380
 
 
@@ -110,8 +121,11 @@ def server():
 @click.option("--host", "-h", default=DEFAULT_HOST, show_default=True, help="Host to bind the server to.")
 @click.option("--port", "-p", default=DEFAULT_PORT, show_default=True, type=int, help="Port to listen on.")
 @click.option("--daemon/--no-daemon", "-d/-f", default=False, help="Run as background daemon process.")
-def server_start(host, port, daemon):
+@click.option("--disable-v1", is_flag=True, default=False, help="Return 410 Gone for /api/v1/sync/* endpoints.")
+def server_start(host, port, daemon, disable_v1):
     """Start the sinduk sync server."""
+    if disable_v1:
+        os.environ["SINDUK_DISABLE_V1"] = "1"
     pid = _get_pid_from_file()
     if pid and _is_pid_running(pid):
         state = _read_state() or {}
@@ -151,7 +165,8 @@ def server_start(host, port, daemon):
         click.echo("   Press Ctrl+C to stop.")
         _write_state(os.getpid(), host, port)
         try:
-            app = create_sync_server_app()
+            create_sync_server_app, _ = _get_server_exports()
+            app = create_sync_server_app(disable_v1=disable_v1)
             _serve_app(app, host, port)
         finally:
             _clear_state()
@@ -160,11 +175,13 @@ def server_start(host, port, daemon):
 @server.command("_internal_run", hidden=True)
 @click.option("--host", default=DEFAULT_HOST)
 @click.option("--port", default=DEFAULT_PORT, type=int)
-def internal_run(host, port):
+@click.option("--disable-v1", is_flag=True, default=False)
+def internal_run(host, port, disable_v1):
     """Internal runner for daemon mode."""
     _write_state(os.getpid(), host, port)
-    app = create_sync_server_app()
-    app.run(host=host, port=port, debug=False)
+    create_sync_server_app, _ = _get_server_exports()
+    app = create_sync_server_app(disable_v1=disable_v1 or os.environ.get("SINDUK_DISABLE_V1") == "1")
+    _serve_app(app, host, port)
 
 
 @server.command("stop")
@@ -232,7 +249,8 @@ def token_group():
 )
 def token_create(name, role):
     """Generate a new team access token."""
-    db = SyncServerDB()
+    _, sync_server_db = _get_server_exports()
+    db = sync_server_db()
     token_id, raw_token = db.create_token(name, role=role)
 
     click.echo("\n🔑 New Sync Server Token Generated!")
@@ -249,7 +267,8 @@ def token_create(name, role):
 @token_group.command("list")
 def token_list():
     """List all server access tokens."""
-    db = SyncServerDB()
+    _, sync_server_db = _get_server_exports()
+    db = sync_server_db()
     tokens = db.list_tokens()
     if not tokens:
         click.echo("📭 No tokens found.")
@@ -268,7 +287,8 @@ def token_list():
 @click.confirmation_option(prompt="Are you sure you want to revoke this token?")
 def token_revoke(token_id):
     """Revoke an access token."""
-    db = SyncServerDB()
+    _, sync_server_db = _get_server_exports()
+    db = sync_server_db()
     success = db.revoke_token(token_id)
     if success:
         click.echo(f"✅ Token '{token_id}' has been revoked.")
