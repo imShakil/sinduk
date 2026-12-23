@@ -326,3 +326,74 @@ def test_vault_sync_status_tracking(temp_sinduk_home):
     assert st2["last_push_version"] == 3
     assert st2["last_pull_version"] == 4
     assert st2["last_pull_at"] == now + 60
+
+
+def test_d5_atomic_rotation_rolls_back_on_corrupted_secret(temp_sinduk_home):
+    """D5: If any secret fails to decrypt during rotation, abort and leave vault key & valid secrets intact."""
+    import sqlite3
+
+    alice_fernet = Fernet(Fernet.generate_key())
+    set_user_identity("Alice", master_fernet=alice_fernet)
+
+    vm = VaultManager()
+    vm.create_vault("atomic-sec", master_fernet=alice_fernet)
+    vm.save_secret("atomic-sec", "good-key", "good-secret", "password", alice_fernet)
+
+    # Insert an unreadable/corrupted secret directly into vault.db
+    db_path = os.path.join(vm._get_vault_dir("atomic-sec"), "vault.db")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO secrets (id, label, value_encrypted, type, created_by, creation_time, update_time) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("corrupt1", "bad-key", "not-valid-fernet-token", "password", "alice", 1000, 1000),
+    )
+    before_good_enc = conn.execute("SELECT value_encrypted FROM secrets WHERE label = 'good-key'").fetchone()[0]
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(ValueError, match="corrupt1"):
+        vm.rotate_vault_key("atomic-sec", alice_fernet)
+
+    # Original ciphertext and vault key must be completely unchanged
+    conn = sqlite3.connect(db_path)
+    after_good_enc = conn.execute("SELECT value_encrypted FROM secrets WHERE label = 'good-key'").fetchone()[0]
+    conn.close()
+    assert after_good_enc == before_good_enc
+
+    vm2 = VaultManager()
+    items = vm2.get_secrets_by_label("atomic-sec", "good-key", alice_fernet)
+    assert len(items) == 1
+    assert items[0]["secret"] == "good-secret"
+
+
+def test_d5_atomic_rotation_blocks_member_without_public_key(temp_sinduk_home):
+    """D5: Rotation must abort if any remaining member lacks a public_key."""
+    alice_fernet = Fernet(Fernet.generate_key())
+    set_user_identity("Alice", master_fernet=alice_fernet)
+
+    vm = VaultManager()
+    vm.create_vault("atomic-mem", master_fernet=alice_fernet)
+    vm.save_secret("atomic-mem", "api-key", "v1", "token", alice_fernet)
+    vm.add_member("atomic-mem", "bob-no-pk", "Bob", "viewer", alice_fernet, target_public_key=None)
+
+    old_raw_key = vm.get_raw_vault_key("atomic-mem", alice_fernet)
+
+    with pytest.raises(ValueError, match="bob-no-pk"):
+        vm.rotate_vault_key("atomic-mem", alice_fernet)
+
+    assert vm.get_raw_vault_key("atomic-mem", alice_fernet) == old_raw_key
+
+
+def test_d10_runtime_dependencies_exclude_build_and_publish_tools():
+    """D10: pip install sinduk must not pull build, publishing, or audit tools as runtime deps."""
+    import tomllib
+
+    pyproject_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "pyproject.toml")
+    with open(pyproject_path, "rb") as f:
+        data = tomllib.load(f)
+
+    runtime_deps = {
+        d.split(">=")[0].split("==")[0].split("<")[0].strip().lower() for d in data["project"]["dependencies"]
+    }
+    forbidden = {"twine", "build", "pip-audit", "cyclonedx-python-lib", "readme-renderer", "docutils"}
+    assert runtime_deps.isdisjoint(forbidden)
