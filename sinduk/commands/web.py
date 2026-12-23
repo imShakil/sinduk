@@ -6,8 +6,12 @@ import json
 import signal
 import subprocess  # nosec B404
 import sys
-from ..web.app import create_app
 from ..log import get_logger
+
+try:
+    from ..web.app import create_app
+except ImportError:
+    create_app = None  # type: ignore[assignment]
 
 logger = get_logger("sinduk.web")
 
@@ -45,6 +49,8 @@ def _run_server(host, port, no_browser, i_know_this_is_exposed=False):
     _validate_bind_host(host, i_know_this_is_exposed)
     os.environ["SINDUK_WEB_HOST"] = host
     os.environ["SINDUK_WEB_PORT"] = str(port)
+    if create_app is None:
+        raise click.ClickException("Web UI requires the [web] extra: pip install 'sinduk[web]'")
     app, socketio = create_app()
 
     os.environ["FLASK_ENV"] = "production"

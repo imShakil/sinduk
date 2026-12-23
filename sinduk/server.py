@@ -290,6 +290,14 @@ def _register_sync_server_routes(app: Flask, db: SyncServerDB, require_token):
     @require_token
     def push_blob(vault_name):
         vault_name = vault_name.strip().lower()
+        with db._get_conn() as conn:
+            has_v2 = conn.execute(
+                "SELECT 1 FROM vault_blobs_v2 WHERE vault_id = ? LIMIT 1",
+                (vault_name,),
+            ).fetchone()
+        if has_v2 is not None:
+            return jsonify({"error": "Vault has migrated to v2; v1 writes are refused."}), 409
+
         blob_bytes = request.get_data()
 
         if not blob_bytes:
@@ -364,7 +372,7 @@ def _max_upload_bytes() -> int:
     return max(mb, 1) * 1024 * 1024
 
 
-def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
+def create_sync_server_app(db: SyncServerDB | None = None, disable_v1: bool | None = None) -> Flask:
     """
     Create Flask application for the sync server.
 
@@ -379,6 +387,15 @@ def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
 
     app = Flask("sinduk_sync_server")  # NOSONAR - python:S4502: Stateless REST API using Bearer token auth
     app.config["MAX_CONTENT_LENGTH"] = _max_upload_bytes()
+    v1_disabled = disable_v1 if disable_v1 is not None else os.environ.get("SINDUK_DISABLE_V1") == "1"
+    if v1_disabled:
+
+        @app.before_request
+        def _reject_disabled_v1():
+            if request.path.startswith("/api/v1/sync/"):
+                return jsonify({"error": "API v1 is disabled. Use /api/v2."}), 410
+            return None
+
     require_token = _build_require_token(db)
     _register_sync_server_routes(app, db, require_token)
     from .server_v2 import register_v2_routes
