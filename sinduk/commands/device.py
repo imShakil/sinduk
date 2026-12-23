@@ -120,6 +120,20 @@ def _revoke_device_on_relay(server_url: str, token: str, device_id: str) -> bool
         return False
 
 
+def _revoke_device_in_vaults(
+    vm: VaultManager, vault_names: list[str], device_id: str, fernet, strict: bool
+) -> list[dict]:
+    """Revoke device_id in each vault in vault_names, failing if strict and missing."""
+    revoked_in = []
+    for vname in vault_names:
+        try:
+            revoked_in.append(vm.revoke_device(vname, device_id, fernet))
+        except ValueError:
+            if strict:
+                raise click.ClickException(f"Device '{device_id}' not found in vault '{vname}'.")
+    return revoked_in
+
+
 @device.command("revoke")
 @click.argument("device_id")
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault to revoke the device from.")
@@ -142,13 +156,7 @@ def device_revoke(device_id, vault_name, project, env_name, all_vaults, server_u
     if not vault_names and not all_vaults:
         raise click.ClickException("No vaults found to revoke device from.")
 
-    revoked_in = []
-    for vname in vault_names:
-        try:
-            revoked_in.append(vm.revoke_device(vname, device_id, fernet))
-        except ValueError:
-            if target_vault:
-                raise click.ClickException(f"Device '{device_id}' not found in vault '{vname}'.")
+    revoked_in = _revoke_device_in_vaults(vm, vault_names, device_id, fernet, strict=bool(target_vault))
 
     relay_cut = False
     if server_url or api_token:
