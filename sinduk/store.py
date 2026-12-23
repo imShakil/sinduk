@@ -13,7 +13,10 @@ from .core.crypto import (
     PBKDF2_ITERATIONS,
     default_argon2id_params,
     derive_fernet_from_kdf,
+    derive_argon2id_fernet_key,
+    derive_fernet_key,
 )
+from .keychain import load_cached_key, store_cached_key, clear_cached_key
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
 from .log import get_logger
 
@@ -218,6 +221,7 @@ class SecretStore:
         logger.info("Master password set.")
 
     def update_master_password(self, new_password):
+        clear_cached_key()
         self.initialize_master_password(new_password)
         logger.info("Master password updated.")
 
@@ -273,6 +277,33 @@ class SecretStore:
             return True
         return False
 
+    def _try_unlock_from_keychain(self) -> Optional[Fernet]:
+        """Attempt to load and validate a cached Fernet key from the OS keychain."""
+        cached_key = load_cached_key()
+        if cached_key is None:
+            return None
+        candidate = Fernet(cached_key)
+        check_path = _get_master_check_path()
+        if not os.path.exists(check_path) or self._verify_check_value(candidate):
+            return candidate
+        clear_cached_key()
+        return None
+
+    def _maybe_migrate_kdf(self, password: str, fernet: Fernet, migrated_legacy: bool) -> Fernet:
+        """Upgrade a verified PBKDF2 store to Argon2id if not already migrated."""
+        if get_kdf_params().get("kdf") == "argon2id":
+            return fernet
+        check_path = _get_master_check_path()
+        can_migrate = migrated_legacy or (os.path.exists(check_path) and self._verify_check_value(fernet))
+        if not can_migrate and not os.path.exists(check_path):
+            row = self.conn.execute("SELECT value_encrypted FROM secrets LIMIT 1").fetchone()
+            if row:
+                fernet.decrypt(row[0].encode())
+                can_migrate = True
+        if can_migrate:
+            return self._migrate_kdf_to_argon2id(password, fernet)
+        return fernet
+
     def require_fernet(self, password=None, interactive=True) -> Fernet:
         """
         Ensures the Fernet key is ready and returns it.
@@ -288,6 +319,10 @@ class SecretStore:
         if password is None:
             password = os.environ.get("SINDUK_MASTER_PASSWORD") or os.environ.get("PACLI_MASTER_PASSWORD")
         if password is None:
+            cached = self._try_unlock_from_keychain()
+            if cached is not None:
+                self.fernet = cached
+                return self.fernet
             if not interactive:
                 raise RuntimeError("Master key is not loaded")
             password = getpass("Enter master password: ")
@@ -295,17 +330,27 @@ class SecretStore:
         if self.fernet is None:
             raise RuntimeError("Master key is not loaded")
         migrated_legacy = self._migrate_legacy_password_hash(password, self.fernet)
-        if get_kdf_params().get("kdf") != "argon2id":
-            check_path = _get_master_check_path()
-            can_migrate = migrated_legacy or (os.path.exists(check_path) and self._verify_check_value(self.fernet))
-            if not can_migrate and not os.path.exists(check_path):
-                row = self.conn.execute("SELECT value_encrypted FROM secrets LIMIT 1").fetchone()
-                if row:
-                    self.fernet.decrypt(row[0].encode())
-                    can_migrate = True
-            if can_migrate:
-                self.fernet = self._migrate_kdf_to_argon2id(password, self.fernet)
+        self.fernet = self._maybe_migrate_kdf(password, self.fernet, migrated_legacy)
+        remember_ttl = os.environ.get("SINDUK_REMEMBER_TTL")
+        if remember_ttl and int(remember_ttl) > 0:
+            self.cache_key_in_keychain(password, int(remember_ttl))
         return self.fernet
+
+    def cache_key_in_keychain(self, password: str, ttl_seconds: int) -> None:
+        """Derive and cache the current Fernet key in the OS keychain for ttl_seconds."""
+        salt = get_salt()
+        params = get_kdf_params()
+        if params.get("kdf") == "argon2id":
+            raw_key = derive_argon2id_fernet_key(
+                password,
+                salt,
+                iterations=int(params.get("iterations", 3)),
+                lanes=int(params.get("lanes", 4)),
+                memory_cost=int(params.get("memory_cost", 65536)),
+            )
+        else:
+            raw_key = derive_fernet_key(password, salt, iterations=int(params.get("iterations", PBKDF2_ITERATIONS)))
+        store_cached_key(raw_key, ttl_seconds)
 
     def save_secret(self, label, secret, secret_type):
         fernet = self.require_fernet()

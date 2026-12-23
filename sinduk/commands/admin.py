@@ -2,6 +2,7 @@ import os
 import click
 from getpass import getpass
 from ..decorators import master_password_required
+from ..keychain import clear_cached_key, parse_duration
 from ..store import SecretStore
 from ..log import get_logger
 from .. import __version__, __metadata__
@@ -106,3 +107,45 @@ def version(**kwargs):
     click.echo(f"Version: {__version__}")
     click.echo(f"Author: {AUTHOR}")
     click.echo(f"GitHub: {HOMEPAGE}")
+
+
+@click.command()
+@click.option(
+    "--remember",
+    "remember_duration",
+    default="15m",
+    show_default=True,
+    help="Cache the derived master key in the OS keychain for this duration (e.g. 30m, 1h).",
+)
+@master_password_required
+def unlock(remember_duration):
+    """Unlock sinduk and cache the derived key in the OS keychain."""
+    try:
+        ttl = parse_duration(remember_duration)
+    except ValueError as e:
+        click.echo(f"❌ {e}")
+        return
+
+    store = SecretStore()
+    password = os.environ.get("SINDUK_MASTER_PASSWORD") or os.environ.get("PACLI_MASTER_PASSWORD")
+    if not password:
+        password = getpass("Enter master password: ")
+    if not store.verify_master_password(password):
+        click.echo("❌ Invalid master password.")
+        return
+
+    store.require_fernet(password=password, interactive=False)
+    try:
+        store.cache_key_in_keychain(password, ttl)
+        click.echo(f"🔓 Unlocked and cached master key in OS keychain for {remember_duration}.")
+    except Exception as e:
+        click.echo(f"❌ Could not cache key in OS keychain: {e}")
+
+
+@click.command()
+def lock():
+    """Clear any cached master key from the OS keychain."""
+    if clear_cached_key():
+        click.echo("🔒 Cleared cached master key from OS keychain.")
+    else:
+        click.echo("🔒 No cached master key found in OS keychain.")
