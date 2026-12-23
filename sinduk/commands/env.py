@@ -18,6 +18,8 @@ from ..vault import VaultManager, VaultRole, get_user_identity, get_user_private
 
 logger = get_logger("sinduk.commands.env")
 NO_IDENTITY_MSG = "❌ No identity set. Run 'sinduk team init' first."
+_NO_IDENTITY_ERR = "No identity set. Run 'sinduk team init' first."
+_SPECIFY_VAULT_ERR = "Specify a vault with --vault or --project/--env."
 
 
 @click.group()
@@ -106,7 +108,7 @@ def env_list(project_name):
 def env_diff(project_name, env_a, env_b, as_json):
     """Compare secret labels between two environments without ever printing values."""
     if not get_user_identity():
-        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        raise click.ClickException(_NO_IDENTITY_ERR)
 
     vm = VaultManager()
     vault_a = vm.format_project_vault(project_name, env_a)
@@ -203,6 +205,30 @@ def _load_vault_rows_from_relay(
     return rows
 
 
+def _collect_run_rows(target_vault: str | None, server_url: str | None, api_token: str | None) -> list[dict] | None:
+    """Resolve auth and decrypt secrets in memory for `sinduk run`."""
+    machine = get_machine_identity_from_env()
+    resolved_server, resolved_token = resolve_server_params(server_url, api_token)
+
+    if target_vault and machine is not None:
+        fernet = None
+        store = None
+    else:
+        store = SecretStore()
+        if not store.is_master_set():
+            click.echo("❌ Master password not set. Run 'sinduk init' first (or set SINDUK_IDENTITY).")
+            return None
+        fernet = store.require_fernet()
+
+    if not target_vault:
+        return collect_personal_export_rows(store)
+
+    explicit_remote = bool(server_url or os.environ.get("SINDUK_SYNC_SERVER"))
+    if resolved_server and resolved_token and (explicit_remote or VaultManager().get_vault(target_vault) is None):
+        return _load_vault_rows_from_relay(target_vault, resolved_server, resolved_token, fernet=fernet)
+    return collect_vault_export_rows(VaultManager(), target_vault, fernet)
+
+
 @click.command(context_settings={"ignore_unknown_options": True})
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault to inject secrets from.")
 @click.option("--project", default=None, help="Project name (use with --env).")
@@ -220,43 +246,19 @@ def _load_vault_rows_from_relay(
 def run(ctx, vault_name, project, env_name, server_url, api_token, clean_env, command):
     """Decrypt secrets in memory and inject them into a child process environment."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
-    machine = get_machine_identity_from_env()
-    resolved_server, resolved_token = resolve_server_params(server_url, api_token)
-
-    if target_vault and machine is not None:
-        fernet = None
-        store = None
-    else:
-        store = SecretStore()
-        if not store.is_master_set():
-            click.echo("❌ Master password not set. Run 'sinduk init' first (or set SINDUK_IDENTITY).")
-            return
-        fernet = store.require_fernet()
-
     try:
-        explicit_remote = bool(server_url or os.environ.get("SINDUK_SYNC_SERVER"))
-        has_remote = bool(target_vault and resolved_server and resolved_token)
-        use_relay = has_remote and (explicit_remote or VaultManager().get_vault(str(target_vault)) is None)
-        if use_relay and target_vault and resolved_server and resolved_token:
-            rows = _load_vault_rows_from_relay(target_vault, resolved_server, resolved_token, fernet=fernet)
-        elif target_vault:
-            vm = VaultManager()
-            rows = collect_vault_export_rows(vm, target_vault, fernet)
-        elif store is not None:
-            rows = collect_personal_export_rows(store)
-        else:
-            rows = []
+        rows = _collect_run_rows(target_vault, server_url, api_token)
     except Exception as e:
         raise click.ClickException(str(e))
+    if rows is None:
+        return
 
     if clean_env:
         child_env = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
     else:
         child_env = os.environ.copy()
-
     for row in rows:
-        env_key = _safe_env_key(row["label"])
-        child_env[env_key] = str(row["secret"])
+        child_env[_safe_env_key(row["label"])] = str(row["secret"])
 
     logger.info("Executing command with %d injected secret(s) (vault=%s)", len(rows), target_vault or "personal")
     proc = subprocess.run(list(command), env=child_env, check=False)  # nosec B603
@@ -291,7 +293,7 @@ def identity_create(machine_name, vault_name, project, env_name, role, as_json):
 
     if target_vault:
         if not get_user_identity():
-            raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+            raise click.ClickException(_NO_IDENTITY_ERR)
         store = SecretStore()
         if not store.is_master_set():
             raise click.ClickException("Master password not set. Run 'sinduk init' first.")
@@ -343,9 +345,9 @@ def history(label, vault_name, project, env_name, as_json):
     """Show revision history for a secret LABEL in a vault."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
     if not target_vault:
-        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+        raise click.ClickException(_SPECIFY_VAULT_ERR)
     if not get_user_identity():
-        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        raise click.ClickException(_NO_IDENTITY_ERR)
 
     vm = VaultManager()
     try:
@@ -375,7 +377,7 @@ def rollback(label, rev, vault_name, project, env_name):
     """Roll back a secret LABEL to revision --rev N (creates a new revision)."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
     if not target_vault:
-        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+        raise click.ClickException(_SPECIFY_VAULT_ERR)
 
     store = SecretStore()
     fernet = store.require_fernet()
@@ -407,9 +409,9 @@ def compact(vault_name, project, env_name, keep_revisions, tombstone_days):
     """Compact revision history and prune old tombstones in a vault."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
     if not target_vault:
-        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+        raise click.ClickException(_SPECIFY_VAULT_ERR)
     if not get_user_identity():
-        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        raise click.ClickException(_NO_IDENTITY_ERR)
 
     vm = VaultManager()
     try:

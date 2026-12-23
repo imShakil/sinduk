@@ -28,7 +28,7 @@ from .core.crypto import (
     unwrap_vault_key_with_private_key,
 )
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
-from .core.identity import _b64u_decode, get_machine_identity_from_env
+from .core.identity import _b64u_decode, decode_recovery_identity, get_machine_identity_from_env
 from .log import get_logger
 
 logger = get_logger("sinduk.vault")
@@ -92,7 +92,7 @@ ROLE_PERMISSIONS = {
 
 def get_user_identity() -> dict:
     """
-    Get local user identity (or active machine identity from SINDUK_IDENTITY).
+    Get local user identity (or active machine/recovery identity from env).
 
     Returns:
         dict with 'user_id', 'user_name', 'public_key', 'fingerprint', etc.
@@ -100,6 +100,9 @@ def get_user_identity() -> dict:
     machine = get_machine_identity_from_env()
     if machine is not None:
         return machine
+    recovery_raw = os.environ.get("SINDUK_RECOVERY_KEY", "").strip()
+    if recovery_raw:
+        return decode_recovery_identity(recovery_raw)
     if os.path.exists(USER_IDENTITY_PATH):
         with open(USER_IDENTITY_PATH, "r") as f:
             return json.load(f)
@@ -151,7 +154,7 @@ def get_user_private_key(master_fernet: Fernet | None = None) -> x25519.X25519Pr
     Retrieve and decrypt the user's (or active machine identity's) X25519 private key.
     """
     identity = get_user_identity()
-    if identity.get("kind") == "machine" and identity.get("x25519_sk"):
+    if identity.get("kind") in ("machine", "recovery") and identity.get("x25519_sk"):
         return x25519.X25519PrivateKey.from_private_bytes(_b64u_decode(identity["x25519_sk"]))
 
     if master_fernet is None:
@@ -966,6 +969,161 @@ class VaultManager:
                 {"user_id": r[0], "user_name": r[1], "role": r[2], "added_at": r[3], "public_key": None} for r in rows
             ]
 
+    def count_admins(self, vault_name: str) -> int:
+        """Return the number of admin members in vault_name."""
+        vault_dir = self._get_vault_dir(vault_name)
+        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
+        if not os.path.exists(db_path):
+            raise ValueError(f"Vault '{vault_name}' not found")
+        conn = sqlite3.connect(db_path)
+        count = conn.execute("SELECT COUNT(*) FROM members WHERE role = ?", (VaultRole.ADMIN.value,)).fetchone()[0]
+        conn.close()
+        return int(count)
+
+    def has_fewer_than_two_admins(self, vault_name: str) -> bool:
+        """Return True when a vault has fewer than 2 admins."""
+        return self.count_admins(vault_name) < 2
+
+    def _ensure_devices_table(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS vault_devices (
+                device_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                ed25519_pk TEXT NOT NULL,
+                x25519_pk TEXT NOT NULL,
+                wrapped_key BLOB,
+                status TEXT NOT NULL DEFAULT 'active',
+                added_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            )
+        """)
+
+    def _append_v2_device_op(
+        self,
+        vault_name: str,
+        op_type: str,
+        subject_user_id: str,
+        ed25519_pk: str,
+        x25519_pk: str,
+        device_id: str,
+        master_fernet: Fernet,
+    ) -> None:
+        """Append a signed add_device / revoke_device op if v2_state.json exists."""
+        vault_dir = self._get_vault_dir(vault_name)
+        v2_path = os.path.join(vault_dir, "v2_state.json")
+        if not os.path.exists(v2_path):
+            return
+        from .core.identity import load_device_keys
+        from .core.membership import create_signed_op, replay_membership_log
+
+        with open(v2_path, "r", encoding="utf-8") as f:
+            v2_state = json.load(f)
+        dev_id_rec = self._ensure_v2_device_identity(master_fernet)
+        ed_priv, _ = load_device_keys(dev_id_rec, master_fernet)
+        ops = v2_state.get("membership_log", [])
+        if not ops:
+            return
+        state = replay_membership_log(ops)
+        new_op = create_signed_op(
+            op_type,
+            vault_id=state.vault_id,
+            seq=state.head_seq + 1,
+            prev_hash=state.head_hash,
+            author_user_id=dev_id_rec["user_id"],
+            author_ed_priv=ed_priv,
+            subject=subject_user_id,
+            public_keys={"ed25519": ed25519_pk, "x25519": x25519_pk, "name": device_id},
+        )
+        ops.append(new_op)
+        v2_state["membership_log"] = ops
+        with open(v2_path, "w", encoding="utf-8") as f:
+            json.dump(v2_state, f, indent=2)
+
+    def link_device(
+        self,
+        vault_name: str,
+        target_user_id: str,
+        device_id: str,
+        device_name: str,
+        ed25519_pk: str,
+        x25519_pk: str,
+        master_fernet: Fernet,
+    ) -> dict:
+        """Link a new device for target_user_id in vault_name and wrap the vault key for it."""
+        self._check_permission(vault_name, "list_secrets")
+        identity = get_user_identity()
+        caller_id = identity["user_id"]
+        if caller_id != target_user_id:
+            self._check_permission(vault_name, "add_member")
+
+        raw_vault_key = self.get_raw_vault_key(vault_name, master_fernet)
+        pub_bytes = _b64u_decode(x25519_pk)
+        pub_obj = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
+        wrapped = wrap_vault_key_for_public_key(raw_vault_key, pub_obj)
+        now = int(time.time())
+
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_devices_table(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO vault_devices "
+            "(device_id, user_id, device_name, ed25519_pk, x25519_pk, wrapped_key, status, added_at, revoked_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'active', ?, NULL)",
+            (device_id, target_user_id, device_name, ed25519_pk, x25519_pk, wrapped, now),
+        )
+        conn.commit()
+        self._append_v2_device_op(
+            vault_name, "add_device", target_user_id, ed25519_pk, x25519_pk, device_id, master_fernet
+        )
+        self._log_audit(vault_name, caller_id, "link_device", device_id, f"Linked device '{device_name}'")
+        return {"vault": vault_name, "device_id": device_id, "user_id": target_user_id, "status": "active"}
+
+    def revoke_device(self, vault_name: str, device_id: str, master_fernet: Fernet) -> dict:
+        """Revoke a device in vault_name and rotate the vault key."""
+        self._check_permission(vault_name, "rotate_key")
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_devices_table(conn)
+        row = conn.execute(
+            "SELECT user_id, device_name, ed25519_pk, x25519_pk, status FROM vault_devices WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Device '{device_id}' not found in vault '{vault_name}'.")
+
+        target_user_id, device_name, ed_pk, x_pk, _status = row
+        now = int(time.time())
+        conn.execute(
+            "UPDATE vault_devices SET status = 'revoked', wrapped_key = NULL, revoked_at = ? WHERE device_id = ?",
+            (now, device_id),
+        )
+        conn.commit()
+        self._append_v2_device_op(vault_name, "revoke_device", target_user_id, ed_pk, x_pk, device_id, master_fernet)
+        rotation = self.rotate_vault_key(vault_name, master_fernet)
+        caller_id = get_user_identity()["user_id"]
+        self._log_audit(vault_name, caller_id, "revoke_device", device_id, f"Revoked device '{device_name}'")
+        return {"vault": vault_name, "device_id": device_id, "status": "revoked", "rotation": rotation}
+
+    def list_devices(self, vault_name: str) -> list[dict]:
+        """List linked and revoked devices in vault_name."""
+        self._check_permission(vault_name, "list_secrets")
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_devices_table(conn)
+        rows = conn.execute(
+            "SELECT device_id, user_id, device_name, status, added_at, revoked_at "
+            "FROM vault_devices ORDER BY added_at DESC"
+        ).fetchall()
+        return [
+            {
+                "device_id": r[0],
+                "user_id": r[1],
+                "device_name": r[2],
+                "status": r[3],
+                "added_at": r[4],
+                "revoked_at": r[5],
+            }
+            for r in rows
+        ]
+
     # ------------------------------------------------------------------
     # Vault Secrets Operations
     # ------------------------------------------------------------------
@@ -1317,7 +1475,7 @@ class VaultManager:
         secret_ids = [r[0] for r in conn.execute("SELECT DISTINCT vault_secret_id FROM secret_revisions").fetchall()]
         for sid in secret_ids:
             old_revs = conn.execute(
-                "SELECT rev FROM secret_revisions WHERE vault_secret_id = ? " "ORDER BY rev DESC LIMIT -1 OFFSET ?",
+                "SELECT rev FROM secret_revisions WHERE vault_secret_id = ? ORDER BY rev DESC LIMIT -1 OFFSET ?",
                 (sid, keep_revisions),
             ).fetchall()
             for (rev_num,) in old_revs:

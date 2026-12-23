@@ -13,6 +13,7 @@ from .commands.sync import sync
 from .commands.server import server
 from .commands.org import org
 from .commands.env import project, env, run, identity, history, rollback, compact
+from .commands.device import device, recovery
 
 
 from . import __version__
@@ -102,3 +103,7 @@ cli.add_command(identity)
 cli.add_command(history)
 cli.add_command(rollback)
 cli.add_command(compact)
+
+# Lifecycle & Admin (Phase 5)
+cli.add_command(device)
+cli.add_command(recovery)

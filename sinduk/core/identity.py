@@ -14,6 +14,8 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
 SINDUK_ID_PREFIX = "sinduk_id_"
 MACHINE_IDENTITY_PREFIX = "sinduk_machine_"
+PAIRING_CODE_PREFIX = "sinduk_pair_"
+RECOVERY_KEY_PREFIX = "sinduk_recovery_"
 USER_ID_PREFIX = "sdk_"
 DEVICE_ID_PREFIX = "dev_"
 _SAFETY_CONTEXT = b"sinduk-safety-v1"
@@ -246,3 +248,118 @@ def get_machine_identity_from_env() -> Optional[dict[str, Any]]:
     if not raw:
         return None
     return decode_machine_identity(raw)
+
+
+def create_device_pairing_code(device_name: str, user_id: str = "") -> dict[str, Any]:
+    """Generate a new device keypair and encode a pairing code for linking."""
+    clean_name = device_name.strip()
+    if not clean_name:
+        raise ValueError("Device name cannot be empty.")
+
+    ed_priv = ed25519.Ed25519PrivateKey.generate()
+    x_priv = x25519.X25519PrivateKey.generate()
+
+    ed_pk_raw = ed_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    x_pk_raw = x_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ed_priv_raw = ed_priv.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    x_priv_raw = x_priv.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+
+    device_id = derive_device_id(ed_pk_raw)
+    safety_code = compute_safety_code(ed_pk_raw, x_pk_raw)
+    public_payload = {
+        "v": 1,
+        "kind": "device_pairing",
+        "device_id": device_id,
+        "device_name": clean_name,
+        "user_id": user_id.strip(),
+        "ed25519_pk": _b64u_encode(ed_pk_raw),
+        "x25519_pk": _b64u_encode(x_pk_raw),
+        "safety_code": safety_code,
+        "created_at": int(time.time()),
+    }
+    pairing_code = PAIRING_CODE_PREFIX + _b64u_encode(canonical_json(public_payload))
+    return {
+        **public_payload,
+        "ed25519_sk": _b64u_encode(ed_priv_raw),
+        "x25519_sk": _b64u_encode(x_priv_raw),
+        "public_key": base64.urlsafe_b64encode(x_pk_raw).decode("ascii"),
+        "pairing_code": pairing_code,
+    }
+
+
+def decode_device_pairing_code(code: str) -> dict[str, Any]:
+    """Decode and validate a 'sinduk_pair_…' device pairing code."""
+    clean = (code or "").strip()
+    if not clean.startswith(PAIRING_CODE_PREFIX):
+        raise ValueError("Invalid pairing code format: missing 'sinduk_pair_' prefix.")
+    raw = _b64u_decode(clean[len(PAIRING_CODE_PREFIX) :])
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("kind") != "device_pairing":
+        raise ValueError("Invalid device pairing payload.")
+    for field in ("device_id", "device_name", "ed25519_pk", "x25519_pk"):
+        if not data.get(field):
+            raise ValueError(f"Invalid device pairing payload: missing '{field}'.")
+    ed_pk = _b64u_decode(data["ed25519_pk"])
+    x_pk = _b64u_decode(data["x25519_pk"])
+    if len(ed_pk) != 32 or len(x_pk) != 32:
+        raise ValueError("Invalid device pairing payload: malformed key lengths.")
+    data.setdefault("public_key", base64.urlsafe_b64encode(x_pk).decode("ascii"))
+    return data
+
+
+def create_recovery_identity() -> dict[str, Any]:
+    """Create an offline Ed25519/X25519 recovery admin keypair (printed once)."""
+    ed_priv = ed25519.Ed25519PrivateKey.generate()
+    x_priv = x25519.X25519PrivateKey.generate()
+
+    ed_pk_raw = ed_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    x_pk_raw = x_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ed_priv_raw = ed_priv.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    x_priv_raw = x_priv.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+
+    user_id = derive_user_id(ed_pk_raw)
+    pub_b64 = base64.urlsafe_b64encode(x_pk_raw).decode("ascii")
+    payload = {
+        "v": 1,
+        "kind": "recovery",
+        "user_id": user_id,
+        "user_name": "recovery",
+        "ed25519_pk": _b64u_encode(ed_pk_raw),
+        "ed25519_sk": _b64u_encode(ed_priv_raw),
+        "x25519_pk": _b64u_encode(x_pk_raw),
+        "x25519_sk": _b64u_encode(x_priv_raw),
+        "public_key": pub_b64,
+        "safety_code": compute_safety_code(ed_pk_raw, x_pk_raw),
+        "created_at": int(time.time()),
+    }
+    payload["token"] = RECOVERY_KEY_PREFIX + _b64u_encode(canonical_json(payload))
+    return payload
+
+
+def decode_recovery_identity(token: str) -> dict[str, Any]:
+    """Decode and validate an offline 'sinduk_recovery_…' recovery key."""
+    clean = (token or "").strip()
+    if not clean.startswith(RECOVERY_KEY_PREFIX):
+        raise ValueError("Invalid recovery key format: missing 'sinduk_recovery_' prefix.")
+    raw = _b64u_decode(clean[len(RECOVERY_KEY_PREFIX) :])
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("kind") != "recovery":
+        raise ValueError("Invalid recovery key payload.")
+    for field in ("user_id", "ed25519_pk", "ed25519_sk", "x25519_pk", "x25519_sk"):
+        if not data.get(field):
+            raise ValueError(f"Invalid recovery key payload: missing '{field}'.")
+    x_pk_raw = _b64u_decode(data["x25519_pk"])
+    x_sk_raw = _b64u_decode(data["x25519_sk"])
+    ed_sk_raw = _b64u_decode(data["ed25519_sk"])
+    if len(x_pk_raw) != 32 or len(x_sk_raw) != 32 or len(ed_sk_raw) != 32:
+        raise ValueError("Invalid recovery key payload: malformed key lengths.")
+    data.setdefault("public_key", base64.urlsafe_b64encode(x_pk_raw).decode("ascii"))
+    return data

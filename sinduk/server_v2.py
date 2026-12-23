@@ -258,6 +258,27 @@ class SyncServerV2Store:
     def list_audit(self, limit: int = 100) -> list[dict]:
         return self.meta.list_audit(limit=limit)
 
+    def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict:
+        return self.meta.register_device(device_id, principal_id, fingerprint)
+
+    def list_devices(self) -> list[dict]:
+        return self.meta.list_devices()
+
+    def revoke_device(self, device_id: str) -> dict:
+        return self.meta.revoke_device(device_id)
+
+    def list_all_vault_acl(self) -> list[dict]:
+        return self.meta.list_all_vault_acl()
+
+    def offboard_principal(self, principal_id: str) -> dict:
+        return self.meta.offboard_principal(principal_id)
+
+    def complete_offboarding(self, principal_id: str) -> dict:
+        return self.meta.complete_offboarding(principal_id)
+
+    def list_offboarding(self) -> list[dict]:
+        return self.meta.list_offboarding()
+
 
 def _extract_bearer_token() -> str:
     auth_header = request.headers.get("Authorization", "")
@@ -444,17 +465,17 @@ def _handle_revoke_vault_acl(store: SyncServerV2Store, vault_id: str, principal_
 
 
 def _register_acl_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
-    @app.route("/api/v2/vaults/<vault_id>/acl", methods=["GET"])
+    @app.route("/api/v2/vaults/<path:vault_id>/acl", methods=["GET"])
     @require_auth
     def list_vault_acl_route(vault_id: str):
         return _handle_list_vault_acl(store, vault_id)
 
-    @app.route("/api/v2/vaults/<vault_id>/acl", methods=["POST"])
+    @app.route("/api/v2/vaults/<path:vault_id>/acl", methods=["POST"])
     @require_auth
     def grant_vault_acl_route(vault_id: str):
         return _handle_grant_vault_acl(store, vault_id)
 
-    @app.route("/api/v2/vaults/<vault_id>/acl/<principal_id>", methods=["DELETE"])
+    @app.route("/api/v2/vaults/<path:vault_id>/acl/<principal_id>", methods=["DELETE"])
     @require_auth
     def revoke_vault_acl_route(vault_id: str, principal_id: str):
         return _handle_revoke_vault_acl(store, vault_id, principal_id)
@@ -654,6 +675,102 @@ def _handle_list_audit(store: SyncServerV2Store):
     return jsonify({"audit": store.list_audit(limit=limit)})
 
 
+def _handle_list_devices(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"devices": store.list_devices()})
+
+
+def _handle_register_device(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
+    device_id = (body.get("device_id") or "").strip()
+    principal_id = (body.get("principal_id") or "").strip()
+    fingerprint = (body.get("fingerprint") or "").strip()
+    if not device_id or not principal_id or not fingerprint:
+        return jsonify({"error": "device_id, principal_id, and fingerprint are required"}), 400
+    try:
+        dev = store.register_device(device_id, principal_id, fingerprint)
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit(
+        "device_register",
+        "__org__",
+        identity.token_label,
+        principal_id=identity.principal_id,
+        detail=device_id,
+    )
+    return jsonify({"device": dev}), 201
+
+
+def _handle_revoke_device(store: SyncServerV2Store, device_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    try:
+        dev = store.revoke_device(device_id)
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit(
+        "device_revoke",
+        "__org__",
+        identity.token_label,
+        principal_id=identity.principal_id,
+        detail=device_id,
+    )
+    return jsonify({"device": dev}), 200
+
+
+def _handle_list_all_acl(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"acl": store.list_all_vault_acl()})
+
+
+def _handle_list_offboarding(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"offboarding": store.list_offboarding()})
+
+
+def _handle_offboard_principal(store: SyncServerV2Store, principal_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    try:
+        res = store.offboard_principal(principal_id)
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit(
+        "offboard_start",
+        "__org__",
+        identity.token_label,
+        principal_id=identity.principal_id,
+        detail=principal_id,
+    )
+    return jsonify({"offboarding": res}), 200
+
+
+def _handle_complete_offboarding(store: SyncServerV2Store, principal_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    try:
+        res = store.complete_offboarding(principal_id)
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit(
+        "offboard_complete",
+        "__org__",
+        identity.token_label,
+        principal_id=identity.principal_id,
+        detail=principal_id,
+    )
+    return jsonify({"offboarding": res}), 200
+
+
 def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
     @app.route("/api/v2/org/principals", methods=["GET"])
     @require_auth
@@ -674,6 +791,48 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @require_auth
     def list_audit_route():
         return _handle_list_audit(store)
+
+    @app.route("/api/v2/org/devices", methods=["GET"])
+    @require_auth
+    def list_devices_route():
+        return _handle_list_devices(store)
+
+    @app.route("/api/v2/org/devices", methods=["POST"])
+    @require_auth
+    def register_device_route():
+        return _handle_register_device(store)
+
+    @app.route("/api/v2/org/devices/<device_id>/revoke", methods=["POST"])
+    @require_auth
+    def revoke_device_route(device_id: str):
+        return _handle_revoke_device(store, device_id)
+
+    @app.route("/api/v2/org/acl", methods=["GET"])
+    @require_auth
+    def list_all_acl_route():
+        return _handle_list_all_acl(store)
+
+    @app.route("/api/v2/org/offboarding", methods=["GET"])
+    @require_auth
+    def list_offboarding_route():
+        return _handle_list_offboarding(store)
+
+    @app.route("/api/v2/org/principals/<principal_id>/offboard", methods=["POST"])
+    @require_auth
+    def offboard_principal_route(principal_id: str):
+        return _handle_offboard_principal(store, principal_id)
+
+    @app.route("/api/v2/org/principals/<principal_id>/offboard/complete", methods=["POST"])
+    @require_auth
+    def complete_offboarding_route(principal_id: str):
+        return _handle_complete_offboarding(store, principal_id)
+
+    @app.route("/admin", methods=["GET"])
+    @app.route("/admin/", methods=["GET"])
+    def relay_admin_console():
+        from .server_console import ADMIN_CONSOLE_HTML
+
+        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype="text/html")
 
 
 def register_v2_routes(

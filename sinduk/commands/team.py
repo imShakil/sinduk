@@ -95,6 +95,18 @@ def team_id(copy):
             logger.info("Failed to copy public identity to clipboard.")
 
 
+def _warn_if_low_admins(vm: VaultManager, vault_name: str) -> None:
+    """Warn when a vault has fewer than 2 admins."""
+    try:
+        if vm.has_fewer_than_two_admins(vault_name):
+            click.echo(
+                f"⚠️  Warning: Vault '{vault_name}' has fewer than 2 admins. "
+                f"Add another admin or run 'sinduk recovery create --vault {vault_name}'."
+            )
+    except Exception as e:
+        logger.debug("Admin count check skipped: %s", e)
+
+
 def _try_auto_push(vault_name: str, fernet) -> None:
     """Helper to auto-push vault changes to sync server if configured."""
     try:
@@ -141,6 +153,7 @@ def create_vault(name, description):
         if description:
             click.echo(f"   Description:  {description}")
         _try_auto_push(name, fernet)
+        _warn_if_low_admins(vm, name)
         click.echo(f"\n💡 Use 'sinduk add --vault {name} ...' to add secrets to this vault.")
         click.echo(f"   Use 'sinduk team add-member {name} <user-id>' to invite team members.")
     except (ValueError, RuntimeError) as e:
@@ -292,6 +305,7 @@ def remove_member(vault_name, user_id, rotate_key):
         if rotate_key:
             click.echo("🔄 Vault encryption key was automatically rotated to revoke removed member's access.")
         _try_auto_push(vault_name, fernet)
+        _warn_if_low_admins(vm, vault_name)
     except (ValueError, PermissionError) as e:
         click.echo(f"❌ {e}")
 
@@ -340,6 +354,7 @@ def set_role(vault_name, user_id, role):
         click.echo(f"✅ Updated {user_id}'s role to '{role}' in vault '{vault_name}'.")
         if fernet:
             _try_auto_push(vault_name, fernet)
+        _warn_if_low_admins(vm, vault_name)
     except (ValueError, PermissionError) as e:
         click.echo(f"❌ {e}")
 
