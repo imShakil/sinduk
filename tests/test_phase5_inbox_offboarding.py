@@ -235,3 +235,130 @@ def test_end_to_end_offboarding_flow(local_web_env, tmp_path):
 
     final_off = srv_client.get("/api/v2/org/offboarding", headers=owner_headers).get_json()["offboarding"]
     assert final_off[0]["status"] == "completed"
+
+
+def test_inbox_and_relay_request_edge_cases_and_cli_offboard(local_web_env, tmp_path, monkeypatch):
+    """Cover error branches in VaultManager inbox, web routes, Relay v2 requests, and `sinduk org offboard`."""
+    from click.testing import CliRunner
+    from sinduk.cli import cli
+
+    vm = VaultManager()
+    fernet = local_web_env["fernet"]
+    vm.create_project("app", envs=["prod"], master_fernet=fernet)
+
+    # VaultManager inbox validation & error branches
+    with pytest.raises(ValueError, match="Unsupported request action"):
+        vm.create_vault_request("app/prod", "invalid_action", "u1", "User 1")
+    with pytest.raises(ValueError, match="not found"):
+        vm.approve_vault_request("app/prod", "req_missing", fernet)
+    with pytest.raises(ValueError, match="not found"):
+        vm.reject_vault_request("app/prod", "req_missing")
+
+    bob = _make_bob_keys()
+    req = vm.create_vault_request("app/prod", "add_member", "", "", role="viewer", sinduk_id=bob["sinduk_id"])
+    vm.approve_vault_request("app/prod", req["id"], fernet)
+    with pytest.raises(ValueError, match="already 'approved'"):
+        vm.approve_vault_request("app/prod", req["id"], fernet)
+
+    all_reqs = vm.list_vault_requests("app/prod", status=None)
+    assert len(all_reqs) == 1 and all_reqs[0]["status"] == "approved"
+
+    # Web UI inbox error responses
+    client = local_web_env["client"]
+    headers = local_web_env["headers"]
+    assert client.get("/api/vaults/missing_vault/inbox", headers=headers).status_code == 400
+    assert client.post("/api/vaults/app%2Fprod/inbox", headers=headers, json={"action": "bad"}).status_code == 400
+    assert client.post("/api/vaults/app%2Fprod/inbox/req_missing/approve", headers=headers).status_code == 400
+    assert client.post("/api/vaults/app%2Fprod/inbox/req_missing/reject", headers=headers).status_code == 400
+
+    # Relay v2 org requests & explicit vault_ids offboarding + `sinduk org offboard` CLI
+    srv_db = SyncServerDB(db_path=str(tmp_path / "relay_edge.db"))
+    srv_app = create_sync_server_app(db=srv_db)
+    srv_client = srv_app.test_client()
+    meta = SQLiteMetaStore(srv_db)
+    meta.init_schema()
+    owner = meta.bootstrap_owner("Owner", "owner-tok")
+    owner_headers = {"Authorization": f"Bearer {owner['token']}"}
+
+    bob_p = srv_client.post(
+        "/api/v2/org/principals", headers=owner_headers, json={"name": "Bob", "kind": "person", "org_role": "member"}
+    ).get_json()
+    bob_id = bob_p["principal"]["id"]
+    bob_headers = {"Authorization": f"Bearer {bob_p['token']}"}
+
+    # Non-admin 403 on org requests and vault requests
+    assert srv_client.post("/api/v2/org/requests", headers=bob_headers, json={}).status_code == 403
+    assert srv_client.get("/api/v2/vaults/app%2Fprod/requests", headers=bob_headers).status_code == 403
+    r_forbid = srv_client.post(
+        "/api/v2/vaults/app%2Fprod/requests/req_1/resolve", headers=bob_headers, json={"status": "approved"}
+    )
+    assert r_forbid.status_code == 403
+
+    # Admin creates org request + validation errors
+    assert (
+        srv_client.post("/api/v2/org/requests", headers=owner_headers, json={"vault_id": "app/prod"}).status_code == 400
+    )
+    r_bad_act = srv_client.post(
+        "/api/v2/org/requests",
+        headers=owner_headers,
+        json={"vault_id": "app/prod", "action": "bad", "subject_user_id": bob_id, "subject_name": "Bob"},
+    )
+    assert r_bad_act.status_code == 400
+    ok_req = srv_client.post(
+        "/api/v2/org/requests",
+        headers=owner_headers,
+        json={
+            "vault_id": "app/prod",
+            "action": "add_member",
+            "subject_user_id": bob_id,
+            "subject_name": "Bob",
+            "role": "editor",
+            "sinduk_id": bob["sinduk_id"],
+        },
+    )
+    assert ok_req.status_code == 201
+    req_id = ok_req.get_json()["request"]["id"]
+
+    # Resolve validation errors
+    r_bad_stat = srv_client.post(
+        f"/api/v2/vaults/app%2Fprod/requests/{req_id}/resolve", headers=owner_headers, json={"status": "bad"}
+    )
+    assert r_bad_stat.status_code == 400
+    r_miss = srv_client.post(
+        "/api/v2/vaults/app%2Fprod/requests/vreq_missing/resolve",
+        headers=owner_headers,
+        json={"status": "approved"},
+    )
+    assert r_miss.status_code == 404
+    assert len(srv_client.get("/api/v2/vaults/app%2Fprod/requests", headers=owner_headers).get_json()["requests"]) == 1
+
+    # Invalid vault_ids in offboard returns 400
+    r_bad_off = srv_client.post(
+        f"/api/v2/org/principals/{bob_id}/offboard", headers=owner_headers, json={"vault_ids": ["../bad"]}
+    )
+    assert r_bad_off.status_code == 400
+
+    # CLI `sinduk org offboard`
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"offboarding": {"status": "pending", "vault_requests": ["vreq_1"]}}
+
+    monkeypatch.setattr("sinduk.commands.org.requests.post", lambda *a, **kw: _FakeResp())
+    cli_res = CliRunner().invoke(
+        cli,
+        [
+            "org",
+            "offboard",
+            bob_id,
+            "--vaults",
+            "app/prod",
+            "--server",
+            "https://relay.example.com",
+            "--token",
+            owner["token"],
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    assert "pending_vault_requests=1" in cli_res.output

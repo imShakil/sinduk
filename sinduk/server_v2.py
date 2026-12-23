@@ -468,7 +468,7 @@ def _handle_grant_vault_acl(store: SyncServerV2Store, vault_id: str):
     perm = str(data.get("perm", "")).strip()
     try:
         entry = store.grant_vault_acl(safe_vault, principal_id, perm)
-    except ValueError as e:
+    except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
@@ -601,7 +601,7 @@ def _handle_resolve_join_request(store: SyncServerV2Store, vault_id: str, reques
             status=status,
             resolved_by=identity.principal_id or identity.token_label,
         )
-    except ValueError as e:
+    except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
@@ -654,7 +654,7 @@ def _handle_create_principal(store: SyncServerV2Store):
 
     try:
         created = store.create_principal(kind=kind, name=name, org_role=org_role, issue_token=True)
-    except ValueError as e:
+    except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
 
     store.log_audit(
@@ -679,7 +679,7 @@ def _handle_update_principal_role(store: SyncServerV2Store, principal_id: str):
 
     try:
         updated = store.set_org_role(principal_id, org_role)
-    except ValueError as e:
+    except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
@@ -773,7 +773,7 @@ def _handle_offboard_principal(store: SyncServerV2Store, principal_id: str):
         res = store.offboard_principal(principal_id, vault_ids=vault_ids)
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
-    except ValueError as e:
+    except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     store.log_audit(
         "offboard_start",
@@ -807,7 +807,7 @@ def _handle_create_vault_request(store: SyncServerV2Store):
             sinduk_id=str(body.get("sinduk_id", "")).strip(),
             safety_code=str(body.get("safety_code", "")).strip(),
         )
-    except ValueError as e:
+    except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     store.log_audit("vault_request_create", vault_id, identity.token_label, detail=f"{action}:{subject_user_id}")
     return jsonify({"request": req}), 201
@@ -831,7 +831,7 @@ def _handle_resolve_vault_request(store: SyncServerV2Store, vault_id: str, reque
         req = store.resolve_vault_request(
             vault_id, request_id, status=status, resolved_by=identity.principal_id or identity.token_label
         )
-    except ValueError as e:
+    except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
