@@ -667,6 +667,8 @@ class VaultManager:
 
     def _check_permission(self, vault_name: str, action: str):
         """Verify the current user has permission to perform an action."""
+        if vault_name not in self._registry[VAULTS_KEY]:
+            self._registry = self._load_registry()
         identity = get_user_identity()
         if not identity:
             raise PermissionError(PERMISSION_ERROR_MSG)
@@ -1123,6 +1125,187 @@ class VaultManager:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Request Inbox Operations (Phase 5)
+    # ------------------------------------------------------------------
+
+    def _ensure_requests_table(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS vault_requests (
+                id TEXT PRIMARY KEY,
+                action TEXT NOT NULL,
+                subject_user_id TEXT NOT NULL,
+                subject_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'viewer',
+                sinduk_id TEXT NOT NULL DEFAULT '',
+                safety_code TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                requested_by TEXT NOT NULL DEFAULT 'org',
+                resolved_by TEXT,
+                created_at INTEGER NOT NULL,
+                resolved_at INTEGER
+            )
+        """)
+
+    def create_vault_request(
+        self,
+        vault_name: str,
+        action: str,
+        subject_user_id: str,
+        subject_name: str,
+        role: str = "viewer",
+        sinduk_id: str = "",
+        safety_code: str = "",
+        requested_by: str = "org",
+    ) -> dict:
+        """Queue a pending add_member or remove_member request in vault_name's local inbox."""
+        if action not in ("add_member", "remove_member"):
+            raise ValueError(f"Unsupported request action: {action!r}")
+        self._check_permission(vault_name, "list_secrets")
+        if sinduk_id and not safety_code:
+            from .core.identity import decode_sinduk_id
+
+            pub = decode_sinduk_id(sinduk_id)
+            safety_code = pub.safety_code
+            subject_user_id = subject_user_id or pub.user_id
+            subject_name = subject_name or pub.name
+
+        req_id = f"req_{uuid.uuid4().hex[:10]}"
+        now = int(time.time())
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_requests_table(conn)
+        conn.execute(
+            "INSERT INTO vault_requests "
+            "(id, action, subject_user_id, subject_name, role, sinduk_id, safety_code, "
+            "status, requested_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+            (req_id, action, subject_user_id, subject_name, role, sinduk_id, safety_code, requested_by, now),
+        )
+        conn.commit()
+        return {
+            "id": req_id,
+            "vault": vault_name,
+            "action": action,
+            "subject_user_id": subject_user_id,
+            "subject_name": subject_name,
+            "role": role,
+            "sinduk_id": sinduk_id,
+            "safety_code": safety_code,
+            "status": "pending",
+            "requested_by": requested_by,
+            "created_at": now,
+        }
+
+    def list_vault_requests(self, vault_name: str, status: str | None = "pending") -> list[dict]:
+        """List requests in vault_name's local inbox."""
+        self._check_permission(vault_name, "list_secrets")
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_requests_table(conn)
+        if status:
+            rows = conn.execute(
+                "SELECT id, action, subject_user_id, subject_name, role, sinduk_id, safety_code, "
+                "status, requested_by, resolved_by, created_at, resolved_at "
+                "FROM vault_requests WHERE status = ? ORDER BY created_at DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, action, subject_user_id, subject_name, role, sinduk_id, safety_code, "
+                "status, requested_by, resolved_by, created_at, resolved_at "
+                "FROM vault_requests ORDER BY created_at DESC"
+            ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "vault": vault_name,
+                "action": r[1],
+                "subject_user_id": r[2],
+                "subject_name": r[3],
+                "role": r[4],
+                "sinduk_id": r[5],
+                "safety_code": r[6],
+                "status": r[7],
+                "requested_by": r[8],
+                "resolved_by": r[9],
+                "created_at": r[10],
+                "resolved_at": r[11],
+            }
+            for r in rows
+        ]
+
+    def approve_vault_request(self, vault_name: str, request_id: str, master_fernet: Fernet) -> dict:
+        """Approve and sign a pending add_member or remove_member request as a vault admin."""
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_requests_table(conn)
+        row = conn.execute(
+            "SELECT action, subject_user_id, subject_name, role, sinduk_id, status FROM vault_requests WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Request '{request_id}' not found in vault '{vault_name}'.")
+        action, subject_id, subject_name, role, sinduk_id, status = row
+        if status != "pending":
+            raise ValueError(f"Request '{request_id}' is already '{status}'.")
+
+        rotated = False
+        if action == "add_member":
+            self._check_permission(vault_name, "add_member")
+            pub_key = None
+            if sinduk_id:
+                from .core.identity import decode_sinduk_id
+
+                pub_ident = decode_sinduk_id(sinduk_id)
+                pub_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
+                subject_id = pub_ident.user_id
+                subject_name = subject_name or pub_ident.name
+            self.add_member(
+                vault_name,
+                subject_id,
+                subject_name,
+                role=role,
+                master_fernet=master_fernet,
+                target_public_key=pub_key,
+            )
+        elif action == "remove_member":
+            self._check_permission(vault_name, "remove_member")
+            self.remove_member(vault_name, subject_id, master_fernet=master_fernet, rotate_key=True)
+            rotated = True
+        else:
+            raise ValueError(f"Unsupported action: {action}")
+
+        now = int(time.time())
+        resolver = get_user_identity().get("user_id", "")
+        conn.execute(
+            "UPDATE vault_requests SET status = 'approved', resolved_by = ?, resolved_at = ? WHERE id = ?",
+            (resolver, now, request_id),
+        )
+        conn.commit()
+        return {
+            "id": request_id,
+            "vault": vault_name,
+            "action": action,
+            "subject_user_id": subject_id,
+            "status": "approved",
+            "rotated": rotated,
+        }
+
+    def reject_vault_request(self, vault_name: str, request_id: str) -> dict:
+        """Reject a pending vault request as a vault admin."""
+        self._check_permission(vault_name, "add_member")
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_requests_table(conn)
+        now = int(time.time())
+        resolver = get_user_identity().get("user_id", "")
+        cur = conn.execute(
+            "UPDATE vault_requests SET status = 'rejected', resolved_by = ?, resolved_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (resolver, now, request_id),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            raise ValueError(f"Pending request '{request_id}' not found in vault '{vault_name}'.")
+        return {"id": request_id, "vault": vault_name, "status": "rejected"}
 
     # ------------------------------------------------------------------
     # Vault Secrets Operations

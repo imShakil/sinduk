@@ -193,7 +193,7 @@ class MetaStore(Protocol):
         """List all vault ACL entries across the org."""
         ...
 
-    def offboard_principal(self, principal_id: str) -> dict[str, Any]:
+    def offboard_principal(self, principal_id: str, vault_ids: list[str] | None = None) -> dict[str, Any]:
         """Deactivate a principal, revoke its tokens, and mark offboarding pending."""
         ...
 
@@ -203,6 +203,28 @@ class MetaStore(Protocol):
 
     def list_offboarding(self) -> list[dict[str, Any]]:
         """List offboarding statuses."""
+        ...
+
+    def create_vault_request(
+        self,
+        vault_id: str,
+        action: str,
+        subject_user_id: str,
+        subject_name: str,
+        requested_by: str,
+        role: str = "viewer",
+        sinduk_id: str = "",
+        safety_code: str = "",
+    ) -> dict[str, Any]:
+        """Queue a pending membership or offboarding request for a vault."""
+        ...
+
+    def list_vault_requests(self, vault_id: str, status: str | None = None) -> list[dict[str, Any]]:
+        """List pending or resolved vault requests."""
+        ...
+
+    def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict[str, Any]:
+        """Mark a vault request approved or rejected."""
         ...
 
 
@@ -380,6 +402,23 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                     status TEXT NOT NULL DEFAULT 'pending',
                     requested_at INTEGER NOT NULL,
                     completed_at INTEGER
+                )
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS vault_requests (
+                    id TEXT PRIMARY KEY,
+                    vault_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    subject_user_id TEXT NOT NULL,
+                    subject_name TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'viewer',
+                    sinduk_id TEXT NOT NULL DEFAULT '',
+                    safety_code TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    requested_by TEXT NOT NULL,
+                    resolved_by TEXT,
+                    created_at INTEGER NOT NULL,
+                    resolved_at INTEGER
                 )
                 """)
             conn.commit()
@@ -821,7 +860,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 """).fetchall()
             return [dict(r) for r in rows]
 
-    def offboard_principal(self, principal_id: str) -> dict[str, Any]:
+    def offboard_principal(self, principal_id: str, vault_ids: list[str] | None = None) -> dict[str, Any]:
         now = int(time.time())
         with self._conn() as conn:
             p = conn.execute("SELECT id, name FROM principals WHERE id = ?", (principal_id,)).fetchone()
@@ -840,8 +879,34 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 """,
                 (principal_id, now),
             )
+            if vault_ids is None:
+                acl_rows = conn.execute(
+                    "SELECT DISTINCT vault_id FROM vault_acl WHERE principal_id = ?", (principal_id,)
+                ).fetchall()
+                target_vaults = [r["vault_id"] for r in acl_rows]
+            else:
+                target_vaults = [validate_vault_id(v) for v in vault_ids]
+
+            created_requests = []
+            for vid in target_vaults:
+                req_id = f"vreq_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    """
+                    INSERT INTO vault_requests
+                    (id, vault_id, action, subject_user_id, subject_name, role, status, requested_by, created_at)
+                    VALUES (?, ?, 'remove_member', ?, ?, 'viewer', 'pending', 'org', ?)
+                    """,
+                    (req_id, vid, principal_id, p["name"], now),
+                )
+                created_requests.append(req_id)
             conn.commit()
-            return {"principal_id": principal_id, "name": p["name"], "status": "pending", "requested_at": now}
+            return {
+                "principal_id": principal_id,
+                "name": p["name"],
+                "status": "pending",
+                "requested_at": now,
+                "vault_requests": created_requests,
+            }
 
     def complete_offboarding(self, principal_id: str) -> dict[str, Any]:
         now = int(time.time())
@@ -864,3 +929,90 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 ORDER BY o.requested_at DESC
                 """).fetchall()
             return [dict(r) for r in rows]
+
+    def create_vault_request(
+        self,
+        vault_id: str,
+        action: str,
+        subject_user_id: str,
+        subject_name: str,
+        requested_by: str,
+        role: str = "viewer",
+        sinduk_id: str = "",
+        safety_code: str = "",
+    ) -> dict[str, Any]:
+        safe_vault = validate_vault_id(vault_id)
+        if action not in ("add_member", "remove_member"):
+            raise ValueError(f"Invalid request action: {action!r}")
+        now = int(time.time())
+        req_id = f"vreq_{uuid.uuid4().hex[:12]}"
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO vault_requests
+                (id, vault_id, action, subject_user_id, subject_name, role, sinduk_id, safety_code,
+                 status, requested_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    req_id,
+                    safe_vault,
+                    action,
+                    subject_user_id,
+                    subject_name,
+                    role,
+                    sinduk_id,
+                    safety_code,
+                    requested_by,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM vault_requests WHERE id = ?", (req_id,)).fetchone()
+            return dict(row)
+
+    def list_vault_requests(self, vault_id: str, status: str | None = None) -> list[dict[str, Any]]:
+        safe_vault = validate_vault_id(vault_id)
+        with self._conn() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM vault_requests WHERE vault_id = ? AND status = ? ORDER BY created_at DESC",
+                    (safe_vault, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM vault_requests WHERE vault_id = ? ORDER BY created_at DESC",
+                    (safe_vault,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict[str, Any]:
+        if status not in ("approved", "rejected"):
+            raise ValueError(f"Invalid resolution status: {status!r}")
+        safe_vault = validate_vault_id(vault_id)
+        now = int(time.time())
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE vault_requests
+                SET status = ?, resolved_by = ?, resolved_at = ?
+                WHERE id = ? AND vault_id = ? AND status = 'pending'
+                """,
+                (status, resolved_by, now, request_id, safe_vault),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"Pending vault request not found: {request_id}")
+            row = conn.execute("SELECT * FROM vault_requests WHERE id = ?", (request_id,)).fetchone()
+            if row and row["action"] == "remove_member" and status == "approved":
+                remaining = conn.execute(
+                    "SELECT COUNT(*) FROM vault_requests "
+                    "WHERE subject_user_id = ? AND action = 'remove_member' AND status = 'pending'",
+                    (row["subject_user_id"],),
+                ).fetchone()[0]
+                if remaining == 0:
+                    conn.execute(
+                        "UPDATE offboarding_requests SET status = 'completed', completed_at = ? WHERE principal_id = ?",
+                        (now, row["subject_user_id"]),
+                    )
+            conn.commit()
+            return dict(row)

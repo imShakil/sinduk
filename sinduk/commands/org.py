@@ -170,3 +170,29 @@ def org_audit(limit: int, server_url: str | None, token: str | None):
             f"[{entry['timestamp']}] {entry['action']} vault={entry['vault_name']} "
             f"principal={entry.get('principal_id') or '-'} label={entry['token_label']} {entry.get('detail', '')}"
         )
+
+
+@org.command("offboard")
+@click.argument("principal_id")
+@click.option("--vaults", default="", help="Comma-separated vault IDs to queue remove_member requests for.")
+@click.option("--server", "server_url", default=None, help="Relay server URL.")
+@click.option("--token", default=None, help="Bearer token.")
+def org_offboard(principal_id: str, vaults: str, server_url: str | None, token: str | None):
+    """Immediately revoke relay access for PRINCIPAL_ID and queue vault offboarding."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    p_q = urllib.parse.quote(principal_id, safe="")
+    payload = {}
+    if vaults.strip():
+        payload["vault_ids"] = [v.strip() for v in vaults.split(",") if v.strip()]
+    resp = requests.post(
+        f"{base_url}/api/v2/org/principals/{p_q}/offboard",
+        json=payload,
+        headers=headers,
+        timeout=15,
+    )
+    data = _handle_response(resp)
+    off = data.get("offboarding", {})
+    click.echo(
+        f"🚫 Offboarding '{principal_id}': status={off.get('status')}, "
+        f"pending_vault_requests={len(off.get('vault_requests', []))}"
+    )
