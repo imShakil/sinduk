@@ -1,14 +1,13 @@
-"""Relay v2 server store, pluggable auth, org principals, vault ACLs, and /api/v2 routes."""
+"""Relay v2 server store, pluggable auth, rate limiting, and /api/v2 routes."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import secrets
 import sqlite3
+import threading
 import time
-import uuid
-from contextlib import contextmanager
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import wraps
 from typing import Protocol
@@ -16,19 +15,37 @@ from typing import Protocol
 from flask import Flask, Response, g, jsonify, request
 
 from .core.transport import TransportError, validate_vault_id
+from .server_storage import (
+    ACL_PERMS,
+    ORG_ROLES,
+    PRINCIPAL_KINDS,
+    BlobStore,
+    ConflictError,
+    FormatError,
+    MetaStore,
+    SQLiteBlobStore,
+    SQLiteMetaStore,
+    inspect_bundle_v2_seq,
+)
 
-PRINCIPAL_KINDS = ("person", "machine")
-ORG_ROLES = ("owner", "org_admin", "member", "auditor", "machine")
-ACL_PERMS = ("read", "write", "owner")
+__all__ = [
+    "ACL_PERMS",
+    "ORG_ROLES",
+    "PRINCIPAL_KINDS",
+    "AuthIdentity",
+    "AuthProvider",
+    "BearerTokenAuthProvider",
+    "ConflictError",
+    "FormatError",
+    "PrincipalRateLimiter",
+    "SyncServerV2Store",
+    "register_v2_routes",
+]
 
 _ERR_INVALID_VAULT_ID = "Invalid vault_id"
 _ERR_VAULT_NOT_FOUND = "Vault not found"
 _ERR_FORBIDDEN = "Forbidden"
 _ERR_OWNER_ONLY_ROLE = "Only org owner can assign owner or org_admin"
-
-
-class ConflictError(Exception):
-    """Raised on ETag / If-None-Match conditional write conflict."""
 
 
 @dataclass(frozen=True)
@@ -92,122 +109,49 @@ class BearerTokenAuthProvider:
         )
 
 
-class SyncServerV2Store:
-    """SQLite store for Relay v2 org principals, vault ACLs, versioned bundles, and audit logs."""
+class PrincipalRateLimiter:
+    """Sliding-window per-principal rate limiter for Relay v2 endpoints."""
 
-    def __init__(self, db) -> None:
+    def __init__(self, max_requests: int = 120, window_seconds: int = 60) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, now: float | None = None) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds)."""
+        ts = now if now is not None else time.monotonic()
+        cutoff = ts - self.window_seconds
+        with self._lock:
+            bucket = self._buckets[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, int(bucket[0] + self.window_seconds - ts) + 1)
+                return False, retry_after
+            bucket.append(ts)
+            return True, 0
+
+
+class SyncServerV2Store:
+    """Facade combining MetaStore and BlobStore for Relay v2."""
+
+    def __init__(
+        self,
+        db,
+        meta_store: MetaStore | None = None,
+        blob_store: BlobStore | None = None,
+    ) -> None:
         self.db = db
+        self.meta: MetaStore = meta_store or SQLiteMetaStore(db)
+        self.blobs: BlobStore = blob_store or SQLiteBlobStore(db)
         self.init_schema()
 
-    @contextmanager
-    def _conn(self):
-        with self.db._get_conn() as conn:
-            conn.row_factory = sqlite3.Row
-            yield conn
-
     def init_schema(self) -> None:
-        """Ensure v2 tables and columns exist without breaking v1 schema."""
-        with self._conn() as conn:
-            token_cols = {r[1] for r in conn.execute("PRAGMA table_info(tokens)").fetchall()}
-            if "principal_id" not in token_cols:
-                conn.execute("ALTER TABLE tokens ADD COLUMN principal_id TEXT")
-
-            audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(server_audit)").fetchall()}
-            if "principal_id" not in audit_cols:
-                conn.execute("ALTER TABLE server_audit ADD COLUMN principal_id TEXT")
-            if "detail" not in audit_cols:
-                conn.execute("ALTER TABLE server_audit ADD COLUMN detail TEXT")
-
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS principals (
-                    id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    org_role TEXT NOT NULL,
-                    active INTEGER NOT NULL DEFAULT 1,
-                    created_at INTEGER NOT NULL
-                )
-                """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS devices (
-                    id TEXT PRIMARY KEY,
-                    principal_id TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    created_at INTEGER NOT NULL
-                )
-                """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS vault_acl (
-                    vault_id TEXT NOT NULL,
-                    principal_id TEXT NOT NULL,
-                    perm TEXT NOT NULL,
-                    granted_at INTEGER NOT NULL,
-                    PRIMARY KEY (vault_id, principal_id)
-                )
-                """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS vault_blobs_v2 (
-                    vault_id TEXT PRIMARY KEY,
-                    blob BLOB NOT NULL,
-                    version INTEGER NOT NULL,
-                    etag TEXT NOT NULL,
-                    updated_by TEXT,
-                    updated_at INTEGER NOT NULL
-                )
-                """)
-            conn.commit()
-
-    def _issue_token_for_principal(self, conn, principal_id: str, label: str, role: str = "member") -> str:
-        raw_token = f"sinduk_tok_{secrets.token_urlsafe(32)}"
-        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-        token_id = uuid.uuid4().hex[:8]
-        conn.execute(
-            """
-            INSERT INTO tokens (id, name, token_hash, role, created_at, active, principal_id)
-            VALUES (?, ?, ?, ?, ?, 1, ?)
-            """,
-            (token_id, label, token_hash, role, int(time.time()), principal_id),
-        )
-        return raw_token
+        self.meta.init_schema()
 
     def bootstrap_owner(self, name: str, token_label: str | None = None) -> dict:
-        """Bootstrap the first active org owner principal and issue its bearer token."""
-        resolved_label = token_label or "bootstrap-owner"
-        clean_name = (name or "").strip()
-        if not clean_name:
-            raise ValueError("Owner name is required")
-
-        with self._conn() as conn:
-            existing = conn.execute(
-                "SELECT id FROM principals WHERE org_role = 'owner' AND active = 1 LIMIT 1"
-            ).fetchone()
-            if existing is not None:
-                raise ValueError("An active org owner already exists")
-
-            principal_id = str(uuid.uuid4())
-            now = int(time.time())
-            conn.execute(
-                """
-                INSERT INTO principals (id, kind, name, org_role, active, created_at)
-                VALUES (?, 'person', ?, 'owner', 1, ?)
-                """,
-                (principal_id, clean_name, now),
-            )
-            raw_token = self._issue_token_for_principal(conn, principal_id, resolved_label)
-            conn.commit()
-
-        return {
-            "principal": {
-                "id": principal_id,
-                "kind": "person",
-                "name": clean_name,
-                "org_role": "owner",
-                "active": True,
-                "created_at": now,
-            },
-            "token": raw_token,
-        }
+        return self.meta.bootstrap_owner(name=name, token_label=token_label)
 
     def create_principal(
         self,
@@ -217,174 +161,39 @@ class SyncServerV2Store:
         issue_token: bool = True,
         token_label: str | None = None,
     ) -> dict:
-        """Create a person or machine principal in the organization."""
-        if kind not in PRINCIPAL_KINDS:
-            raise ValueError(f"Invalid principal kind: {kind!r}")
-        if org_role not in ORG_ROLES:
-            raise ValueError(f"Invalid org_role: {org_role!r}")
-        if kind == "machine" and org_role != "machine":
-            raise ValueError("Machine principals must use org_role='machine'")
-        clean_name = (name or "").strip()
-        if not clean_name:
-            raise ValueError("Principal name is required")
-
-        principal_id = str(uuid.uuid4())
-        now = int(time.time())
-        raw_token: str | None = None
-
-        with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO principals (id, kind, name, org_role, active, created_at)
-                VALUES (?, ?, ?, ?, 1, ?)
-                """,
-                (principal_id, kind, clean_name, org_role, now),
-            )
-            if issue_token:
-                label = token_label or f"{kind}:{clean_name}"
-                raw_token = self._issue_token_for_principal(conn, principal_id, label)
-            conn.commit()
-
-        result: dict = {
-            "principal": {
-                "id": principal_id,
-                "kind": kind,
-                "name": clean_name,
-                "org_role": org_role,
-                "active": True,
-                "created_at": now,
-            }
-        }
-        if raw_token is not None:
-            result["token"] = raw_token
-        return result
+        return self.meta.create_principal(kind, name, org_role, issue_token=issue_token, token_label=token_label)
 
     def list_principals(self) -> list[dict]:
-        """List all principals in creation order."""
-        with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT id, kind, name, org_role, active, created_at FROM principals ORDER BY created_at ASC"
-            ).fetchall()
-            return [
-                {
-                    "id": r["id"],
-                    "kind": r["kind"],
-                    "name": r["name"],
-                    "org_role": r["org_role"],
-                    "active": bool(r["active"]),
-                    "created_at": r["created_at"],
-                }
-                for r in rows
-            ]
+        return self.meta.list_principals()
 
     def get_principal(self, principal_id: str) -> dict | None:
-        """Fetch a single principal by ID."""
-        with self._conn() as conn:
-            r = conn.execute(
-                "SELECT id, kind, name, org_role, active, created_at FROM principals WHERE id = ?",
-                (principal_id,),
-            ).fetchone()
-            if r is None:
-                return None
-            return {
-                "id": r["id"],
-                "kind": r["kind"],
-                "name": r["name"],
-                "org_role": r["org_role"],
-                "active": bool(r["active"]),
-                "created_at": r["created_at"],
-            }
+        return self.meta.get_principal(principal_id)
 
     def set_org_role(self, principal_id: str, org_role: str) -> dict:
-        """Update the org role of an existing principal."""
-        if org_role not in ORG_ROLES:
-            raise ValueError(f"Invalid org_role: {org_role!r}")
-        with self._conn() as conn:
-            row = conn.execute("SELECT kind FROM principals WHERE id = ?", (principal_id,)).fetchone()
-            if row is None:
-                raise LookupError(f"Principal not found: {principal_id}")
-            if row["kind"] == "machine" and org_role != "machine":
-                raise ValueError("Machine principals must remain org_role='machine'")
-            conn.execute("UPDATE principals SET org_role = ? WHERE id = ?", (org_role, principal_id))
-            conn.commit()
-        updated = self.get_principal(principal_id)
-        if updated is None:
-            raise LookupError(f"Principal not found: {principal_id}")
-        return updated
+        return self.meta.set_org_role(principal_id, org_role)
 
     def grant_vault_acl(self, vault_id: str, principal_id: str, perm: str) -> dict:
-        """Grant or update a principal's ACL permission for a vault_id."""
-        safe_vault = validate_vault_id(vault_id)
-        if perm not in ACL_PERMS:
-            raise ValueError(f"Invalid ACL permission: {perm!r}")
-        now = int(time.time())
-        with self._conn() as conn:
-            p = conn.execute("SELECT id FROM principals WHERE id = ? AND active = 1", (principal_id,)).fetchone()
-            if p is None:
-                raise LookupError(f"Active principal not found: {principal_id}")
-            conn.execute(
-                """
-                INSERT INTO vault_acl (vault_id, principal_id, perm, granted_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(vault_id, principal_id) DO UPDATE SET
-                    perm = excluded.perm,
-                    granted_at = excluded.granted_at
-                """,
-                (safe_vault, principal_id, perm, now),
-            )
-            conn.commit()
-        return {"vault_id": safe_vault, "principal_id": principal_id, "perm": perm, "granted_at": now}
+        return self.meta.grant_vault_acl(vault_id, principal_id, perm)
 
     def revoke_vault_acl(self, vault_id: str, principal_id: str) -> bool:
-        """Revoke a principal's ACL entry on a vault."""
-        safe_vault = validate_vault_id(vault_id)
-        with self._conn() as conn:
-            cur = conn.execute(
-                "DELETE FROM vault_acl WHERE vault_id = ? AND principal_id = ?",
-                (safe_vault, principal_id),
-            )
-            conn.commit()
-            return cur.rowcount > 0
+        return self.meta.revoke_vault_acl(vault_id, principal_id)
 
     def get_vault_acl_perm(self, vault_id: str, principal_id: str | None) -> str | None:
-        """Return the principal's ACL permission for vault_id, or None if absent."""
-        if not principal_id:
-            return None
-        safe_vault = validate_vault_id(vault_id)
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT perm FROM vault_acl WHERE vault_id = ? AND principal_id = ?",
-                (safe_vault, principal_id),
-            ).fetchone()
-            return row["perm"] if row is not None else None
+        return self.meta.get_vault_acl_perm(vault_id, principal_id)
 
     def list_vault_acl(self, vault_id: str) -> list[dict]:
-        """List ACL entries for a vault_id."""
-        safe_vault = validate_vault_id(vault_id)
-        with self._conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT a.vault_id, a.principal_id, a.perm, a.granted_at, p.name, p.kind, p.org_role
-                FROM vault_acl a
-                JOIN principals p ON p.id = a.principal_id
-                WHERE a.vault_id = ?
-                ORDER BY a.granted_at ASC
-                """,
-                (safe_vault,),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        return self.meta.list_vault_acl(vault_id)
 
     def read_bundle_v2(self, vault_id: str) -> tuple[bytes, str, int] | None:
-        """Return (blob, etag, version) for vault_id, or None if not stored yet."""
-        safe_vault = validate_vault_id(vault_id)
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT blob, etag, version FROM vault_blobs_v2 WHERE vault_id = ?",
-                (safe_vault,),
-            ).fetchone()
-            if row is None:
-                return None
-            return bytes(row["blob"]), row["etag"], int(row["version"])
+        res = self.blobs.get_blob(vault_id)
+        if res is None:
+            return None
+        blob, etag, version, _ = res
+        return blob, etag, version
+
+    def current_etag(self, vault_id: str) -> str | None:
+        res = self.blobs.get_blob(vault_id)
+        return res[1] if res is not None else None
 
     def write_bundle_v2(
         self,
@@ -394,42 +203,47 @@ class SyncServerV2Store:
         if_match: str | None = None,
         if_none_match: str | None = None,
     ) -> tuple[str, int]:
-        """Conditionally write a ciphertext bundle for vault_id and return (etag, version)."""
-        safe_vault = validate_vault_id(vault_id)
-        new_etag = hashlib.sha256(blob).hexdigest()
-        now = int(time.time())
+        bundle_seq = inspect_bundle_v2_seq(blob)
+        return self.blobs.put_blob(
+            vault_id=vault_id,
+            blob=blob,
+            updated_by=updated_by,
+            bundle_seq=bundle_seq,
+            if_match=if_match,
+            if_none_match=if_none_match,
+        )
 
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT version, etag FROM vault_blobs_v2 WHERE vault_id = ?",
-                (safe_vault,),
-            ).fetchone()
-            existing_etag = row["etag"] if row is not None else None
-            next_version = (int(row["version"]) + 1) if row is not None else 1
+    def create_invite(self, vault_id: str, invite_id: str, secret_hash: str, created_by: str, expires_at: int) -> dict:
+        return self.meta.create_invite(vault_id, invite_id, secret_hash, created_by, expires_at)
 
-            if if_none_match == "*" and existing_etag is not None:
-                raise ConflictError(f"Vault bundle already exists for {safe_vault}")
-            if if_match is not None:
-                expected = if_match.strip('"')
-                if existing_etag is None or not hmac.compare_digest(existing_etag, expected):
-                    raise ConflictError(f"ETag mismatch for {safe_vault}")
+    def consume_invite_and_create_request(
+        self,
+        vault_id: str,
+        invite_id: str,
+        secret: str,
+        requester_user_id: str,
+        requester_name: str,
+        sinduk_id: str,
+        safety_code: str,
+    ) -> dict:
+        return self.meta.consume_invite_and_create_request(
+            vault_id=vault_id,
+            invite_id=invite_id,
+            secret=secret,
+            requester_user_id=requester_user_id,
+            requester_name=requester_name,
+            sinduk_id=sinduk_id,
+            safety_code=safety_code,
+        )
 
-            conn.execute(
-                """
-                INSERT INTO vault_blobs_v2 (vault_id, blob, version, etag, updated_by, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(vault_id) DO UPDATE SET
-                    blob = excluded.blob,
-                    version = excluded.version,
-                    etag = excluded.etag,
-                    updated_by = excluded.updated_by,
-                    updated_at = excluded.updated_at
-                """,
-                (safe_vault, blob, next_version, new_etag, updated_by, now),
-            )
-            conn.commit()
+    def list_join_requests(self, vault_id: str, status: str | None = None) -> list[dict]:
+        return self.meta.list_join_requests(vault_id, status=status)
 
-        return new_etag, next_version
+    def get_join_request(self, vault_id: str, request_id: str) -> dict | None:
+        return self.meta.get_join_request(vault_id, request_id)
+
+    def resolve_join_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict:
+        return self.meta.resolve_join_request(vault_id, request_id, status, resolved_by)
 
     def log_audit(
         self,
@@ -439,30 +253,10 @@ class SyncServerV2Store:
         principal_id: str | None = None,
         detail: str = "",
     ) -> None:
-        """Record an access or administrative event in server_audit."""
-        with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO server_audit (id, token_id, vault_name, action, ip, timestamp, principal_id, detail)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (uuid.uuid4().hex[:12], token_label, vault_name, action, "", int(time.time()), principal_id, detail),
-            )
-            conn.commit()
+        self.meta.log_audit(action, vault_name, token_label, principal_id=principal_id, detail=detail)
 
     def list_audit(self, limit: int = 100) -> list[dict]:
-        """Return recent audit entries."""
-        with self._conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, timestamp, action, vault_name, token_id AS token_label, detail, principal_id
-                FROM server_audit
-                ORDER BY timestamp DESC, rowid DESC
-                LIMIT ?
-                """,
-                (max(1, min(limit, 500)),),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        return self.meta.list_audit(limit=limit)
 
 
 def _extract_bearer_token() -> str:
@@ -474,7 +268,7 @@ def _extract_bearer_token() -> str:
     return ""
 
 
-def _build_require_v2_auth(auth_provider: AuthProvider):
+def _build_require_v2_auth(auth_provider: AuthProvider, limiter: PrincipalRateLimiter):
     def require_v2_auth(f):
         @wraps(f)
         def decorated(*args, **kwargs):
@@ -484,6 +278,12 @@ def _build_require_v2_auth(auth_provider: AuthProvider):
             identity = auth_provider.authenticate(token)
             if identity is None:
                 return jsonify({"error": "Invalid or revoked token"}), 401
+            rate_key = identity.principal_id or identity.token_hash
+            allowed, retry_after = limiter.allow(rate_key)
+            if not allowed:
+                resp = jsonify({"error": "Rate limit exceeded", "retry_after": retry_after})
+                resp.headers["Retry-After"] = str(retry_after)
+                return resp, 429
             g.v2_identity = identity
             return f(*args, **kwargs)
 
@@ -567,9 +367,11 @@ def _handle_put_bundle_v2(store: SyncServerV2Store, vault_id: str):
             if_match=request.headers.get("If-Match"),
             if_none_match=request.headers.get("If-None-Match"),
         )
+    except FormatError as e:
+        return jsonify({"error": str(e)}), 400
     except ConflictError as e:
         store.log_audit("bundle.write.conflict", safe_vault, identity.token_label, identity.principal_id, str(e))
-        return jsonify({"error": str(e)}), 409
+        return jsonify({"error": str(e), "etag": store.current_etag(safe_vault)}), 409
 
     store.log_audit("bundle.write", safe_vault, identity.token_label, identity.principal_id, f"v{version}")
     resp = jsonify({"status": "ok", "vault_id": safe_vault, "version": version, "etag": etag})
@@ -656,6 +458,130 @@ def _register_acl_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @require_auth
     def revoke_vault_acl_route(vault_id: str, principal_id: str):
         return _handle_revoke_vault_acl(store, vault_id, principal_id)
+
+
+def _handle_create_invite(store: SyncServerV2Store, vault_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_vault_acl(store, safe_vault, identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    data = request.get_json(silent=True) or {}
+    invite_id = str(data.get("invite_id", "")).strip()
+    secret_hash = str(data.get("secret_hash", "")).strip()
+    expires_at = int(data.get("expires_at") or (int(time.time()) + 24 * 3600))
+    if not invite_id or not secret_hash:
+        return jsonify({"error": "invite_id and secret_hash are required"}), 400
+
+    created = store.create_invite(
+        vault_id=safe_vault,
+        invite_id=invite_id,
+        secret_hash=secret_hash,
+        created_by=identity.principal_id or identity.token_label,
+        expires_at=expires_at,
+    )
+    store.log_audit("invite.create", safe_vault, identity.token_label, identity.principal_id, invite_id)
+    return jsonify(created), 201
+
+
+def _handle_submit_join_request(store: SyncServerV2Store, vault_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    invite_id = str(data.get("invite_id", "")).strip()
+    secret = str(data.get("secret", "")).strip()
+    requester_user_id = str(data.get("user_id", "")).strip()
+    requester_name = str(data.get("name", "")).strip()
+    sinduk_id = str(data.get("sinduk_id", "")).strip()
+    safety_code = str(data.get("safety_code", "")).strip()
+    if not all((invite_id, secret, requester_user_id, requester_name, sinduk_id)):
+        return jsonify({"error": "Missing required join-request fields"}), 400
+
+    try:
+        req_doc = store.consume_invite_and_create_request(
+            vault_id=safe_vault,
+            invite_id=invite_id,
+            secret=secret,
+            requester_user_id=requester_user_id,
+            requester_name=requester_name,
+            sinduk_id=sinduk_id,
+            safety_code=safety_code,
+        )
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 409
+
+    store.log_audit("join_request.submit", safe_vault, requester_user_id, detail=req_doc["id"])
+    return jsonify({"request": req_doc}), 201
+
+
+def _handle_list_join_requests(store: SyncServerV2Store, vault_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_vault_acl(store, safe_vault, identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    status_filter = request.args.get("status")
+    return jsonify({"vault_id": safe_vault, "requests": store.list_join_requests(safe_vault, status=status_filter)})
+
+
+def _handle_resolve_join_request(store: SyncServerV2Store, vault_id: str, request_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_vault_acl(store, safe_vault, identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    data = request.get_json(silent=True) or {}
+    status = str(data.get("status", "")).strip()
+    try:
+        resolved = store.resolve_join_request(
+            vault_id=safe_vault,
+            request_id=request_id,
+            status=status,
+            resolved_by=identity.principal_id or identity.token_label,
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+
+    store.log_audit(
+        "join_request.resolve", safe_vault, identity.token_label, identity.principal_id, f"{request_id}:{status}"
+    )
+    return jsonify({"request": resolved}), 200
+
+
+def _register_invite_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
+    @app.route("/api/v2/vaults/<vault_id>/invites", methods=["POST"])
+    @require_auth
+    def create_invite_route(vault_id: str):
+        return _handle_create_invite(store, vault_id)
+
+    @app.route("/api/v2/vaults/<vault_id>/join-requests", methods=["POST"])
+    def submit_join_request_route(vault_id: str):
+        return _handle_submit_join_request(store, vault_id)
+
+    @app.route("/api/v2/vaults/<vault_id>/join-requests", methods=["GET"])
+    @require_auth
+    def list_join_requests_route(vault_id: str):
+        return _handle_list_join_requests(store, vault_id)
+
+    @app.route("/api/v2/vaults/<vault_id>/join-requests/<request_id>/resolve", methods=["POST"])
+    @require_auth
+    def resolve_join_request_route(vault_id: str, request_id: str):
+        return _handle_resolve_join_request(store, vault_id, request_id)
 
 
 def _handle_list_principals(store: SyncServerV2Store):
@@ -754,11 +680,15 @@ def register_v2_routes(
     app: Flask,
     db,
     auth_provider: AuthProvider | None = None,
+    meta_store: MetaStore | None = None,
+    blob_store: BlobStore | None = None,
+    rate_limiter: PrincipalRateLimiter | None = None,
 ) -> SyncServerV2Store:
     """Register Relay /api/v2 endpoints on the given Flask app and return the v2 store."""
-    store = SyncServerV2Store(db)
+    store = SyncServerV2Store(db, meta_store=meta_store, blob_store=blob_store)
     provider = auth_provider or BearerTokenAuthProvider(db)
-    require_auth = _build_require_v2_auth(provider)
+    limiter = rate_limiter or PrincipalRateLimiter()
+    require_auth = _build_require_v2_auth(provider, limiter)
 
     @app.route("/api/v2/health", methods=["GET"])
     def health_v2():
@@ -781,5 +711,6 @@ def register_v2_routes(
 
     _register_bundle_v2_routes(app, store, require_auth)
     _register_acl_v2_routes(app, store, require_auth)
+    _register_invite_v2_routes(app, store, require_auth)
     _register_org_v2_routes(app, store, require_auth)
     return store

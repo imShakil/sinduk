@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import struct
 import threading
 import uuid
 
@@ -49,6 +51,11 @@ def server_ctx(tmp_path):
 
 def _auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def _v2_blob(seq: int, label: str = "blob") -> bytes:
+    header = json.dumps({"format": 2, "bundle_seq": seq, "label": label}).encode("utf-8")
+    return b"SINDUK\x02" + struct.pack(">I", len(header)) + header + b"{}"
 
 
 def test_folder_transport_protocol_and_conditional_writes(tmp_path):
@@ -113,9 +120,10 @@ def test_relay_v2_acl_404_vs_403_and_conditional_writes(server_ctx):
     assert resp_ro_put.status_code == 403
 
     # Writer creates vault_a and vault_b independently (vault_id namespacing)
+    blob_a1 = _v2_blob(1, "a1")
     resp_w1 = client.put(
         f"/api/v2/vaults/{vault_a}/bundle",
-        data=b"ciphertext-a-1",
+        data=blob_a1,
         headers={**_auth_headers(writer["token"]), "If-None-Match": "*"},
     )
     assert resp_w1.status_code == 200
@@ -123,7 +131,7 @@ def test_relay_v2_acl_404_vs_403_and_conditional_writes(server_ctx):
 
     resp_w2 = client.put(
         f"/api/v2/vaults/{vault_b}/bundle",
-        data=b"ciphertext-b-1",
+        data=_v2_blob(1, "b1"),
         headers={**_auth_headers(writer["token"]), "If-None-Match": "*"},
     )
     assert resp_w2.status_code == 200
@@ -132,7 +140,7 @@ def test_relay_v2_acl_404_vs_403_and_conditional_writes(server_ctx):
     # Stale If-Match -> 409
     resp_conflict = client.put(
         f"/api/v2/vaults/{vault_a}/bundle",
-        data=b"ciphertext-a-stale",
+        data=_v2_blob(2, "a-stale"),
         headers={**_auth_headers(writer["token"]), "If-Match": '"bad-etag"'},
     )
     assert resp_conflict.status_code == 409
@@ -140,7 +148,7 @@ def test_relay_v2_acl_404_vs_403_and_conditional_writes(server_ctx):
     # Reader can read vault_a, but still gets 404 on vault_b
     resp_r = client.get(f"/api/v2/vaults/{vault_a}/bundle", headers=_auth_headers(reader["token"]))
     assert resp_r.status_code == 200
-    assert resp_r.data == b"ciphertext-a-1"
+    assert resp_r.data == blob_a1
     assert client.get(f"/api/v2/vaults/{vault_b}/bundle", headers=_auth_headers(reader["token"])).status_code == 404
 
     # Owner without explicit vault_acl also gets 404 on bundle read (no implicit ciphertext access)
@@ -281,18 +289,20 @@ def test_relay_transport_http_end_to_end(server_ctx):
         assert isinstance(w_transport, Transport)
 
         assert w_transport.read(vault_id) is None
-        etag1 = w_transport.write(vault_id, b"relay-blob-v1", if_none_match="*")
-        assert w_transport.read(vault_id) == (b"relay-blob-v1", etag1)
+        blob1 = _v2_blob(1, "relay-v1")
+        etag1 = w_transport.write(vault_id, blob1, if_none_match="*")
+        assert w_transport.read(vault_id) == (blob1, etag1)
 
         with pytest.raises(TransportConflictError):
-            w_transport.write(vault_id, b"relay-blob-dup", if_none_match="*")
+            w_transport.write(vault_id, _v2_blob(2, "relay-dup"), if_none_match="*")
 
         with pytest.raises(TransportForbiddenError):
-            r_transport.write(vault_id, b"reader-forbidden", if_match=etag1)
+            r_transport.write(vault_id, _v2_blob(2, "reader-forbidden"), if_match=etag1)
 
-        etag2 = w_transport.write(vault_id, b"relay-blob-v2", if_match=etag1)
+        blob2 = _v2_blob(2, "relay-v2")
+        etag2 = w_transport.write(vault_id, blob2, if_match=etag1)
         assert etag2 != etag1
-        assert r_transport.read(vault_id) == (b"relay-blob-v2", etag2)
+        assert r_transport.read(vault_id) == (blob2, etag2)
     finally:
         httpd.shutdown()
 

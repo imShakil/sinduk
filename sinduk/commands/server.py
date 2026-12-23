@@ -42,6 +42,17 @@ def _get_pid_from_file():
         return None
 
 
+def _serve_app(app, host: str, port: int) -> None:
+    """Serve the Flask WSGI app with waitress in production, falling back to Flask if absent."""
+    try:
+        from waitress import serve  # type: ignore
+
+        serve(app, host=host, port=port, threads=8)
+    except ImportError:
+        logger.warning("waitress is not installed; falling back to Flask built-in server.")
+        app.run(host=host, port=port, debug=False)
+
+
 def _clean_stale_pid():
     if os.path.exists(SERVER_PID_PATH):
         try:
@@ -141,7 +152,7 @@ def server_start(host, port, daemon):
         _write_state(os.getpid(), host, port)
         try:
             app = create_sync_server_app()
-            app.run(host=host, port=port, debug=False)
+            _serve_app(app, host, port)
         finally:
             _clear_state()
 

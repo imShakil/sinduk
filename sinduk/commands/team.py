@@ -388,3 +388,193 @@ def delete_vault_cmd(name):
         click.echo(f"🗑️  Vault '{name}' has been permanently deleted.")
     except (ValueError, PermissionError) as e:
         click.echo(f"❌ {e}")
+
+
+def _resolve_team_relay(server_url: str | None, token: str | None) -> tuple[str, str]:
+    from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
+
+    res_url, res_token = resolve_server_params(server_url, token)
+    if not res_url or not res_token:
+        raise click.ClickException("Relay server URL and token are required.")
+    clean_url, err = _normalize_and_validate_server_url(res_url)
+    if err or not clean_url:
+        raise click.ClickException(err or "Invalid relay server URL.")
+    return clean_url, res_token
+
+
+@team.command("invite")
+@click.argument("vault_name")
+@click.option("--server", "server_url", default=None, help="Relay v2 server URL.")
+@click.option("--token", default=None, help="Relay bearer token.")
+@click.option("--ttl-hours", default=24, show_default=True, help="Invite expiration in hours.")
+def team_invite(vault_name: str, server_url: str | None, token: str | None, ttl_hours: int):
+    """Create a one-time join-request invite token (no vault key included)."""
+    import time
+    import uuid
+    import urllib.parse
+    import requests  # type: ignore
+    from ..core.invites import encode_invite_token, generate_invite_secret
+
+    identity = get_user_identity()
+    if not identity:
+        click.echo(NO_IDENTITY_MSG)
+        return
+
+    res_url, res_token = _resolve_team_relay(server_url, token)
+
+    vm = VaultManager()
+    vault_data = vm.get_vault(vault_name)
+    if not vault_data:
+        raise click.ClickException(f"Vault '{vault_name}' not found.")
+    vault_id = vault_data.get("vault_id") or vault_name
+
+    invite_id = str(uuid.uuid4())
+    raw_secret, secret_hash = generate_invite_secret()
+    expires_at = int(time.time()) + max(1, ttl_hours) * 3600
+
+    resp = requests.post(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
+        f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/invites",
+        json={"invite_id": invite_id, "secret_hash": secret_hash, "expires_at": expires_at},
+        headers={"Authorization": f"Bearer {res_token}"},
+        timeout=15,
+    )
+    if resp.status_code >= 400:
+        raise click.ClickException(f"Failed to register invite ({resp.status_code}): {resp.text}")
+
+    inv_token = encode_invite_token(
+        server_url=res_url,
+        vault_id=vault_id,
+        invite_id=invite_id,
+        secret=raw_secret,
+        inviter_fingerprint=identity.get("fingerprint", ""),
+        expires_at=expires_at,
+    )
+    click.echo(f"Share this one-time join invite (valid {ttl_hours}h, contains no vault key):")
+    click.echo(inv_token)
+
+
+@team.command("join")
+@click.argument("invite_token")
+def team_join(invite_token: str):
+    """Submit a join request using a one-time `sinduk_inv_...` token."""
+    import urllib.parse
+    import requests  # type: ignore
+    from ..core.invites import decode_invite_token
+
+    identity = get_user_identity()
+    if not identity or not identity.get("sinduk_id"):
+        click.echo(NO_IDENTITY_MSG)
+        return
+
+    try:
+        inv = decode_invite_token(invite_token)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+
+    resp = requests.post(
+        f"{inv.server_url}/api/v2/vaults/{urllib.parse.quote(inv.vault_id, safe='')}/join-requests",
+        json={
+            "invite_id": inv.invite_id,
+            "secret": inv.secret,
+            "user_id": identity["user_id"],
+            "name": identity["user_name"],
+            "sinduk_id": identity["sinduk_id"],
+            "safety_code": identity.get("safety_code", ""),
+        },
+        timeout=15,
+    )
+    if resp.status_code >= 400:
+        raise click.ClickException(f"Join request failed ({resp.status_code}): {resp.text}")
+
+    req_doc = resp.json()["request"]
+    click.echo(f"✅ Join request submitted (id={req_doc['id']}). Ask an admin to run:")
+    click.echo(f"   sinduk team requests <vault>  # verify safety code: {identity.get('safety_code', '—')}")
+
+
+@team.command("requests")
+@click.argument("vault_name")
+@click.option("--server", "server_url", default=None, help="Relay v2 server URL.")
+@click.option("--token", default=None, help="Relay bearer token.")
+def team_requests(vault_name: str, server_url: str | None, token: str | None):
+    """List pending join requests for a vault on the Relay v2 server."""
+    import urllib.parse
+    import requests  # type: ignore
+
+    res_url, res_token = _resolve_team_relay(server_url, token)
+
+    vm = VaultManager()
+    vault_data = vm.get_vault(vault_name)
+    vault_id = (vault_data.get("vault_id") if vault_data else None) or vault_name
+
+    resp = requests.get(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
+        f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/join-requests",
+        params={"status": "pending"},
+        headers={"Authorization": f"Bearer {res_token}"},
+        timeout=15,
+    )
+    if resp.status_code >= 400:
+        raise click.ClickException(f"Failed to list requests ({resp.status_code}): {resp.text}")
+
+    reqs = resp.json().get("requests", [])
+    if not reqs:
+        click.echo("No pending join requests.")
+        return
+    for r in reqs:
+        click.echo(
+            f"{r['id']}  {r['requester_name']} ({r['requester_user_id']})  "
+            f"safety_code={r['safety_code']}  sinduk_id={r['sinduk_id']}"
+        )
+
+
+@team.command("approve")
+@click.argument("vault_name")
+@click.argument("request_id")
+@click.option("--role", type=click.Choice(["viewer", "editor", "admin"]), default="editor", show_default=True)
+@click.option("--server", "server_url", default=None, help="Relay v2 server URL.")
+@click.option("--token", default=None, help="Relay bearer token.")
+@master_password_required
+def team_approve(vault_name: str, request_id: str, role: str, server_url: str | None, token: str | None):
+    """Approve a pending join request by signing `add_member` locally."""
+    import base64
+    import urllib.parse
+    import requests  # type: ignore
+    from ..core.identity import decode_sinduk_id
+
+    res_url, res_token = _resolve_team_relay(server_url, token)
+
+    store = SecretStore()
+    fernet = store.require_fernet()
+    vm = VaultManager()
+    vault_data = vm.get_vault(vault_name)
+    vault_id = (vault_data.get("vault_id") if vault_data else None) or vault_name
+
+    resp = requests.get(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
+        f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/join-requests",
+        params={"status": "pending"},
+        headers={"Authorization": f"Bearer {res_token}"},
+        timeout=15,
+    )
+    if resp.status_code >= 400:
+        raise click.ClickException(f"Failed to fetch requests ({resp.status_code}): {resp.text}")
+
+    match = next((r for r in resp.json().get("requests", []) if r["id"] == request_id), None)
+    if not match:
+        raise click.ClickException(f"Pending join request '{request_id}' not found.")
+
+    pub_ident = decode_sinduk_id(match["sinduk_id"])
+    pub_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
+    vm.add_member(vault_name, pub_ident.user_id, pub_ident.name, role, fernet, target_public_key=pub_key)
+
+    v_q = urllib.parse.quote(vault_id, safe="")
+    r_q = urllib.parse.quote(request_id, safe="")
+    res_resolve = requests.post(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
+        f"{res_url}/api/v2/vaults/{v_q}/join-requests/{r_q}/resolve",
+        json={"status": "approved"},
+        headers={"Authorization": f"Bearer {res_token}"},
+        timeout=15,
+    )
+    if res_resolve.status_code >= 400:
+        raise click.ClickException(f"Failed to mark request approved ({res_resolve.status_code}): {res_resolve.text}")
+
+    click.echo(f"✅ Approved {pub_ident.name} ({pub_ident.user_id}) as '{role}' on '{vault_name}'.")
+    _try_auto_push(vault_name, fernet)
