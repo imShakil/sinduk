@@ -1475,7 +1475,7 @@ class VaultManager:
         secret_ids = [r[0] for r in conn.execute("SELECT DISTINCT vault_secret_id FROM secret_revisions").fetchall()]
         for sid in secret_ids:
             old_revs = conn.execute(
-                "SELECT rev FROM secret_revisions WHERE vault_secret_id = ? " "ORDER BY rev DESC LIMIT -1 OFFSET ?",
+                "SELECT rev FROM secret_revisions WHERE vault_secret_id = ? ORDER BY rev DESC LIMIT -1 OFFSET ?",
                 (sid, keep_revisions),
             ).fetchall()
             for (rev_num,) in old_revs:

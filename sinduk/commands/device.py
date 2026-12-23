@@ -1,7 +1,9 @@
 """CLI commands for multi-device linking/revocation (#113) and offline recovery keys (#114)."""
 
 import json
+import re
 import socket
+import urllib.parse
 import click
 import requests  # type: ignore
 
@@ -18,6 +20,8 @@ from ..sync_client import resolve_server_params
 from ..vault import VaultManager, VaultRole, get_user_identity
 
 logger = get_logger("sinduk.commands.device")
+_NO_IDENTITY_ERR = "No identity set. Run 'sinduk team init' first."
+_SAFE_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 @click.group()
@@ -59,7 +63,7 @@ def device_link(device_name, pairing_code, vault_name, project, env_name, all_va
 
     # Authorizing a pairing code from an existing device
     if not get_user_identity():
-        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        raise click.ClickException(_NO_IDENTITY_ERR)
     store = SecretStore()
     if not store.is_master_set():
         raise click.ClickException("Master password not set. Run 'sinduk init' first.")
@@ -93,7 +97,27 @@ def device_link(device_name, pairing_code, vault_name, project, env_name, all_va
         click.echo(json.dumps({"device_id": decoded["device_id"], "linked": results}, indent=2))
         return
 
-    click.echo(f"✅ Linked device '{decoded['device_name']}' ({decoded['device_id']}) " f"in {len(results)} vault(s).")
+    click.echo(f"✅ Linked device '{decoded['device_name']}' ({decoded['device_id']}) in {len(results)} vault(s).")
+
+
+def _revoke_device_on_relay(server_url: str, token: str, device_id: str) -> bool:
+    """Validate relay URL and device_id, then revoke the device on the Relay v2 API."""
+    if not _SAFE_DEVICE_ID_RE.fullmatch(device_id):
+        raise click.ClickException(f"Invalid device ID: '{device_id}'.")
+    parsed = urllib.parse.urlparse(server_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise click.ClickException(f"Invalid relay server URL: '{server_url}'.")
+    base_path = parsed.path.rstrip("/")
+    safe_dev = urllib.parse.quote(device_id, safe="")
+    url = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, f"{base_path}/api/v2/org/devices/{safe_dev}/revoke", "", "")
+    )
+    try:
+        resp = requests.post(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)  # NOSONAR
+        return resp.status_code == 200
+    except requests.exceptions.RequestException as e:
+        logger.warning("Relay device revoke failed: %s", e)
+        return False
 
 
 @device.command("revoke")
@@ -108,41 +132,29 @@ def device_link(device_name, pairing_code, vault_name, project, env_name, all_va
 def device_revoke(device_id, vault_name, project, env_name, all_vaults, server_url, api_token):
     """Revoke DEVICE_ID, rotate affected vault keys, and optionally cut off relay access."""
     if not get_user_identity():
-        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        raise click.ClickException(_NO_IDENTITY_ERR)
 
     target_vault = resolve_vault_target(vault_name, project, env_name)
-    store = SecretStore()
-    fernet = store.require_fernet()
+    fernet = SecretStore().require_fernet()
     vm = VaultManager()
 
-    if target_vault:
-        vault_names = [target_vault]
-    else:
-        vault_names = [v["name"] for v in vm.list_vaults()]
-        if not vault_names and not all_vaults:
-            raise click.ClickException("No vaults found to revoke device from.")
+    vault_names = [target_vault] if target_vault else [v["name"] for v in vm.list_vaults()]
+    if not vault_names and not all_vaults:
+        raise click.ClickException("No vaults found to revoke device from.")
 
     revoked_in = []
     for vname in vault_names:
         try:
-            res = vm.revoke_device(vname, device_id, fernet)
-            revoked_in.append(res)
+            revoked_in.append(vm.revoke_device(vname, device_id, fernet))
         except ValueError:
             if target_vault:
                 raise click.ClickException(f"Device '{device_id}' not found in vault '{vname}'.")
 
-    resolved_server, resolved_token = resolve_server_params(server_url, api_token)
     relay_cut = False
-    if resolved_server and resolved_token and (server_url or api_token):
-        try:
-            resp = requests.post(
-                f"{resolved_server}/api/v2/org/devices/{device_id}/revoke",
-                headers={"Authorization": f"Bearer {resolved_token}"},
-                timeout=10,
-            )
-            relay_cut = resp.status_code == 200
-        except requests.exceptions.RequestException as e:
-            logger.warning("Relay device revoke failed: %s", e)
+    if server_url or api_token:
+        resolved_server, resolved_token = resolve_server_params(server_url, api_token)
+        if resolved_server and resolved_token:
+            relay_cut = _revoke_device_on_relay(resolved_server, resolved_token, device_id)
 
     click.echo(f"🔒 Revoked device '{device_id}' and rotated keys in {len(revoked_in)} vault(s).")
     if relay_cut:
@@ -160,7 +172,7 @@ def device_list(vault_name, project, env_name, as_json):
     if not target_vault:
         raise click.ClickException("Specify a vault with --vault or --project/--env.")
     if not get_user_identity():
-        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        raise click.ClickException(_NO_IDENTITY_ERR)
 
     vm = VaultManager()
     try:
@@ -195,7 +207,7 @@ def recovery():
 def recovery_create(vault_name, project, env_name, as_json):
     """Generate a print-once offline recovery keypair and add it as an admin member ('recovery')."""
     if not get_user_identity():
-        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        raise click.ClickException(_NO_IDENTITY_ERR)
     target_vault = resolve_vault_target(vault_name, project, env_name)
     if not target_vault:
         raise click.ClickException("Specify a vault with --vault or --project/--env.")
