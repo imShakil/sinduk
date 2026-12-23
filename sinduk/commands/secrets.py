@@ -10,6 +10,7 @@ from ..helpers import (
     choice_one,
     copy_to_clipboard,
     parse_secret_payload,
+    resolve_vault_target,
     serialize_token_secret,
 )
 from ..ssh_utils import suggest_ssh_hosts
@@ -288,13 +289,16 @@ def _save_vault_secret(store, vault_name, label, secret_type, arg1, arg2, key_pa
     default=None,
     help="Save to a team vault instead of personal store.",
 )
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @click.argument("label", required=True)
 @click.argument("arg1", required=False)
 @click.argument("arg2", required=False)
 @click.pass_context
 @master_password_required
-def add(ctx, secret_type, key_path, ssh_port, ssh_opts, vault_name, label, arg1, arg2):
+def add(ctx, secret_type, key_path, ssh_port, ssh_opts, vault_name, project, env_name, label, arg1, arg2):
     """Add a secret with LABEL. Use --type to specify token, password, or ssh."""
+    vault_name = resolve_vault_target(vault_name, project, env_name)
     store = SecretStore()
     del ctx
     secret_type = _detect_secret_type(secret_type, arg1, arg2)
@@ -488,13 +492,16 @@ def _get_personal_target(target, clip, store, clear_after: int = DEFAULT_CLIP_CL
     help="Seconds before auto-clearing clipboard when using --clip (0 to disable).",
 )
 @click.option("--vault", "-v", "vault_name", default=None, help="Retrieve from a team vault.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @master_password_required
-def get(target, by_id, clip, clear_after, vault_name):
+def get(target, by_id, clip, clear_after, vault_name, project, env_name):
     """Retrieve secrets by LABEL or ID. Use --clip to copy to clipboard."""
     if not target and not by_id:
         click.echo(MISSING_TARGET_OR_ID_MSG)
         return
 
+    vault_name = resolve_vault_target(vault_name, project, env_name)
     store = SecretStore()
     if by_id:
         if vault_name:
@@ -559,9 +566,12 @@ def _list_personal_secrets(store):
 
 @click.command()
 @click.option("--vault", "-v", "vault_name", default=None, help="List secrets from a team vault.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @master_password_required
-def list(vault_name):
+def list(vault_name, project, env_name):
     """List all saved secrets."""
+    vault_name = resolve_vault_target(vault_name, project, env_name)
     if vault_name:
         _list_vault_secrets(vault_name)
     else:
@@ -720,13 +730,16 @@ def _update_personal_target(target, store):
 @click.argument("target", required=False)
 @click.option("--id", "-i", "by_id", default=None, help="Update secret by ID.")
 @click.option("--vault", "-v", "vault_name", default=None, help="Update secret in a team vault.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @master_password_required
-def update(target, by_id, vault_name):
+def update(target, by_id, vault_name, project, env_name):
     """Update a secret by LABEL or ID."""
     if not target and not by_id:
         click.echo(MISSING_TARGET_OR_ID_MSG)
         return
 
+    vault_name = resolve_vault_target(vault_name, project, env_name)
     store = SecretStore()
     if by_id:
         if vault_name:
@@ -911,14 +924,17 @@ def _delete_personal_target(target, yes, store):
 @click.argument("target", required=False)
 @click.option("--id", "-i", "by_id", default=None, help="Delete secret by ID.")
 @click.option("--vault", "-v", "vault_name", default=None, help="Delete secret from a team vault.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompt.")
 @master_password_required
-def delete(target, by_id, vault_name, yes):
+def delete(target, by_id, vault_name, project, env_name, yes):
     """Delete a secret by LABEL or ID."""
     if not target and not by_id:
         click.echo(MISSING_TARGET_OR_ID_MSG)
         return
 
+    vault_name = resolve_vault_target(vault_name, project, env_name)
     store = SecretStore()
     if by_id:
         if vault_name:

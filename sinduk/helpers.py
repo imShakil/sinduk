@@ -239,3 +239,14 @@ def serialize_token_secret(token: str, token_id: str = "") -> str:  # nosec B107
             "token": token.strip(),
         }
     )
+
+
+def resolve_vault_target(vault_name: str | None, project: str | None, env: str | None) -> str | None:
+    """Resolve --vault or (--project, --env) into a canonical vault name."""
+    if vault_name and (project or env):
+        raise click.ClickException("Cannot combine --vault with --project/--env.")
+    if bool(project) != bool(env):
+        raise click.ClickException("Both --project and --env must be provided together.")
+    if project and env:
+        return f"{project.strip().lower()}/{env.strip().lower()}"
+    return vault_name

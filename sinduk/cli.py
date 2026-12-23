@@ -12,6 +12,7 @@ from .commands.team import team
 from .commands.sync import sync
 from .commands.server import server
 from .commands.org import org
+from .commands.env import project, env, run
 
 
 from . import __version__
@@ -92,3 +93,8 @@ cli.add_command(server)
 
 # Organization & ACLs (Relay v2)
 cli.add_command(org)
+
+# Environments & workflow (Phase 4)
+cli.add_command(project)
+cli.add_command(env)
+cli.add_command(run)
