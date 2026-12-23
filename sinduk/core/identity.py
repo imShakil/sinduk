@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -12,6 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
 SINDUK_ID_PREFIX = "sinduk_id_"
+MACHINE_IDENTITY_PREFIX = "sinduk_machine_"
 USER_ID_PREFIX = "sdk_"
 DEVICE_ID_PREFIX = "dev_"
 _SAFETY_CONTEXT = b"sinduk-safety-v1"
@@ -164,3 +166,83 @@ def load_device_keys(
         ed25519.Ed25519PrivateKey.from_private_bytes(ed_raw),
         x25519.X25519PrivateKey.from_private_bytes(x_raw),
     )
+
+
+def create_machine_identity(name: str) -> dict[str, Any]:
+    """Create a standalone machine identity keypair for non-interactive CI usage."""
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("Machine identity name cannot be empty.")
+
+    ed_priv = ed25519.Ed25519PrivateKey.generate()
+    x_priv = x25519.X25519PrivateKey.generate()
+
+    ed_pk_raw = ed_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    x_pk_raw = x_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+    ed_priv_raw = ed_priv.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    x_priv_raw = x_priv.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+
+    user_id = derive_user_id(ed_pk_raw)
+    device_id = derive_device_id(ed_pk_raw)
+    sinduk_id = encode_sinduk_id(ed_pk_raw, x_pk_raw, clean_name)
+    safety_code = compute_safety_code(ed_pk_raw, x_pk_raw)
+    # Standard urlsafe_b64encode (with padding) matches vault.py's public_key format
+    pub_b64 = base64.urlsafe_b64encode(x_pk_raw).decode("ascii")
+
+    payload = {
+        "v": 1,
+        "kind": "machine",
+        "user_id": user_id,
+        "device_id": device_id,
+        "user_name": clean_name,
+        "ed25519_pk": _b64u_encode(ed_pk_raw),
+        "ed25519_sk": _b64u_encode(ed_priv_raw),
+        "x25519_pk": _b64u_encode(x_pk_raw),
+        "x25519_sk": _b64u_encode(x_priv_raw),
+        "public_key": pub_b64,
+        "sinduk_id": sinduk_id,
+        "safety_code": safety_code,
+        "created_at": int(time.time()),
+    }
+    payload["token"] = encode_machine_identity(payload)
+    return payload
+
+
+def encode_machine_identity(identity: dict[str, Any]) -> str:
+    """Encode a machine identity dict into a single SINDUK_IDENTITY secret string."""
+    export_obj = {k: v for k, v in identity.items() if k != "token"}
+    return MACHINE_IDENTITY_PREFIX + _b64u_encode(canonical_json(export_obj))
+
+
+def decode_machine_identity(token: str) -> dict[str, Any]:
+    """Decode and validate a SINDUK_IDENTITY string."""
+    clean = (token or "").strip()
+    if not clean.startswith(MACHINE_IDENTITY_PREFIX):
+        raise ValueError("Invalid SINDUK_IDENTITY format: missing 'sinduk_machine_' prefix.")
+    raw = _b64u_decode(clean[len(MACHINE_IDENTITY_PREFIX) :])
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("kind") != "machine":
+        raise ValueError("Invalid SINDUK_IDENTITY payload.")
+    for field in ("user_id", "user_name", "ed25519_pk", "ed25519_sk", "x25519_pk", "x25519_sk"):
+        if not data.get(field):
+            raise ValueError(f"Invalid SINDUK_IDENTITY payload: missing '{field}'.")
+    x_pk_raw = _b64u_decode(data["x25519_pk"])
+    x_sk_raw = _b64u_decode(data["x25519_sk"])
+    ed_sk_raw = _b64u_decode(data["ed25519_sk"])
+    if len(x_pk_raw) != 32 or len(x_sk_raw) != 32 or len(ed_sk_raw) != 32:
+        raise ValueError("Invalid SINDUK_IDENTITY payload: malformed key lengths.")
+    data.setdefault("public_key", base64.urlsafe_b64encode(x_pk_raw).decode("ascii"))
+    return data
+
+
+def get_machine_identity_from_env() -> Optional[dict[str, Any]]:
+    """Return decoded machine identity when SINDUK_IDENTITY is set in the environment."""
+    raw = os.environ.get("SINDUK_IDENTITY", "").strip()
+    if not raw:
+        return None
+    return decode_machine_identity(raw)

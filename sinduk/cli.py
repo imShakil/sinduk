@@ -12,7 +12,7 @@ from .commands.team import team
 from .commands.sync import sync
 from .commands.server import server
 from .commands.org import org
-from .commands.env import project, env, run
+from .commands.env import project, env, run, identity, history, rollback, compact
 
 
 from . import __version__
@@ -98,3 +98,7 @@ cli.add_command(org)
 cli.add_command(project)
 cli.add_command(env)
 cli.add_command(run)
+cli.add_command(identity)
+cli.add_command(history)
+cli.add_command(rollback)
+cli.add_command(compact)
