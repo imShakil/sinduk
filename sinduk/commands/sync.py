@@ -131,11 +131,96 @@ def _pull_from_server_handler(vault_name: str, server_url: str, token: str, stor
         logger.error(f"Server pull error: {e}")
 
 
+def _pull_v2_folder_if_present(vault_name: str, source_path: str) -> bool:
+    """If a Bundle v2 (.sinduk2) exists in source_path, verify and merge it. Returns True if handled."""
+    import json
+    from ..core.folder_sync import folder_bundle_path, pull_folder_v2
+
+    v2_file = folder_bundle_path(source_path, vault_name)
+    if not os.path.exists(v2_file):
+        return False
+
+    vm = VaultManager()
+    vault_dir = vm._get_vault_dir(vault_name)
+    os.makedirs(vault_dir, exist_ok=True)
+    state_path = os.path.join(vault_dir, "v2_state.json")
+    local_state = {}
+    if os.path.exists(state_path):
+        with open(state_path, "r", encoding="utf-8") as f:
+            local_state = json.load(f)
+
+    res = pull_folder_v2(
+        source_path,
+        vault_name,
+        local_records=local_state.get("records", []),
+        expected_vault_id=local_state.get("vault_id"),
+        last_seen_seq=int(local_state.get("bundle_seq", 0)),
+        last_seen_hash=local_state.get("last_bundle_hash", ""),
+    )
+    new_state = {
+        "vault_id": local_state.get("vault_id") or res.membership_log[0]["vault_id"],
+        "membership_log": res.membership_log,
+        "records": res.merge.records,
+        "bundle_seq": res.bundle_seq,
+        "last_bundle_hash": res.bundle_hash,
+    }
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(new_state, f, indent=2)
+
+    click.echo(f"✅ Pulled Bundle v2 for '{vault_name}' (seq {res.bundle_seq}, {len(res.merge.records)} records).")
+    if res.merge.conflicts:
+        click.echo(f"⚠️  Conflicts resolved deterministically for: {', '.join(res.merge.conflicts)}")
+    return True
+
+
+def _push_v2_folder_if_migrated(vault_name: str, target_path: str, store_fernet) -> bool:
+    """If vault has v2_state.json, push signed Bundle v2 (.sinduk2). Returns True if handled."""
+    import json
+    from ..core.folder_sync import push_folder_v2
+    from ..core.identity import load_device_keys
+
+    vm = VaultManager()
+    state_path = os.path.join(vm._get_vault_dir(vault_name), "v2_state.json")
+    if not os.path.exists(state_path):
+        return False
+
+    with open(state_path, "r", encoding="utf-8") as f:
+        v2_state = json.load(f)
+
+    identity = get_user_identity()
+    ed_priv, _ = load_device_keys(identity, store_fernet)
+    next_seq = int(v2_state.get("bundle_seq", 0)) + 1
+    out_path, new_hash = push_folder_v2(
+        target_path,
+        vault_name,
+        membership_log=v2_state["membership_log"],
+        records=v2_state.get("records", []),
+        bundle_seq=next_seq,
+        prev_bundle_hash=v2_state.get("last_bundle_hash", ""),
+        author_user_id=identity["user_id"],
+        author_device_id=identity["device_id"],
+        author_ed_priv=ed_priv,
+    )
+    v2_state["bundle_seq"] = next_seq
+    v2_state["last_bundle_hash"] = new_hash
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(v2_state, f, indent=2)
+
+    click.echo(f"✅ Pushed Bundle v2 '{vault_name}' (seq {next_seq}) to: {out_path}")
+    return True
+
+
 def _pull_from_filesystem_handler(
     vault_name: str, source_path: str, sync_password: str | None, store_fernet, overwrite: bool
 ):
     """Handle pulling and importing a vault from a filesystem directory."""
     source_path = os.path.expanduser(source_path)
+    try:
+        if _pull_v2_folder_if_present(vault_name, source_path):
+            return
+    except Exception as e:
+        click.echo(f"❌ Bundle v2 pull failed: {e}")
+        return
     filename = f"{vault_name}.sinduk"
     filepath = os.path.join(source_path, filename)
 
@@ -200,6 +285,12 @@ def _push_to_server_handler(vault_name: str, server_url: str, token: str, store_
 def _push_to_filesystem_handler(vault_name: str, target_path: str, sync_password: str | None, store_fernet):
     target_path = os.path.expanduser(target_path)
     os.makedirs(target_path, exist_ok=True)
+    try:
+        if _push_v2_folder_if_migrated(vault_name, target_path, store_fernet):
+            return
+    except Exception as e:
+        click.echo(f"❌ Bundle v2 push failed: {e}")
+        return
 
     if not sync_password:
         sync_password = getpass("Sync password (used to encrypt the file for transit): ")

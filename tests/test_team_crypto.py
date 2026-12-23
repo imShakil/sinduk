@@ -20,7 +20,6 @@ from sinduk.vault import (
     VaultManager,
     BUNDLE_MAGIC,
     BUNDLE_SALT_SIZE,
-    INVITE_TOKEN_PREFIX,
     set_user_identity,
     get_user_private_key,
 )
@@ -225,69 +224,22 @@ def test_vault_key_rotation(temp_sinduk_home, monkeypatch, tmp_path):
         vm_bob2.unlock_vault("app-secrets", bob_fernet)
 
 
-def test_invite_and_accept_flow(temp_sinduk_home, monkeypatch, tmp_path):
-    """
-    Test zero-friction invite token creation and acceptance:
-    - Alice generates an invite token.
-    - Bob accepts the token without exchanging keys beforehand.
-    - Bob can immediately read secrets once synced.
-    """
+def test_direct_sinduk_id_onboarding_replaces_v1_invite(temp_sinduk_home):
+    """D7: Direct public-key onboarding replaces insecure v1 invite tokens."""
+    from sinduk.core.identity import decode_sinduk_id, generate_device_identity
+
     alice_fernet = Fernet(Fernet.generate_key())
     set_user_identity("Alice", master_fernet=alice_fernet)
-
-    vm_alice = VaultManager()
-    vm_alice.create_vault("collab-vault", description="Collaboration", master_fernet=alice_fernet)
-    vm_alice.save_secret("collab-vault", "shared-token", "collab-secret-val", "token", alice_fernet)
-
-    # Alice creates invite
-    invite_token = vm_alice.create_vault_invite(
-        "collab-vault", role="editor", master_fernet=alice_fernet, expires_in_hours=2
-    )
-    assert invite_token.startswith(INVITE_TOKEN_PREFIX)
-
-    # Bob's machine
-    bob_dir = tmp_path / "bob_invite_profile"
-    monkeypatch.setattr("sinduk.vault.SINDUK_DIR", str(bob_dir))
-    monkeypatch.setattr("sinduk.vault.VAULTS_DIR", str(bob_dir / "vaults"))
-    monkeypatch.setattr("sinduk.vault.REGISTRY_PATH", str(bob_dir / "vaults" / "vault_registry.json"))
-    monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", str(bob_dir / "user_identity.json"))
-
-    bob_fernet = Fernet(Fernet.generate_key())
-    set_user_identity("Bob", master_fernet=bob_fernet)
-
-    vm_bob = VaultManager()
-    acc_res = vm_bob.accept_vault_invite(invite_token, bob_fernet)
-    assert acc_res["vault_name"] == "collab-vault"
-    assert acc_res["role"] == "editor"
-
-    # Bob syncs/pulls secrets from shared backup
-    backup = vm_alice.export_vault_backup("collab-vault", "sync-pass", alice_fernet)
-    vm_bob.import_vault_backup("collab-vault", backup, "sync-pass", bob_fernet)
-
-    sec = vm_bob.get_secrets_by_label("collab-vault", "shared-token", bob_fernet)
-    assert len(sec) == 1
-    assert sec[0]["secret"] == "collab-secret-val"
-
-
-def test_expired_or_invalid_invite_rejected(temp_sinduk_home):
-    """
-    Verify expired or corrupted invite tokens are safely rejected.
-    """
-    alice_fernet = Fernet(Fernet.generate_key())
-    set_user_identity("Alice", master_fernet=alice_fernet)
-
     vm = VaultManager()
-    vm.create_vault("exp-vault", master_fernet=alice_fernet)
-
-    # Create already-expired token (negative expiration)
-    token = vm.create_vault_invite("exp-vault", role="viewer", master_fernet=alice_fernet, expires_in_hours=-1)
+    vm.create_vault("collab-vault", description="Collaboration", master_fernet=alice_fernet)
+    assert not hasattr(vm, "create_vault_invite")
+    assert not hasattr(vm, "accept_vault_invite")
 
     bob_fernet = Fernet(Fernet.generate_key())
-    with pytest.raises(ValueError, match="expired"):
-        vm.accept_vault_invite(token, bob_fernet)
-
-    with pytest.raises(ValueError, match="Invalid invite token format"):
-        vm.accept_vault_invite("not-a-token", bob_fernet)
+    bob_ident = generate_device_identity("Bob", bob_fernet)
+    pub = decode_sinduk_id(bob_ident["sinduk_id"])
+    assert pub.user_id == bob_ident["user_id"]
+    assert pub.name == "Bob"
 
 
 def test_vault_sync_status_tracking(temp_sinduk_home):

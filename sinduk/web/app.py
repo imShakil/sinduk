@@ -1097,42 +1097,14 @@ def _register_create_vault_invite_route(app, store, vault_manager, require_auth)
     @app.route("/api/vaults/<vault_name>/invite", methods=["POST"])
     @require_auth
     def create_vault_invite_route(vault_name):
-        try:
-            data = request.get_json() or {}
-            role = data.get("role", "viewer")
-            expires_hours = data.get("expires_hours", 24)
-            token = vault_manager.create_vault_invite(vault_name, role, store.fernet, expires_in_hours=expires_hours)
-            return jsonify(
-                {
-                    "success": True,
-                    "token": token,
-                    "role": role,
-                    "expires_hours": expires_hours,
-                }
-            )
-        except (PermissionError, ValueError) as e:
-            return jsonify({"error": str(e)}), 403
-        except Exception as e:
-            logger.error(f"Error creating vault invite: {e}")
-            return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Legacy v1 invite tokens have been removed; use direct sinduk_id onboarding."}), 410
 
 
 def _register_accept_vault_invite_route(app, store, vault_manager, require_auth):
     @app.route("/api/vaults/accept-invite", methods=["POST"])
     @require_auth
     def accept_vault_invite_route():
-        try:
-            data = request.get_json() or {}
-            token = data.get("token", "").strip()
-            if not token:
-                return jsonify({"error": "Invite token is required"}), 400
-            res = vault_manager.accept_vault_invite(token, store.fernet)
-            return jsonify({"success": True, "vault": res})
-        except (PermissionError, ValueError) as e:
-            return jsonify({"error": str(e)}), 400
-        except Exception as e:
-            logger.error(f"Error accepting vault invite: {e}")
-            return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Legacy v1 invite tokens have been removed; use direct sinduk_id onboarding."}), 410
 
 
 def _register_vault_crypto_routes(app, store, vault_manager, require_auth):
