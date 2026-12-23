@@ -6,7 +6,7 @@ from ..store import SecretStore
 from ..vault import VaultManager
 from ..log import get_logger
 from ..decorators import master_password_required
-from ..helpers import copy_to_clipboard
+from ..helpers import copy_to_clipboard, resolve_vault_target
 from ..importers import IMPORT_FORMATS, parse_import_content
 from ..exporters import (
     EXPORT_FORMATS,
@@ -78,10 +78,13 @@ def _apply_import_changes(store: SecretStore, vault_name: str | None, fernet, ne
     help="Source file format.",
 )
 @click.option("--vault", "-v", "vault_name", default=None, help="Import into a team vault instead of personal store.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @click.option("--apply", is_flag=True, default=False, help="Apply changes (default is dry-run).")
 @master_password_required
-def import_cmd(file_path, fmt, vault_name, apply):
+def import_cmd(file_path, fmt, vault_name, project, env_name, apply):
     """Import secrets from .env, 1Password, Bitwarden, Infisical/Doppler, or Vault KV JSON."""
+    vault_name = resolve_vault_target(vault_name, project, env_name)
     with open(file_path, "r", encoding="utf-8") as f:
         content = f.read()
 
@@ -125,14 +128,17 @@ def import_cmd(file_path, fmt, vault_name, apply):
 )
 @click.option("--output", "-o", default=None, help="Output file path (use '-' for stdout).")
 @click.option("--vault", "-v", "vault_name", default=None, help="Export from a team vault instead of personal store.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @click.option(
     "--name", "k8s_name", default="sinduk-secrets", show_default=True, help="Kubernetes Secret metadata.name."
 )
 @click.option("--yes", "-y", is_flag=True, default=False, help="Skip confirmation prompt.")
 @click.option("--force", is_flag=True, default=False, help="Allow writing plaintext to non-TTY stdout.")
 @master_password_required
-def export(format, output, vault_name, k8s_name, yes, force):
+def export(format, output, vault_name, project, env_name, k8s_name, yes, force):
     """Export plaintext secrets to JSON, CSV, .env, or Kubernetes Secret YAML."""
+    vault_name = resolve_vault_target(vault_name, project, env_name)
     if output == "-" and not sys.stdout.isatty() and not force:
         click.echo("❌ Refusing to write plaintext secrets to non-TTY stdout without --force.", err=True)
         return

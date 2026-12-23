@@ -257,19 +257,44 @@ class VaultManager:
         with open(REGISTRY_PATH, "w") as f:
             json.dump(self._registry, f, indent=2)
 
+    @staticmethod
+    def parse_project_vault(name: str) -> tuple[str | None, str | None]:
+        """Split a 'project/env' vault name into (project, env), or (None, None)."""
+        if "/" in name:
+            project, env = name.split("/", 1)
+            return project, env
+        return None, None
+
+    @staticmethod
+    def format_project_vault(project: str, env: str) -> str:
+        """Format a project and environment name into a canonical vault name."""
+        p = project.strip().lower()
+        e = env.strip().lower()
+        if not p or not e:
+            raise ValueError("Both project and env must be non-empty.")
+        return f"{p}/{e}"
+
     def _validate_vault_name(self, name: str) -> str:
-        """Validate vault name format and prevent directory traversal."""
-        clean = os.path.basename(name.strip())
-        if not clean or clean != name.strip():
-            raise ValueError(f"Invalid vault name: '{name}'. Cannot contain path separators.")
-        return clean
+        """Validate vault name format (single name or 'project/env') and prevent traversal."""
+        raw = name.strip()
+        if not raw:
+            raise ValueError("Vault name must be alphanumeric with hyphens/underscores (or '<project>/<env>')")
+        if "\\" in raw or raw.startswith("/") or raw.endswith("/"):
+            raise ValueError(f"Invalid vault name: '{name}'.")
+        parts = raw.split("/")
+        if len(parts) > 2:
+            raise ValueError(f"Invalid vault name: '{name}'. Expected '<name>' or '<project>/<env>'.")
+        for part in parts:
+            if not part or part in (".", "..") or not all(c.isalnum() or c in "-_" for c in part):
+                raise ValueError("Vault name must be alphanumeric with hyphens/underscores (or '<project>/<env>')")
+        return "/".join(parts)
 
     def _get_vault_dir(self, vault_name: str) -> str:
         """Securely get absolute path to vault directory."""
         clean = self._validate_vault_name(vault_name)
         base = os.path.abspath(VAULTS_DIR)
-        path = os.path.abspath(os.path.join(base, clean))
-        if not path.startswith(base):
+        path = os.path.abspath(os.path.join(base, *clean.split("/")))
+        if os.path.commonpath([base, path]) != base or path == base:
             raise ValueError("Path traversal attempt detected.")
         return path
 
@@ -292,9 +317,7 @@ class VaultManager:
         Raises:
             ValueError: If name is invalid or already exists
         """
-        name = name.strip().lower()
-        if not name or not all(c.isalnum() or c in "-_" for c in name):
-            raise ValueError("Vault name must be alphanumeric with hyphens/underscores only")
+        name = self._validate_vault_name(name.strip().lower())
         if name in self._registry[VAULTS_KEY]:
             raise ValueError(f"Vault '{name}' already exists")
 
@@ -373,6 +396,7 @@ class VaultManager:
 
         # Update registry
         now = int(time.time())
+        project, env = self.parse_project_vault(name)
         vault_meta = {
             "id": vault_id,
             "name": name,
@@ -382,6 +406,9 @@ class VaultManager:
             "created_at": now,
             "updated_at": now,
         }
+        if project and env:
+            vault_meta["project"] = project
+            vault_meta["env"] = env
         self._registry[VAULTS_KEY][name] = vault_meta
         self._save_registry()
 
@@ -406,7 +433,7 @@ class VaultManager:
         result = []
 
         for name, meta in self._registry[VAULTS_KEY].items():
-            vault_dir = os.path.join(VAULTS_DIR, name)
+            vault_dir = self._get_vault_dir(name)
             db_path = os.path.join(vault_dir, VAULT_DB_NAME)
             if not os.path.exists(db_path):
                 continue
@@ -425,6 +452,40 @@ class VaultManager:
                 result.append(vault_info)
 
         return result
+
+    def create_project(
+        self,
+        project: str,
+        envs: list[str] | tuple[str, ...] = ("dev", "staging", "prod"),
+        description: str = "",
+        master_fernet: Fernet | None = None,
+    ) -> list[dict]:
+        """Create per-environment vaults (<project>/<env>) for a project."""
+        clean_project = project.strip().lower()
+        if not clean_project or not all(c.isalnum() or c in "-_" for c in clean_project):
+            raise ValueError("Project name must be alphanumeric with hyphens/underscores only")
+        env_list = [e.strip().lower() for e in envs if e.strip()]
+        if not env_list:
+            raise ValueError("At least one environment is required.")
+
+        created = []
+        for env in env_list:
+            vault_name = self.format_project_vault(clean_project, env)
+            meta = self.create_vault(vault_name, description=description, master_fernet=master_fernet)
+            created.append(meta)
+        return created
+
+    def list_projects(self) -> dict[str, list[dict]]:
+        """Group accessible vaults by project name."""
+        projects: dict[str, list[dict]] = {}
+        for v in self.list_vaults():
+            project = v.get("project")
+            env = v.get("env")
+            if not project or not env:
+                project, env = self.parse_project_vault(v["name"])
+            if project and env:
+                projects.setdefault(project, []).append({**v, "project": project, "env": env})
+        return projects
 
     def get_vault(self, name: str) -> dict | None:
         """Get vault metadata by name."""
@@ -451,6 +512,10 @@ class VaultManager:
 
         if os.path.exists(vault_dir):
             shutil.rmtree(vault_dir)
+            if "/" in name:
+                parent_dir = os.path.dirname(vault_dir)
+                if os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                    os.rmdir(parent_dir)
 
         del self._registry[VAULTS_KEY][name]
         self._save_registry()

@@ -44,8 +44,8 @@ def push_folder_v2(
     Returns (file_path, new_bundle_hash).
     """
     out_dir = os.path.expanduser(target_dir)
-    os.makedirs(out_dir, exist_ok=True)
     path = folder_bundle_path(out_dir, vault_name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
 
     if os.path.exists(path):
         with open(path, "rb") as f:
