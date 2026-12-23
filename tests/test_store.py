@@ -182,8 +182,11 @@ def test_setup_first_run_retries_and_sets_master(monkeypatch, tmp_path):
     store.setup_first_run()
 
     assert os.path.exists(store_module.SALT_PATH + ".set")
-    assert os.path.exists(store_module.PASSWORD_HASH_PATH)
+    assert not os.path.exists(store_module.PASSWORD_HASH_PATH)
+    assert os.path.exists(store_module._get_master_check_path())
     assert store.fernet is not None
+    assert store.verify_master_password("good-pass") is True
+    assert store.verify_master_password("wrong-pass") is False
 
 
 def test_set_master_password_retries_then_succeeds(monkeypatch, tmp_path):
@@ -295,3 +298,52 @@ def test_legacy_config_auto_migration(tmp_path):
     assert os.path.exists(sinduk_dir / "salt.bin")
     assert (sinduk_dir / "salt.bin").read_bytes() == b"legacy_salt_1234"
     assert os.path.exists(sinduk_dir / "sqlite3.db")
+
+
+def test_no_fast_password_hash_file_and_kdf_required(monkeypatch, tmp_path):
+    store_module = _configure_store_paths(monkeypatch, tmp_path)
+    store = store_module.SecretStore(db_path=str(tmp_path / "no_fast_hash.db"))
+    store.initialize_master_password("strong-pass")
+
+    # No file under the config directory may hold sha256(password)
+    import hashlib
+
+    fast_hash = hashlib.sha256(b"strong-pass").hexdigest().encode()
+    for p in tmp_path.iterdir():
+        if p.is_file():
+            assert fast_hash not in p.read_bytes()
+    assert not os.path.exists(store_module.PASSWORD_HASH_PATH)
+
+    # Verification must invoke PBKDF2 key derivation (not a cheap hash check)
+    calls = {"count": 0}
+    orig_derive = store._derive_fernet
+
+    def tracked_derive(password, salt):
+        calls["count"] += 1
+        return orig_derive(password, salt)
+
+    monkeypatch.setattr(store, "_derive_fernet", tracked_derive)
+    assert store.verify_master_password("strong-pass") is True
+    assert store.verify_master_password("wrong-pass") is False
+    assert calls["count"] == 2
+
+
+def test_legacy_password_hash_migrates_and_deletes_on_unlock(monkeypatch, tmp_path):
+    import hashlib
+
+    store_module = _configure_store_paths(monkeypatch, tmp_path)
+    _mark_master_set(store_module)
+    store = store_module.SecretStore(db_path=str(tmp_path / "migrate_legacy.db"))
+
+    with open(store_module.PASSWORD_HASH_PATH, "w", encoding="utf-8") as f:
+        f.write(hashlib.sha256(b"legacy-pass").hexdigest())
+
+    # Wrong password does not delete or migrate
+    assert store.verify_master_password("wrong") is False
+    assert os.path.exists(store_module.PASSWORD_HASH_PATH)
+
+    # Correct password migrates to master_check.bin and deletes password_hash.bin
+    assert store.verify_master_password("legacy-pass") is True
+    assert not os.path.exists(store_module.PASSWORD_HASH_PATH)
+    assert os.path.exists(store_module._get_master_check_path())
+    assert store.verify_master_password("legacy-pass") is True

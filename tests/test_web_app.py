@@ -300,3 +300,80 @@ def test_start_output_streaming_emits_disconnect(monkeypatch):
     web_app._start_output_streaming(Socket(), Manager(), "cid-1")
     assert emitted
     assert emitted[0][0] == "ssh_disconnected"
+
+
+def test_d12_random_secret_key_and_session_lifetime(monkeypatch, tmp_path):
+    import sinduk.store as store_mod
+    import sinduk.web.app as web_app
+
+    monkeypatch.setattr(store_mod, "SALT_PATH", str(tmp_path / "salt.bin"))
+    monkeypatch.delenv("SINDUK_WEB_PORT", raising=False)
+    monkeypatch.delenv("SINDUK_WEB_HOST", raising=False)
+
+    app1, _ = web_app.create_app()
+    app2, _ = web_app.create_app()
+
+    assert isinstance(app1.secret_key, bytes)
+    assert len(app1.secret_key) == 32
+    assert app1.secret_key != app2.secret_key
+    assert app1.config["SESSION_PERMANENT"] is False
+
+
+def test_d12_host_allowlist_forged_cookie_csrf_and_inactivity_lock(monkeypatch, tmp_path):
+    import sinduk.store as store_mod
+    import sinduk.web.app as web_app
+
+    monkeypatch.setattr(store_mod, "SALT_PATH", str(tmp_path / "salt.bin"))
+    monkeypatch.setenv("SINDUK_WEB_PORT", "58371")
+    monkeypatch.setenv("SINDUK_WEB_HOST", "127.0.0.1")
+
+    app, _ = web_app.create_app()
+    app.config["INACTIVITY_TIMEOUT_SECONDS"] = 5
+    client = app.test_client()
+
+    # 1. Foreign Host header (DNS rebinding) is rejected with 403
+    r_bad_host = client.get("/api/setup/status", headers={"Host": "evil.attacker.com:58371"})
+    assert r_bad_host.status_code == 403
+
+    r_wrong_port = client.get("/api/setup/status", headers={"Host": "127.0.0.1:9999"})
+    assert r_wrong_port.status_code == 403
+
+    # Allowed Host headers work
+    assert client.get("/api/setup/status", headers={"Host": "127.0.0.1:58371"}).status_code == 200
+    assert client.get("/api/setup/status", headers={"Host": "localhost:58371"}).status_code == 200
+
+    # 2. Forged session cookie signed with old hard-coded key is rejected
+    client.set_cookie("session", "eyJhdXRoZW50aWNhdGVkIjp0cnVlfQ.Z12345.forged_sig", domain="127.0.0.1")
+    r_forged = client.get("/api/secrets", headers={"Host": "127.0.0.1:58371"})
+    assert r_forged.status_code == 401
+
+    # 3. Cross-origin POST is rejected with 403
+    r_csrf = client.post(
+        "/api/auth/logout",
+        headers={"Host": "127.0.0.1:58371", "Origin": "http://evil.local"},
+        base_url="http://127.0.0.1:58371",
+    )
+    assert r_csrf.status_code == 403
+
+    # 4. Inactivity lock drops store.fernet and rejects subsequent requests with 401
+    fake_now = [1000.0]
+    monkeypatch.setattr(web_app.time, "monotonic", lambda: fake_now[0])
+
+    # Setup & authenticate via API
+    r_setup = client.post(
+        "/api/setup/init",
+        json={"password": "master-password", "confirm": "master-password"},
+        headers={"Host": "127.0.0.1:58371", "Origin": "http://127.0.0.1:58371"},
+        base_url="http://127.0.0.1:58371",
+    )
+    assert r_setup.status_code == 200
+
+    # Active within timeout succeeds
+    fake_now[0] = 1003.0
+    assert client.get("/api/secrets", headers={"Host": "127.0.0.1:58371"}).status_code == 200
+
+    # Idle past 5s timeout locks session
+    fake_now[0] = 1010.0
+    r_locked = client.get("/api/secrets", headers={"Host": "127.0.0.1:58371"})
+    assert r_locked.status_code == 401
+    assert "inactivity" in r_locked.get_json()["error"].lower()

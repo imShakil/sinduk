@@ -1,4 +1,6 @@
 import os
+import ipaddress
+import time
 import uuid
 from flask import Flask, render_template, request, jsonify, session
 from flask_socketio import SocketIO, emit, join_room, leave_room
@@ -15,25 +17,69 @@ logger = get_logger("sinduk.web")
 ERR_SECRET_NOT_FOUND = "Secret not found"
 
 
+DEFAULT_WEB_PORT = 58371
+DEFAULT_INACTIVITY_MINUTES = 15
+
+
+def _is_specific_non_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    h = host.strip().lower()
+    if h in ("127.0.0.1", "localhost"):
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        return not (ip.is_loopback or ip.is_unspecified)
+    except ValueError:
+        return True
+
+
+def _build_allowed_hosts(host: str | None = None, port: int | str | None = None) -> set[str]:
+    if port is not None:
+        p = str(port)
+        allowed = {f"127.0.0.1:{p}", f"localhost:{p}"}
+        if _is_specific_non_loopback_host(host) and host is not None:
+            allowed.add(f"{host.strip().lower()}:{p}")
+        return allowed
+    return {"127.0.0.1", "localhost", f"127.0.0.1:{DEFAULT_WEB_PORT}", f"localhost:{DEFAULT_WEB_PORT}"}
+
+
+def _register_host_allowlist(app, allowed_hosts: set[str] | None = None):
+    hosts = {h.lower() for h in (allowed_hosts or _build_allowed_hosts())}
+
+    @app.before_request
+    def _enforce_host_allowlist():
+        host_header = (request.headers.get("Host") or "").strip().lower()
+        if host_header not in hosts:
+            logger.warning("Rejected request with disallowed Host header: %r", host_header)
+            return jsonify({"error": "Forbidden: invalid Host header"}), 403
+        return None
+
+
 def create_app():
     app = Flask(__name__, template_folder="templates", static_folder="static")
-    app.secret_key = os.environ.get("SINDUK_WEB_SECRET_KEY") or os.environ.get(
-        "PACLI_WEB_SECRET_KEY", "sinduk-dev-secret-key-change-in-production"
-    )
+    app.secret_key = os.urandom(32)
 
-    app.config["SESSION_PERMANENT"] = True
-    app.config["PERMANENT_SESSION_LIFETIME"] = 86400 * 7
+    app.config["SESSION_PERMANENT"] = False
     app.config["SESSION_COOKIE_SECURE"] = False
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+    inactivity_minutes = int(os.environ.get("SINDUK_WEB_INACTIVITY_MINUTES", str(DEFAULT_INACTIVITY_MINUTES)))
+    app.config["INACTIVITY_TIMEOUT_SECONDS"] = max(1, inactivity_minutes * 60)
+
+    bound_host = os.environ.get("SINDUK_WEB_HOST")
+    bound_port = os.environ.get("SINDUK_WEB_PORT")
+    allowed_hosts = _build_allowed_hosts(host=bound_host, port=bound_port)
 
     store = SecretStore()
     ssh_manager = SSHConnectionManager()
     vault_manager = VaultManager()
     socketio = SocketIO(app)  # type: ignore
 
+    _register_host_allowlist(app, allowed_hosts)
     _register_csrf_same_origin_protection(app)
-    require_auth = _build_require_auth(store)
+    require_auth = _build_require_auth(store, app)
 
     _register_page_routes(app)
     _register_auth_routes(app, store)
@@ -79,15 +125,32 @@ def _register_csrf_same_origin_protection(app):
         return jsonify({"error": "CSRF validation failed"}), 403
 
 
-def _build_require_auth(store):
+def _enforce_inactivity_lock(store, app) -> bool:
+    """Drop store.fernet if inactivity timeout has elapsed. Returns True if locked."""
+    if store.fernet is None:
+        return False
+    timeout = app.config.get("INACTIVITY_TIMEOUT_SECONDS", DEFAULT_INACTIVITY_MINUTES * 60)
+    last_activity = getattr(store, "_last_activity", None)
+    if last_activity is not None and (time.monotonic() - last_activity) > timeout:
+        store.fernet = None
+        store._last_activity = None
+        session.clear()
+        return True
+    return False
+
+
+def _build_require_auth(store, app=None):
     def require_auth(f):
         @wraps(f)
         def decorated(*args, **kwargs):
             if "authenticated" not in session:
                 return jsonify({"error": "Unauthorized"}), 401
+            if app is not None and _enforce_inactivity_lock(store, app):
+                return jsonify({"error": "Session locked due to inactivity. Please sign in again."}), 401
             if store.fernet is None:
                 session.clear()
                 return jsonify({"error": "Session expired. Please sign in again."}), 401
+            store._last_activity = time.monotonic()
             return f(*args, **kwargs)
 
         return decorated
@@ -155,18 +218,10 @@ def _register_setup_init_route(app, store):
         if password != confirm:
             return jsonify({"error": "Passwords do not match"}), 400  # Noncompliant
 
-        from ..store import get_salt, PASSWORD_HASH_PATH, SALT_PATH
-        import hashlib
+        store.initialize_master_password(password)
+        store._last_activity = time.monotonic()
 
-        salt = get_salt()
-        with open(SALT_PATH + ".set", "w") as f:
-            f.write("set")
-        password_hash = hashlib.sha256(password.encode()).hexdigest()
-        with open(PASSWORD_HASH_PATH, "w") as f:
-            f.write(password_hash)
-        store.fernet = store._derive_fernet(password, salt)
-
-        session.permanent = True
+        session.permanent = False
         session["authenticated"] = True
         logger.info("Master password set via Web UI.")
         return jsonify({"success": True})
@@ -196,9 +251,10 @@ def _register_auth_login_route(app, store):
         if not store.is_master_set():
             return jsonify({"error": "Not configured", "configured": False}), 400
         if store.verify_master_password(password):
-            session.permanent = True
+            session.permanent = False
             session["authenticated"] = True
             store.require_fernet(password)
+            store._last_activity = time.monotonic()
             return jsonify({"success": True})
         return jsonify({"error": "Invalid master password"}), 401
 

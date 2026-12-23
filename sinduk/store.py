@@ -1,6 +1,7 @@
 import os
 import uuid
 import time
+import hmac
 import base64
 import sqlite3
 import threading
@@ -63,7 +64,16 @@ migrate_legacy_config()
 
 SALT_PATH = os.path.join(CONFIG_DIR, "salt.bin")
 PASSWORD_HASH_PATH = os.path.join(CONFIG_DIR, "password_hash.bin")
+_DEFAULT_MASTER_CHECK_PATH = os.path.join(CONFIG_DIR, "master_check.bin")
+MASTER_CHECK_PATH = _DEFAULT_MASTER_CHECK_PATH
+MASTER_CHECK_PLAINTEXT = b"sinduk-master-key-check-v1"
 logger = get_logger("sinduk.store")
+
+
+def _get_master_check_path() -> str:
+    if MASTER_CHECK_PATH != _DEFAULT_MASTER_CHECK_PATH:
+        return MASTER_CHECK_PATH
+    return os.path.join(os.path.dirname(SALT_PATH), "master_check.bin")
 
 
 def get_salt():
@@ -85,6 +95,7 @@ class SecretStore:
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._local = threading.local()
         self.fernet: Optional[Fernet] = None
+        self._last_activity: Optional[float] = None
         self._get_conn().execute("""
             CREATE TABLE IF NOT EXISTS secrets (
                 id TEXT PRIMARY KEY,
@@ -109,6 +120,42 @@ class SecretStore:
     def is_master_set(self):
         return os.path.exists(SALT_PATH + ".set")
 
+    def _remove_legacy_password_hash(self):
+        """Delete legacy unsalted sha256 password_hash.bin if present."""
+        if os.path.exists(PASSWORD_HASH_PATH):
+            try:
+                os.remove(PASSWORD_HASH_PATH)
+            except OSError as e:
+                logger.warning(f"Failed to remove legacy password hash file: {e}")
+
+    def _write_master_check(self, fernet: Fernet):
+        """Encrypt and persist a fixed check value with the derived master key."""
+        check_path = _get_master_check_path()
+        os.makedirs(os.path.dirname(check_path), exist_ok=True)
+        token = fernet.encrypt(MASTER_CHECK_PLAINTEXT)
+        with open(check_path, "wb") as f:
+            f.write(token)
+        self._remove_legacy_password_hash()
+
+    def _verify_check_value(self, fernet: Fernet) -> bool:
+        """Verify master key by decrypting the stored check value."""
+        check_path = _get_master_check_path()
+        if not os.path.exists(check_path):
+            return False
+        with open(check_path, "rb") as f:
+            token = f.read().strip()
+        decrypted = fernet.decrypt(token)
+        return hmac.compare_digest(decrypted, MASTER_CHECK_PLAINTEXT)
+
+    def initialize_master_password(self, password: str) -> Fernet:
+        """Set or reset the master password using an encrypted check value (no fast hash)."""
+        salt = get_salt()
+        with open(SALT_PATH + ".set", "w") as f:
+            f.write("set")
+        self.fernet = self._derive_fernet(password, salt)
+        self._write_master_check(self.fernet)
+        return self.fernet
+
     def setup_first_run(self):
         """
         Triggered automatically on first ever use — no `sinduk init` needed.
@@ -116,7 +163,6 @@ class SecretStore:
         """
         print("\n🔐 Welcome to sinduk! Set up your master password to get started.")
         print("This password encrypts all your secrets — keep it safe.\n")
-        salt = get_salt()
         while True:
             pw1 = getpass("Set a master password: ")
             if not pw1:
@@ -126,38 +172,23 @@ class SecretStore:
             if pw1 == pw2:
                 break
             print("Passwords do not match. Try again.")
-        with open(SALT_PATH + ".set", "w") as f:
-            f.write("set")
-        password_hash = hashlib.sha256(pw1.encode()).hexdigest()
-        with open(PASSWORD_HASH_PATH, "w") as f:
-            f.write(password_hash)
-        self.fernet = self._derive_fernet(pw1, salt)
+        self.initialize_master_password(pw1)
         logger.info("Master password set on first run.")
         print("\n✅ Master password set. You're ready to go!\n")
 
     def set_master_password(self):
         """Explicit init path — still used by `sinduk init`."""
-        salt = get_salt()
         while True:
             pw1 = getpass("Set a master password: ")
             pw2 = getpass("Confirm master password: ")
             if pw1 == pw2 and pw1:
                 break
             print("Passwords do not match or empty. Try again.")
-        with open(SALT_PATH + ".set", "w") as f:
-            f.write("set")
-        password_hash = hashlib.sha256(pw1.encode()).hexdigest()
-        with open(PASSWORD_HASH_PATH, "w") as f:
-            f.write(password_hash)
-        self.fernet = self._derive_fernet(pw1, salt)
+        self.initialize_master_password(pw1)
         logger.info("Master password set.")
 
     def update_master_password(self, new_password):
-        salt = get_salt()
-        self.fernet = self._derive_fernet(new_password, salt)
-        password_hash = hashlib.sha256(new_password.encode()).hexdigest()
-        with open(PASSWORD_HASH_PATH, "w") as f:
-            f.write(password_hash)
+        self.initialize_master_password(new_password)
         logger.info("Master password updated.")
 
     def _derive_fernet(self, password, salt):
@@ -170,6 +201,22 @@ class SecretStore:
         )
         key = base64.urlsafe_b64encode(kdf.derive(password.encode()))
         return Fernet(key)
+
+    def _migrate_legacy_password_hash(self, password: str, fernet: Fernet) -> bool:
+        """Migrate legacy password_hash.bin to master_check.bin when password matches."""
+        check_path = _get_master_check_path()
+        if os.path.exists(check_path):
+            self._remove_legacy_password_hash()
+            return False
+        if not os.path.exists(PASSWORD_HASH_PATH):
+            return False
+        with open(PASSWORD_HASH_PATH, "r") as f:
+            stored_hash = f.read().strip()
+        candidate_hash = hashlib.sha256(password.encode()).hexdigest()
+        if hmac.compare_digest(candidate_hash, stored_hash):
+            self._write_master_check(fernet)
+            return True
+        return False
 
     def require_fernet(self, password=None, interactive=True) -> Fernet:
         """
@@ -192,6 +239,7 @@ class SecretStore:
         self.fernet = self._derive_fernet(password, salt)
         if self.fernet is None:
             raise RuntimeError("Master key is not loaded")
+        self._migrate_legacy_password_hash(password, self.fernet)
         return self.fernet
 
     def save_secret(self, label, secret, secret_type):
@@ -294,17 +342,31 @@ class SecretStore:
 
     def verify_master_password(self, password):
         try:
+            salt = get_salt()
+            test_fernet = self._derive_fernet(password, salt)
+
+            check_path = _get_master_check_path()
+            if os.path.exists(check_path):
+                ok = self._verify_check_value(test_fernet)
+                if ok:
+                    self._remove_legacy_password_hash()
+                return ok
+
             if os.path.exists(PASSWORD_HASH_PATH):
                 with open(PASSWORD_HASH_PATH, "r") as f:
                     stored_hash = f.read().strip()
-                return hashlib.sha256(password.encode()).hexdigest() == stored_hash
-            # Fallback: attempt decryption
-            salt = get_salt()
-            test_fernet = self._derive_fernet(password, salt)
+                candidate_hash = hashlib.sha256(password.encode()).hexdigest()
+                if hmac.compare_digest(candidate_hash, stored_hash):
+                    self._write_master_check(test_fernet)
+                    return True
+                return False
+
+            # Fallback: attempt decryption of an existing secret row and migrate
             cursor = self.conn.execute("SELECT value_encrypted FROM secrets LIMIT 1")
             row = cursor.fetchone()
             if row:
                 test_fernet.decrypt(row[0].encode())
+                self._write_master_check(test_fernet)
                 return True
             return False
         except Exception as e:
