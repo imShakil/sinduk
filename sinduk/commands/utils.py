@@ -65,7 +65,8 @@ def export(format, output):
 @click.option("--name", "-n", help="Custom name for the shortened URL")
 @click.option("--clip", "-c", is_flag=True, help="Copy the shortened URL to clipboard instead of printing.")
 def short(url, name, clip):
-    """Shorten URL with linklyhq.com. To use this feature you must have linklyhq.com API and Workspace ID"""
+    """[Deprecated] Shorten URL with linklyhq.com (to be removed from core in v3.0)."""
+    click.echo("⚠️  Notice: 'sinduk short' is deprecated and will be removed from core in v3.0.", err=True)
     api_key = os.getenv("PACLI_LINKLYHQ_KEY")
     workspace_id = os.getenv("PACLI_LINKLYHQ_WID")
 

@@ -9,19 +9,22 @@ ___
 [![License](https://img.shields.io/github/license/imshakil/sinduk)](LICENSE)
 [![security:bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/imShakil/sinduk)
 
-**sinduk** (*সিন্দুক* — the traditional Bengali word for a secure treasure chest or heirloom vault) is a secure, local-first secrets manager and team vault system designed for developers and DevOps teams. Store, retrieve, sync, and share passwords, API tokens, and SSH credentials with strong cryptography, master password verification, role-based permissions, and zero-knowledge synchronization.
+**sinduk** (*সিন্দুক* — the traditional Bengali word for a secure treasure chest or heirloom vault) is a secure, local-first secrets manager and team vault system designed for developers and DevOps teams. Store, retrieve, sync, and share passwords, API tokens, and SSH credentials with strong cryptography, master password verification, and role-based permissions.
 
 > [!NOTE]
 > Formerly known as `pacli` (`pacli-tool`). The `pacli` command remains supported as an alias for seamless backward compatibility with existing workflows and automations.
+
+> [!WARNING]
+> **v2.x Sync Security Notice (D1):** In v2.x, `sinduk sync` encrypts server relay bundles with a key derived from the bearer token, meaning the relay operator can decrypt v1 server blobs. Full client-signed, end-to-end zero-knowledge team sync ships in **v3.0** (see the [Threat Model & Roadmap](docs/phases/README.md#threat-model)).
 
 ---
 
 ## 🌟 Key Features
 
-- 🔒 **Local-First & Zero-Knowledge**: Secrets are encrypted at rest with PBKDF2-HMAC-SHA256 and Fernet (AES-128-CBC + HMAC). Plaintext never touches the network unencrypted.
+- 🔒 **Local-First Encryption**: Secrets are encrypted at rest with PBKDF2-HMAC-SHA256 and Fernet (AES-128-CBC + HMAC).
 - 👥 **Team Vaults & RBAC**: Create isolated team vaults (`dev-infra`, `prod-keys`) with granular roles (`viewer`, `editor`, `admin`) and encrypted key-wrapping per member.
 - 🔄 **Multi-Target Vault Sync**: Push and pull encrypted vault bundles across team members using a shared directory (Dropbox, Google Drive, NAS, Git) or via the built-in self-hosted server.
-- 🖥️ **Self-Hosted Zero-Knowledge Relay Server**: Run your own team sync server (`sinduk server start`) with token authentication and audit logging. The server never has access to encryption keys or secrets.
+- 🖥️ **Self-Hosted Relay Server**: Run your own team sync server (`sinduk server start`) with token authentication and audit logging (see [Threat Model](docs/phases/README.md#threat-model) for v2.x vs v3.0 guarantees).
 - 📦 **Encrypted Backups**: Export and import full encrypted vault backups with master password protection.
 - 💻 **Modern Web UI**: Interactive browser dashboard (`sinduk web`) featuring a Vault Switcher, Secrets CRUD, Team Member Management, Audit Log Viewer, and an in-browser SSH Terminal.
 - 🔑 **SSH Key Management**: Store and auto-connect to SSH servers using credentials or key files.

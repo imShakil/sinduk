@@ -2,22 +2,18 @@ import os
 import uuid
 import time
 import hmac
-import base64
 import sqlite3
 import threading
 import hashlib
 from typing import Optional
 from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.backends import default_backend
 from getpass import getpass
+from .core.crypto import derive_fernet
+from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
 from .log import get_logger
 
 CONFIG_DIR = os.path.expanduser("~/.config/sinduk")
 LEGACY_CONFIG_DIR = os.path.expanduser("~/.config/pacli")
-BUNDLE_MAGIC = b"SINDUK1"
-BUNDLE_SALT_SIZE = 16
 
 
 def migrate_legacy_config(src=LEGACY_CONFIG_DIR, dst=CONFIG_DIR):
@@ -192,15 +188,7 @@ class SecretStore:
         logger.info("Master password updated.")
 
     def _derive_fernet(self, password, salt):
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=390000,
-            backend=default_backend(),
-        )
-        key = base64.urlsafe_b64encode(kdf.derive(password.encode()))
-        return Fernet(key)
+        return derive_fernet(password, salt)
 
     def _migrate_legacy_password_hash(self, password: str, fernet: Fernet) -> bool:
         """Migrate legacy password_hash.bin to master_check.bin when password matches."""
@@ -386,8 +374,6 @@ class SecretStore:
         import json
 
         fernet = self.require_fernet()
-        salt = os.urandom(BUNDLE_SALT_SIZE)
-        backup_fernet = self._derive_fernet(backup_password, salt)
 
         records = []
         for row in self.conn.execute(
@@ -410,8 +396,7 @@ class SecretStore:
             )
 
         payload = json.dumps(records).encode()
-        encrypted = backup_fernet.encrypt(payload)
-        return BUNDLE_MAGIC + salt + encrypted
+        return encode_bundle(payload, backup_password)
 
     def import_encrypted_backup(self, blob: bytes, backup_password: str, merge: bool = True) -> dict:
         """
@@ -428,19 +413,7 @@ class SecretStore:
         import json
 
         fernet = self.require_fernet()
-        if blob.startswith(BUNDLE_MAGIC) and len(blob) > len(BUNDLE_MAGIC) + BUNDLE_SALT_SIZE:
-            salt = blob[len(BUNDLE_MAGIC) : len(BUNDLE_MAGIC) + BUNDLE_SALT_SIZE]
-            ciphertext = blob[len(BUNDLE_MAGIC) + BUNDLE_SALT_SIZE :]
-        else:
-            salt = get_salt()
-            ciphertext = blob
-
-        backup_fernet = self._derive_fernet(backup_password, salt)
-
-        try:
-            payload = backup_fernet.decrypt(ciphertext)
-        except Exception:
-            raise ValueError("Wrong backup password or corrupted file.")
+        payload = decode_bundle(blob, backup_password, fallback_salt=get_salt())
 
         records = json.loads(payload.decode())
         stats = {"imported": 0, "skipped": 0, "errors": 0}

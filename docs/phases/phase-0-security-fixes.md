@@ -44,7 +44,11 @@ Move the existing KDF, Fernet wrapping, X25519 wrap/unwrap and bundle encode/dec
 
 ### Scope decision
 
-The LinklyHQ shortener, the placeholder `ai` command and the browser SSH terminal don't fit a minimal, auditable secrets tool. The SSH terminal also runs in the same process that holds the decryption key (D12). Decide: move behind extras, split into a plugin, or remove. (Open question 5.)
+The LinklyHQ shortener, the placeholder `ai` command and the browser SSH terminal don't fit a minimal, auditable secrets tool. The SSH terminal also runs in the same process that holds the decryption key (D12). **Decision:**
+
+- **`ai` command:** Deprecated in `v2.2`; remove in `v3.0`.
+- **`short` (LinklyHQ URL shortener):** Deprecated in `v2.2` (prints deprecation notice); remove from core in `v3.0`.
+- **Web SSH terminal (`web/ssh_handler.py`):** Move behind the `[web]` / `[ssh]` extra in `v3.1` (Phase 3) so the core secrets CLI does not carry `paramiko` or run shell sockets alongside decryption keys by default; keep CLI `sinduk ssh` in core or `[ssh]`.
 
 ### Relay hardening already done
 
@@ -57,15 +61,15 @@ The LinklyHQ shortener, the placeholder `ai` command and the browser SSH termina
 
 ## Deliverables
 
-- [ ] **D11** Remove `password_hash.bin`; verify with a check value; migrate existing stores on unlock.
-- [ ] **D12** Random session secret, `Host` allowlist, refuse non-loopback bind without the flag, inactivity lock.
-- [ ] **D5** Atomic key rotation with rollback.
-- [ ] **D7** Warning on `team invite`.
-- [ ] **D10** Dev tools out of runtime dependencies; ranges in metadata, lock file for releases.
-- [ ] README: remove the "zero-knowledge" claim for server sync (D1) until v3.0.
-- [ ] Commit the [threat model](README.md#threat-model).
-- [ ] Extract `core/crypto.py` and `core/bundle.py` with fixed test vectors.
-- [ ] Scope decision for `short`, `ai` and the web SSH terminal.
+- [x] **D11** Remove `password_hash.bin`; verify with a check value; migrate existing stores on unlock.
+- [x] **D12** Random session secret, `Host` allowlist, refuse non-loopback bind without the flag, inactivity lock.
+- [x] **D5** Atomic key rotation with rollback.
+- [x] **D7** Warning on `team invite`.
+- [x] **D10** Dev tools out of runtime dependencies; ranges in metadata, lock file for releases.
+- [x] README: remove the "zero-knowledge" claim for server sync (D1) until v3.0.
+- [x] Commit the [threat model](README.md#threat-model).
+- [x] Extract `core/crypto.py` and `core/bundle.py` with fixed test vectors.
+- [x] Scope decision for `short`, `ai` and the web SSH terminal.
 - [x] Relay upload limit, WAL, closed connections, locked version bump.
 
 ## Exit criteria
