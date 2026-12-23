@@ -38,6 +38,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setattr("sinduk.vault.VAULTS_DIR", vaults_dir)
     monkeypatch.setattr("sinduk.vault.REGISTRY_PATH", os.path.join(vaults_dir, "vault_registry.json"))
     monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", os.path.join(str(config_dir), "user_identity.json"))
+    monkeypatch.setattr("sinduk.sync_client.SYNC_CONFIG_PATH", os.path.join(str(config_dir), "sync_config.json"))
 
     monkeypatch.setenv("SINDUK_MASTER_PASSWORD", "MasterPass123!")
     monkeypatch.setattr("sinduk.store.getpass", lambda prompt="": "MasterPass123!")

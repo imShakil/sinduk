@@ -1,15 +1,20 @@
 """CLI commands for project/environment grouping, `sinduk env diff`, and `sinduk run`."""
 
+import datetime
 import json
 import os
 import subprocess  # nosec B404
 import click
+from ..core.bundle import decode_and_verify_bundle_v2
+from ..core.crypto import decrypt_record_aead, unwrap_vault_key_with_private_key
+from ..core.identity import _b64u_decode, create_machine_identity, get_machine_identity_from_env
 from ..decorators import master_password_required
 from ..exporters import _safe_env_key, collect_personal_export_rows, collect_vault_export_rows
 from ..helpers import resolve_vault_target
 from ..log import get_logger
 from ..store import SecretStore
-from ..vault import VaultManager, get_user_identity
+from ..sync_client import RelayTransport, resolve_server_params
+from ..vault import VaultManager, VaultRole, get_user_identity, get_user_private_key
 
 logger = get_logger("sinduk.commands.env")
 NO_IDENTITY_MSG = "❌ No identity set. Run 'sinduk team init' first."
@@ -154,10 +159,56 @@ def env_diff(project_name, env_a, env_b, as_json):
     )
 
 
+def _load_vault_rows_from_relay(
+    vault_id: str,
+    server_url: str,
+    token: str,
+    fernet=None,
+) -> list[dict]:
+    """Fetch a v2 vault bundle from the Sinduk Relay API and decrypt all active records in memory."""
+    identity = get_user_identity()
+    if not identity:
+        raise PermissionError("No identity configured. Set SINDUK_IDENTITY or run 'sinduk team init'.")
+
+    transport = RelayTransport(server_url, token)
+    res = transport.read(vault_id)
+    if res is None:
+        raise ValueError(f"Vault '{vault_id}' not found on relay '{server_url}'.")
+
+    blob, _etag = res
+    verified = decode_and_verify_bundle_v2(blob, expected_vault_id=vault_id)
+    user_id = identity["user_id"]
+    wrapped = verified.state.wrapped_keys.get(user_id)
+    if not wrapped:
+        raise PermissionError(f"Identity '{user_id}' has no wrapped key in vault '{vault_id}'.")
+
+    priv = get_user_private_key(fernet)
+    wrapped_bytes = wrapped.encode("utf-8") if wrapped.startswith("x25519_wrap:") else _b64u_decode(wrapped)
+    vault_key = unwrap_vault_key_with_private_key(wrapped_bytes, priv)
+
+    rows = []
+    for rec in verified.records:
+        if rec.get("deleted"):
+            continue
+        item = decrypt_record_aead(
+            vault_key,
+            vault_id=verified.state.vault_id,
+            record_id=rec["id"],
+            rev=int(rec["rev"]),
+            key_epoch=int(rec["key_epoch"]),
+            ciphertext_b64=rec["ciphertext"],
+            nonce_b64=rec["nonce"],
+        )
+        rows.append({"label": item["label"], "secret": item["value"], "type": item.get("type", "token")})
+    return rows
+
+
 @click.command(context_settings={"ignore_unknown_options": True})
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault to inject secrets from.")
 @click.option("--project", default=None, help="Project name (use with --env).")
 @click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option("--server", "server_url", default=None, help="Sinduk Relay API URL (or SINDUK_SYNC_SERVER).")
+@click.option("--token", "api_token", default=None, help="Sinduk Relay API bearer token (or SINDUK_SYNC_TOKEN).")
 @click.option(
     "--clean-env",
     is_flag=True,
@@ -166,20 +217,36 @@ def env_diff(project_name, env_a, env_b, as_json):
 )
 @click.argument("command", nargs=-1, type=click.UNPROCESSED, required=True)
 @click.pass_context
-@master_password_required
-def run(ctx, vault_name, project, env_name, clean_env, command):
+def run(ctx, vault_name, project, env_name, server_url, api_token, clean_env, command):
     """Decrypt secrets in memory and inject them into a child process environment."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
-    store = SecretStore()
-    fernet = store.require_fernet()
+    machine = get_machine_identity_from_env()
+    resolved_server, resolved_token = resolve_server_params(server_url, api_token)
+
+    if target_vault and machine is not None:
+        fernet = None
+        store = None
+    else:
+        store = SecretStore()
+        if not store.is_master_set():
+            click.echo("❌ Master password not set. Run 'sinduk init' first (or set SINDUK_IDENTITY).")
+            return
+        fernet = store.require_fernet()
 
     try:
-        if target_vault:
+        explicit_remote = bool(server_url or os.environ.get("SINDUK_SYNC_SERVER"))
+        has_remote = bool(target_vault and resolved_server and resolved_token)
+        use_relay = has_remote and (explicit_remote or VaultManager().get_vault(str(target_vault)) is None)
+        if use_relay and target_vault and resolved_server and resolved_token:
+            rows = _load_vault_rows_from_relay(target_vault, resolved_server, resolved_token, fernet=fernet)
+        elif target_vault:
             vm = VaultManager()
             rows = collect_vault_export_rows(vm, target_vault, fernet)
-        else:
+        elif store is not None:
             rows = collect_personal_export_rows(store)
-    except (ValueError, PermissionError, RuntimeError) as e:
+        else:
+            rows = []
+    except Exception as e:
         raise click.ClickException(str(e))
 
     if clean_env:
@@ -194,3 +261,163 @@ def run(ctx, vault_name, project, env_name, clean_env, command):
     logger.info("Executing command with %d injected secret(s) (vault=%s)", len(rows), target_vault or "personal")
     proc = subprocess.run(list(command), env=child_env, check=False)  # nosec B603
     ctx.exit(proc.returncode)
+
+
+@click.group()
+def identity():
+    """🤖 Manage machine identities for non-interactive CI/CD."""
+
+
+@identity.command("create")
+@click.option("--machine", "machine_name", required=True, help="Name for the machine identity (e.g. ci-prod).")
+@click.option("--vault", "-v", "vault_name", default=None, help="Grant access to this vault.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option(
+    "--role",
+    type=click.Choice([VaultRole.VIEWER.value, VaultRole.EDITOR.value]),
+    default=VaultRole.VIEWER.value,
+    show_default=True,
+    help="Role to grant if adding to a vault.",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output machine identity as JSON.")
+def identity_create(machine_name, vault_name, project, env_name, role, as_json):
+    """Create a machine identity and export SINDUK_IDENTITY for CI."""
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    try:
+        machine = create_machine_identity(machine_name)
+    except ValueError as e:
+        raise click.ClickException(str(e))
+
+    if target_vault:
+        if not get_user_identity():
+            raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+        store = SecretStore()
+        if not store.is_master_set():
+            raise click.ClickException("Master password not set. Run 'sinduk init' first.")
+        fernet = store.require_fernet()
+        vm = VaultManager()
+        try:
+            vm.add_member(
+                target_vault,
+                machine["user_id"],
+                machine["user_name"],
+                role=role,
+                master_fernet=fernet,
+                target_public_key=machine["public_key"],
+            )
+        except (ValueError, PermissionError, RuntimeError) as e:
+            raise click.ClickException(str(e))
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "user_id": machine["user_id"],
+                    "user_name": machine["user_name"],
+                    "sinduk_id": machine["sinduk_id"],
+                    "public_key": machine["public_key"],
+                    "vault": target_vault,
+                    "role": role if target_vault else None,
+                    "SINDUK_IDENTITY": machine["token"],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    click.echo(f"✅ Machine identity '{machine['user_name']}' created ({machine['user_id']})")
+    if target_vault:
+        click.echo(f"   Granted '{role}' access to vault '{target_vault}'")
+    click.echo("\nExport this secret in your CI environment (treat it like a private key):")
+    click.echo(f"SINDUK_IDENTITY={machine['token']}")
+
+
+@click.command()
+@click.argument("label")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault name.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output revision history as JSON.")
+def history(label, vault_name, project, env_name, as_json):
+    """Show revision history for a secret LABEL in a vault."""
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    if not target_vault:
+        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+    if not get_user_identity():
+        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+
+    vm = VaultManager()
+    try:
+        revs = vm.get_secret_history(target_vault, label)
+    except (ValueError, PermissionError, RuntimeError) as e:
+        raise click.ClickException(str(e))
+
+    if as_json:
+        click.echo(json.dumps(revs, indent=2))
+        return
+
+    click.echo(f"🕘 Revision history for '{label}' in '{target_vault}':")
+    for r in revs:
+        ts = datetime.datetime.fromtimestamp(r["updated_at"]).strftime("%Y-%m-%d %H:%M:%S")
+        status = "deleted" if r["deleted"] else "active"
+        click.echo(f"   rev {r['rev']:<4} {status:8} {ts}  author={r['author'] or '-'}")
+
+
+@click.command()
+@click.argument("label")
+@click.option("--rev", type=int, required=True, help="Revision number to roll back to.")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault name.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@master_password_required
+def rollback(label, rev, vault_name, project, env_name):
+    """Roll back a secret LABEL to revision --rev N (creates a new revision)."""
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    if not target_vault:
+        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+
+    store = SecretStore()
+    fernet = store.require_fernet()
+    vm = VaultManager()
+    try:
+        res = vm.rollback_secret(target_vault, label, rev, fernet)
+    except (ValueError, PermissionError, RuntimeError) as e:
+        raise click.ClickException(str(e))
+
+    click.echo(
+        f"✅ Rolled back '{res['label']}' in '{target_vault}' to rev {res['rolled_back_to']} "
+        f"(created rev {res['new_rev']})."
+    )
+
+
+@click.command()
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault name.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option("--keep", "keep_revisions", type=int, default=10, show_default=True, help="Max revisions per record.")
+@click.option(
+    "--tombstone-days",
+    type=int,
+    default=90,
+    show_default=True,
+    help="Prune tombstones older than N days.",
+)
+def compact(vault_name, project, env_name, keep_revisions, tombstone_days):
+    """Compact revision history and prune old tombstones in a vault."""
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    if not target_vault:
+        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+    if not get_user_identity():
+        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+
+    vm = VaultManager()
+    try:
+        res = vm.compact_vault(target_vault, keep_revisions=keep_revisions, tombstone_max_age_days=tombstone_days)
+    except (ValueError, PermissionError, RuntimeError) as e:
+        raise click.ClickException(str(e))
+
+    click.echo(
+        f"🧹 Compacted '{target_vault}': pruned {res['pruned_revisions']} old revision(s) "
+        f"and {res['pruned_tombstones']} expired tombstone(s)."
+    )

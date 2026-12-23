@@ -380,12 +380,12 @@ def _handle_put_bundle_v2(store: SyncServerV2Store, vault_id: str):
 
 
 def _register_bundle_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
-    @app.route("/api/v2/vaults/<vault_id>/bundle", methods=["GET"])
+    @app.route("/api/v2/vaults/<path:vault_id>/bundle", methods=["GET"])
     @require_auth
     def get_bundle_v2(vault_id: str):
         return _handle_get_bundle_v2(store, vault_id)
 
-    @app.route("/api/v2/vaults/<vault_id>/bundle", methods=["PUT"])
+    @app.route("/api/v2/vaults/<path:vault_id>/bundle", methods=["PUT"])
     @require_auth
     def put_bundle_v2(vault_id: str):
         return _handle_put_bundle_v2(store, vault_id)

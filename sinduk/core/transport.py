@@ -8,7 +8,7 @@ import re
 import tempfile
 from typing import Protocol, runtime_checkable
 
-_SAFE_VAULT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_VAULT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$")
 
 
 class TransportError(Exception):

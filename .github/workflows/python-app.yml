@@ -49,3 +49,35 @@ jobs:
     - name: Verify CLI
       run: |
         pacli --help
+        sinduk --help
+
+    - name: Run with machine identity (repository secret)
+      if: ${{ env.SINDUK_IDENTITY != '' }}
+      env:
+        SINDUK_IDENTITY: ${{ secrets.SINDUK_IDENTITY }}
+      uses: ./
+      with:
+        identity: ${{ secrets.SINDUK_IDENTITY }}
+        server: ${{ vars.SINDUK_SYNC_SERVER }}
+        token: ${{ secrets.SINDUK_SYNC_TOKEN }}
+        project: ci
+        env: prod
+        command: echo "sinduk run authenticated with machine identity"
+
+    - name: Verify machine identity workflow in CI
+      run: |
+        python -c "
+        import os, tempfile, subprocess
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, 'HOME': d, 'SINDUK_MASTER_PASSWORD': 'CiTestPassword123!'}
+            subprocess.run(['sinduk', 'init'], input='CiTestPassword123!\nCiTestPassword123!\n', text=True, env=env, check=True)
+            subprocess.run(['sinduk', 'team', 'init'], input='CI Admin\n', text=True, env=env, check=True)
+            subprocess.run(['sinduk', 'project', 'create', 'ci', '--envs', 'prod'], env=env, check=True)
+            subprocess.run(['sinduk', 'add', '--project', 'ci', '--env', 'prod', 'CI_SMOKE_KEY', 'ok'], env=env, check=True)
+            out = subprocess.check_output(['sinduk', 'identity', 'create', '--machine', 'ci-runner', '--project', 'ci', '--env', 'prod', '--json'], text=True, env=env)
+            import json
+            token = json.loads(out)['SINDUK_IDENTITY']
+            run_env = {**os.environ, 'HOME': d, 'SINDUK_IDENTITY': token}
+            run_env.pop('SINDUK_MASTER_PASSWORD', None)
+            subprocess.run(['sinduk', 'run', '--project', 'ci', '--env', 'prod', '--', 'python', '-c', 'import os; assert os.environ[\"CI_SMOKE_KEY\"] == \"ok\"'], env=run_env, check=True)
+        "

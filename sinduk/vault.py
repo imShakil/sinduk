@@ -28,6 +28,7 @@ from .core.crypto import (
     unwrap_vault_key_with_private_key,
 )
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
+from .core.identity import _b64u_decode, get_machine_identity_from_env
 from .log import get_logger
 
 logger = get_logger("sinduk.vault")
@@ -91,11 +92,14 @@ ROLE_PERMISSIONS = {
 
 def get_user_identity() -> dict:
     """
-    Get local user identity.
+    Get local user identity (or active machine identity from SINDUK_IDENTITY).
 
     Returns:
         dict with 'user_id', 'user_name', 'public_key', 'fingerprint', etc.
     """
+    machine = get_machine_identity_from_env()
+    if machine is not None:
+        return machine
     if os.path.exists(USER_IDENTITY_PATH):
         with open(USER_IDENTITY_PATH, "r") as f:
             return json.load(f)
@@ -142,11 +146,16 @@ def ensure_user_keypair(master_fernet: Fernet | None = None) -> dict:
     return identity
 
 
-def get_user_private_key(master_fernet: Fernet) -> x25519.X25519PrivateKey:
+def get_user_private_key(master_fernet: Fernet | None = None) -> x25519.X25519PrivateKey:
     """
-    Retrieve and decrypt the user's X25519 private key.
+    Retrieve and decrypt the user's (or active machine identity's) X25519 private key.
     """
     identity = get_user_identity()
+    if identity.get("kind") == "machine" and identity.get("x25519_sk"):
+        return x25519.X25519PrivateKey.from_private_bytes(_b64u_decode(identity["x25519_sk"]))
+
+    if master_fernet is None:
+        raise PermissionError("Master key is required to decrypt user identity private key.")
     if not identity or "encrypted_private_key" not in identity:
         identity = ensure_user_keypair(master_fernet)
     if not identity or "encrypted_private_key" not in identity:
@@ -529,7 +538,7 @@ class VaultManager:
     # Vault Key Management
     # ------------------------------------------------------------------
 
-    def unlock_vault(self, name: str, master_fernet: Fernet) -> Fernet:
+    def unlock_vault(self, name: str, master_fernet: Fernet | None = None) -> Fernet:
         """
         Unlock a vault by unwrapping its key with the user's master Fernet or X25519 private key.
 
@@ -578,7 +587,11 @@ class VaultManager:
         self._vault_fernets[name] = vault_fernet
         return vault_fernet
 
-    def _read_cached_local_key(self, conn: sqlite3.Connection, user_id: str, master_fernet: Fernet) -> bytes | None:
+    def _read_cached_local_key(
+        self, conn: sqlite3.Connection, user_id: str, master_fernet: Fernet | None
+    ) -> bytes | None:
+        if master_fernet is None:
+            return None
         cached_row = conn.execute("SELECT wrapped_key FROM local_key_cache WHERE user_id = ?", (user_id,)).fetchone()
         if not cached_row:
             return None
@@ -587,13 +600,16 @@ class VaultManager:
         except Exception:
             return None
 
-    def _unwrap_member_key_row(self, db_path: str, user_id: str, wrapped_key, master_fernet: Fernet) -> bytes:
+    def _unwrap_member_key_row(self, db_path: str, user_id: str, wrapped_key, master_fernet: Fernet | None) -> bytes:
         wrapped_key_bytes = wrapped_key.encode() if isinstance(wrapped_key, str) else bytes(wrapped_key)
         if wrapped_key_bytes.startswith(X25519_WRAP_PREFIX):
             priv = get_user_private_key(master_fernet)
             raw_vault_key = unwrap_vault_key_with_private_key(wrapped_key_bytes, priv)
-            self._cache_local_vault_key(db_path, user_id, raw_vault_key, master_fernet)
+            if master_fernet is not None:
+                self._cache_local_vault_key(db_path, user_id, raw_vault_key, master_fernet)
             return raw_vault_key
+        if master_fernet is None:
+            raise PermissionError("Failed to unwrap vault key: master password or machine identity required.")
         try:
             return master_fernet.decrypt(wrapped_key_bytes)
         except Exception:
@@ -963,12 +979,54 @@ class VaultManager:
             setattr(self._local, attr, sqlite3.connect(db_path, check_same_thread=False))
         return getattr(self._local, attr)
 
+    def _ensure_revisions_table(self, conn: sqlite3.Connection) -> None:
+        """Ensure the per-record revision history table exists."""
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS secret_revisions (
+                vault_secret_id TEXT NOT NULL,
+                rev INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                value_encrypted TEXT NOT NULL,
+                type TEXT NOT NULL,
+                author TEXT,
+                updated_at INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (vault_secret_id, rev)
+            )
+        """)
+
+    def _record_revision(
+        self,
+        conn: sqlite3.Connection,
+        secret_id: str,
+        label: str,
+        value_encrypted: str,
+        secret_type: str,
+        author: str,
+        updated_at: int,
+        deleted: int = 0,
+    ) -> int:
+        self._ensure_revisions_table(conn)
+        max_rev = conn.execute(
+            "SELECT COALESCE(MAX(rev), 0) FROM secret_revisions WHERE vault_secret_id = ?",
+            (secret_id,),
+        ).fetchone()[0]
+        new_rev = int(max_rev) + 1
+        conn.execute(
+            "INSERT INTO secret_revisions "
+            "(vault_secret_id, rev, label, value_encrypted, type, author, updated_at, deleted) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (secret_id, new_rev, label, value_encrypted, secret_type, author, updated_at, deleted),
+        )
+        return new_rev
+
     def save_secret(self, vault_name: str, label: str, secret: str, secret_type: str, master_fernet: Fernet):
         """Save a secret to a vault."""
         self._check_permission(vault_name, "create_secret")
         vault_fernet = self.unlock_vault(vault_name, master_fernet)
 
         identity = get_user_identity()
+        user_id = identity.get("user_id", "")
         encrypted = vault_fernet.encrypt(secret.encode()).decode()
         now = int(time.time())
         new_id = uuid.uuid4().hex[:8]
@@ -977,13 +1035,14 @@ class VaultManager:
         conn.execute(
             "INSERT INTO secrets (id, label, value_encrypted, type, created_by, creation_time, update_time) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (new_id, label, encrypted, secret_type, identity.get("user_id", ""), now, now),
+            (new_id, label, encrypted, secret_type, user_id, now, now),
         )
+        self._record_revision(conn, new_id, label, encrypted, secret_type, user_id, now, deleted=0)
         conn.commit()
 
         self._log_audit(
             vault_name,
-            identity.get("user_id", ""),
+            user_id,
             "create",
             new_id,
             f"Created secret '{label}'",
@@ -991,7 +1050,7 @@ class VaultManager:
         logger.info("Secret saved to vault")
         return new_id
 
-    def get_secret(self, vault_name: str, secret_id: str, master_fernet: Fernet) -> dict | None:
+    def get_secret(self, vault_name: str, secret_id: str, master_fernet: Fernet | None = None) -> dict | None:
         """Get a secret from a vault by ID."""
         self._check_permission(vault_name, "get_secret")
         vault_fernet = self.unlock_vault(vault_name, master_fernet)
@@ -1025,7 +1084,7 @@ class VaultManager:
             "update_time": row[6],
         }
 
-    def get_secret_by_id(self, vault_name: str, secret_id: str, master_fernet: Fernet) -> dict | None:
+    def get_secret_by_id(self, vault_name: str, secret_id: str, master_fernet: Fernet | None = None) -> dict | None:
         """Alias for get_secret."""
         return self.get_secret(vault_name, secret_id, master_fernet)
 
@@ -1049,19 +1108,42 @@ class VaultManager:
 
         encrypted = vault_fernet.encrypt(new_value.encode()).decode()
         now = int(time.time())
+        identity = get_user_identity()
+        user_id = identity.get("user_id", "")
 
         conn = self._get_vault_conn(vault_name)
-        cursor = conn.execute(
+        existing = conn.execute(
+            "SELECT label, value_encrypted, type, created_by, update_time FROM secrets WHERE id = ?",
+            (secret_id,),
+        ).fetchone()
+        if not existing:
+            raise ValueError(f"Secret with ID '{secret_id}' not found in vault '{vault_name}'")
+
+        self._ensure_revisions_table(conn)
+        rev_count = conn.execute(
+            "SELECT COUNT(*) FROM secret_revisions WHERE vault_secret_id = ?",
+            (secret_id,),
+        ).fetchone()[0]
+        if rev_count == 0:
+            self._record_revision(
+                conn,
+                secret_id,
+                existing[0],
+                existing[1],
+                existing[2],
+                existing[3] or user_id,
+                int(existing[4] or now),
+                deleted=0,
+            )
+
+        conn.execute(
             "UPDATE secrets SET value_encrypted = ?, update_time = ? WHERE id = ?",
             (encrypted, now, secret_id),
         )
+        self._record_revision(conn, secret_id, existing[0], encrypted, existing[2], user_id, now, deleted=0)
         conn.commit()
 
-        if cursor.rowcount == 0:
-            raise ValueError(f"Secret with ID '{secret_id}' not found in vault '{vault_name}'")
-
-        identity = get_user_identity()
-        self._log_audit(vault_name, identity.get("user_id", ""), "update", secret_id, "Updated secret value")
+        self._log_audit(vault_name, user_id, "update", secret_id, "Updated secret value")
         logger.info(f"Secret {secret_id} updated in vault '{vault_name}'")
 
     def delete_secret(self, vault_name: str, secret_id: str):
@@ -1069,17 +1151,186 @@ class VaultManager:
         self._check_permission(vault_name, "delete_secret")
 
         conn = self._get_vault_conn(vault_name)
-        cursor = conn.execute("DELETE FROM secrets WHERE id = ?", (secret_id,))
-        conn.commit()
-
-        if cursor.rowcount == 0:
+        existing = conn.execute(
+            "SELECT label, value_encrypted, type, created_by, update_time FROM secrets WHERE id = ?",
+            (secret_id,),
+        ).fetchone()
+        if not existing:
             raise ValueError(f"Secret with ID '{secret_id}' not found in vault '{vault_name}'")
 
+        now = int(time.time())
         identity = get_user_identity()
-        self._log_audit(vault_name, identity.get("user_id", ""), "delete", secret_id, "Deleted secret")
+        user_id = identity.get("user_id", "")
+
+        self._ensure_revisions_table(conn)
+        rev_count = conn.execute(
+            "SELECT COUNT(*) FROM secret_revisions WHERE vault_secret_id = ?",
+            (secret_id,),
+        ).fetchone()[0]
+        if rev_count == 0:
+            self._record_revision(
+                conn,
+                secret_id,
+                existing[0],
+                existing[1],
+                existing[2],
+                existing[3] or user_id,
+                int(existing[4] or now),
+                deleted=0,
+            )
+
+        conn.execute("DELETE FROM secrets WHERE id = ?", (secret_id,))
+        self._record_revision(conn, secret_id, existing[0], "", existing[2], user_id, now, deleted=1)
+        conn.commit()
+
+        self._log_audit(vault_name, user_id, "delete", secret_id, "Deleted secret")
         logger.info(f"Secret {secret_id} deleted from vault '{vault_name}'")
 
-    def get_secrets_by_label(self, vault_name: str, label: str, master_fernet: Fernet) -> list[dict]:
+    def _resolve_revision_secret_id(self, conn: sqlite3.Connection, label_or_id: str) -> str:
+        """Resolve a secret ID or label from revisions or active secrets."""
+        self._ensure_revisions_table(conn)
+        row = conn.execute(
+            "SELECT vault_secret_id FROM secret_revisions "
+            "WHERE vault_secret_id = ? OR label = ? ORDER BY updated_at DESC LIMIT 1",
+            (label_or_id, label_or_id),
+        ).fetchone()
+        if row:
+            return str(row[0])
+        active = conn.execute(
+            "SELECT id FROM secrets WHERE id = ? OR label = ? LIMIT 1",
+            (label_or_id, label_or_id),
+        ).fetchone()
+        if active:
+            return str(active[0])
+        raise ValueError(f"Secret '{label_or_id}' not found.")
+
+    def get_secret_history(self, vault_name: str, label_or_id: str) -> list[dict]:
+        """Return revision history metadata for a secret (without decrypting values)."""
+        self._check_permission(vault_name, "list_secrets")
+        conn = self._get_vault_conn(vault_name)
+        secret_id = self._resolve_revision_secret_id(conn, label_or_id)
+        rows = conn.execute(
+            "SELECT vault_secret_id, rev, label, type, author, updated_at, deleted "
+            "FROM secret_revisions WHERE vault_secret_id = ? ORDER BY rev DESC",
+            (secret_id,),
+        ).fetchall()
+        if not rows:
+            active = conn.execute(
+                "SELECT id, label, type, created_by, update_time FROM secrets WHERE id = ?",
+                (secret_id,),
+            ).fetchone()
+            if active:
+                return [
+                    {
+                        "id": active[0],
+                        "rev": 1,
+                        "label": active[1],
+                        "type": active[2],
+                        "author": active[3],
+                        "updated_at": active[4],
+                        "deleted": False,
+                    }
+                ]
+        return [
+            {
+                "id": r[0],
+                "rev": int(r[1]),
+                "label": r[2],
+                "type": r[3],
+                "author": r[4],
+                "updated_at": int(r[5]),
+                "deleted": bool(r[6]),
+            }
+            for r in rows
+        ]
+
+    def rollback_secret(self, vault_name: str, label_or_id: str, rev: int, master_fernet: Fernet) -> dict:
+        """Roll back a secret to revision `rev` by creating a new revision with its value."""
+        self._check_permission(vault_name, "update_secret")
+        vault_fernet = self.unlock_vault(vault_name, master_fernet)
+        conn = self._get_vault_conn(vault_name)
+        secret_id = self._resolve_revision_secret_id(conn, label_or_id)
+
+        target = conn.execute(
+            "SELECT label, value_encrypted, type, deleted FROM secret_revisions "
+            "WHERE vault_secret_id = ? AND rev = ?",
+            (secret_id, rev),
+        ).fetchone()
+        if not target:
+            raise ValueError(f"Revision {rev} not found for '{label_or_id}' in vault '{vault_name}'.")
+        if int(target[3]) == 1:
+            raise ValueError(f"Revision {rev} is a deleted tombstone and cannot be restored directly.")
+
+        label, old_enc, stype, _ = target
+        plaintext = vault_fernet.decrypt(old_enc.encode()).decode()
+        new_enc = vault_fernet.encrypt(plaintext.encode()).decode()
+        now = int(time.time())
+        identity = get_user_identity()
+        user_id = identity.get("user_id", "")
+
+        exists = conn.execute("SELECT 1 FROM secrets WHERE id = ?", (secret_id,)).fetchone()
+        if exists:
+            conn.execute(
+                "UPDATE secrets SET value_encrypted = ?, update_time = ? WHERE id = ?",
+                (new_enc, now, secret_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO secrets (id, label, value_encrypted, type, created_by, creation_time, update_time) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (secret_id, label, new_enc, stype, user_id, now, now),
+            )
+        new_rev = self._record_revision(conn, secret_id, label, new_enc, stype, user_id, now, deleted=0)
+        conn.commit()
+
+        self._log_audit(
+            vault_name,
+            user_id,
+            "rollback",
+            secret_id,
+            f"Rolled back '{label}' to rev {rev} (new rev {new_rev})",
+        )
+        return {"id": secret_id, "label": label, "rolled_back_to": rev, "new_rev": new_rev}
+
+    def compact_vault(
+        self,
+        vault_name: str,
+        keep_revisions: int = 10,
+        tombstone_max_age_days: int = 90,
+        now: int | None = None,
+    ) -> dict[str, int]:
+        """Cap per-record revision history at keep_revisions and prune tombstones older than tombstone_max_age_days."""
+        if keep_revisions < 1:
+            raise ValueError("keep_revisions must be at least 1.")
+        self._check_permission(vault_name, "delete_secret")
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_revisions_table(conn)
+
+        cutoff = int(now if now is not None else time.time()) - (tombstone_max_age_days * 86400)
+        tomb_cur = conn.execute(
+            "DELETE FROM secret_revisions WHERE deleted = 1 AND updated_at < ?",
+            (cutoff,),
+        )
+        pruned_tombstones = tomb_cur.rowcount
+
+        pruned_revisions = 0
+        secret_ids = [r[0] for r in conn.execute("SELECT DISTINCT vault_secret_id FROM secret_revisions").fetchall()]
+        for sid in secret_ids:
+            old_revs = conn.execute(
+                "SELECT rev FROM secret_revisions WHERE vault_secret_id = ? " "ORDER BY rev DESC LIMIT -1 OFFSET ?",
+                (sid, keep_revisions),
+            ).fetchall()
+            for (rev_num,) in old_revs:
+                conn.execute(
+                    "DELETE FROM secret_revisions WHERE vault_secret_id = ? AND rev = ?",
+                    (sid, rev_num),
+                )
+                pruned_revisions += 1
+
+        conn.commit()
+        return {"pruned_revisions": pruned_revisions, "pruned_tombstones": pruned_tombstones}
+
+    def get_secrets_by_label(self, vault_name: str, label: str, master_fernet: Fernet | None = None) -> list[dict]:
         """Retrieve secrets matching label from a vault."""
         self._check_permission(vault_name, "get_secret")
         vault_fernet = self.unlock_vault(vault_name, master_fernet)

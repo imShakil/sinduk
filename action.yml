@@ -1,0 +1,72 @@
+name: "Sinduk Run"
+description: "Install sinduk, load SINDUK_IDENTITY, and run a command with secrets injected in memory."
+branding:
+  icon: "lock"
+  color: "green"
+
+inputs:
+  identity:
+    description: "Machine identity token (SINDUK_IDENTITY secret)."
+    required: true
+  command:
+    description: "Command to execute under sinduk run."
+    required: true
+  project:
+    description: "Project name (used together with env)."
+    required: false
+    default: ""
+  env:
+    description: "Environment name (used together with project)."
+    required: false
+    default: ""
+  vault:
+    description: "Vault name (alternative to project + env)."
+    required: false
+    default: ""
+  server:
+    description: "Sinduk Relay API URL (sets SINDUK_SYNC_SERVER)."
+    required: false
+    default: ""
+  token:
+    description: "Sinduk Relay API bearer token (sets SINDUK_SYNC_TOKEN)."
+    required: false
+    default: ""
+  package-spec:
+    description: "Optional pip package specifier (defaults to installing from action path or PyPI sinduk)."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install sinduk
+      shell: bash
+      run: |
+        if ! command -v sinduk >/dev/null 2>&1; then
+          if [ -n "${{ inputs.package-spec }}" ]; then
+            python -m pip install --quiet "${{ inputs.package-spec }}"
+          elif [ -f "${{ github.action_path }}/pyproject.toml" ]; then
+            python -m pip install --quiet "${{ github.action_path }}"
+          else
+            python -m pip install --quiet sinduk
+          fi
+        fi
+
+    - name: Run command with in-memory secrets
+      shell: bash
+      env:
+        SINDUK_IDENTITY: ${{ inputs.identity }}
+        SINDUK_SYNC_SERVER: ${{ inputs.server }}
+        SINDUK_SYNC_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        ARGS=()
+        if [ -n "${{ inputs.vault }}" ]; then
+          ARGS+=(--vault "${{ inputs.vault }}")
+        elif [ -n "${{ inputs.project }}" ] && [ -n "${{ inputs.env }}" ]; then
+          ARGS+=(--project "${{ inputs.project }}" --env "${{ inputs.env }}")
+        else
+          echo "::error::Provide either 'vault' or both 'project' and 'env'."
+          exit 1
+        fi
+        sinduk run "${ARGS[@]}" -- bash -c "${{ inputs.command }}"
