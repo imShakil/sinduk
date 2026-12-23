@@ -11,6 +11,7 @@ import uuid
 import hashlib
 import sqlite3
 import secrets
+from contextlib import contextmanager
 from flask import Flask, request, jsonify, Response, g
 from functools import wraps
 from .log import get_logger
@@ -19,6 +20,11 @@ logger = get_logger("sinduk.server")
 
 SERVER_DIR = os.path.expanduser("~/.config/sinduk/server")
 SERVER_DB_PATH = os.path.join(SERVER_DIR, "server.db")
+
+# SQLite tuning: wait up to this long for a write lock instead of failing immediately.
+SQLITE_BUSY_TIMEOUT_MS = 5000
+# Maximum accepted request body (encrypted vault bundle). Override with SINDUK_SERVER_MAX_UPLOAD_MB.
+DEFAULT_MAX_UPLOAD_MB = 10
 
 
 class SyncServerDB:
@@ -29,11 +35,26 @@ class SyncServerDB:
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._init_db()
 
+    @contextmanager
     def _get_conn(self):
-        return sqlite3.connect(self.db_path, check_same_thread=False)
+        """
+        Open a short-lived connection, run the block in a transaction, and always close it.
+
+        sqlite3's own context manager only commits/rolls back; it never closes the
+        connection, which leaks a handle per request under load.
+        """
+        conn = sqlite3.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self):
         with self._get_conn() as conn:
+            # WAL lets readers proceed while a push is being written (persistent per DB file).
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS tokens (
                     id TEXT PRIMARY KEY,
@@ -138,6 +159,9 @@ class SyncServerDB:
         now = int(time.time())
 
         with self._get_conn() as conn:
+            # Take the write lock before reading so concurrent pushes can't both read
+            # the same version and lose an update.
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT version, checksum FROM vault_blobs WHERE vault_name = ?", (vault_name,)
             ).fetchone()
@@ -329,6 +353,17 @@ def _register_sync_server_routes(app: Flask, db: SyncServerDB, require_token):
         return jsonify({"status": "found", **status})
 
 
+def _max_upload_bytes() -> int:
+    """Resolve the request body limit; oversized pushes get HTTP 413."""
+    raw = os.environ.get("SINDUK_SERVER_MAX_UPLOAD_MB", "")
+    try:
+        mb = int(raw) if raw else DEFAULT_MAX_UPLOAD_MB
+    except ValueError:
+        logger.warning(f"Invalid SINDUK_SERVER_MAX_UPLOAD_MB={raw!r}; using {DEFAULT_MAX_UPLOAD_MB}")
+        mb = DEFAULT_MAX_UPLOAD_MB
+    return max(mb, 1) * 1024 * 1024
+
+
 def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
     """
     Create Flask application for the sync server.
@@ -343,6 +378,7 @@ def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
         db = SyncServerDB()
 
     app = Flask("sinduk_sync_server")  # NOSONAR - python:S4502: Stateless REST API using Bearer token auth
+    app.config["MAX_CONTENT_LENGTH"] = _max_upload_bytes()
     require_token = _build_require_token(db)
     _register_sync_server_routes(app, db, require_token)
     return app
