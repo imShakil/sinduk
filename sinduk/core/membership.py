@@ -169,48 +169,75 @@ def _verify_admin_op(state: MembershipState, op: dict[str, Any]) -> None:
         raise MembershipError(f"Invalid signature on op seq {op.get('seq')}.")
 
 
+def _handle_add_member(state: MembershipState, op: dict[str, Any]) -> None:
+    subject = op["subject"]
+    role = op.get("role", "viewer")
+    if role not in VALID_ROLES:
+        raise MembershipError(f"Invalid role: {role}")
+    ed_pk, x_pk, name = _decode_member_keys(op.get("public_keys"))
+    state.members[subject] = MemberRecord(
+        user_id=subject,
+        name=name,
+        role=role,
+        ed25519_pk=ed_pk,
+        x25519_pk=x_pk,
+        added_at=int(op.get("timestamp", 0)),
+    )
+    if isinstance(op.get("wraps"), dict):
+        state.wrapped_keys.update(op["wraps"])
+
+
+def _handle_remove_member(state: MembershipState, op: dict[str, Any]) -> None:
+    subject = op["subject"]
+    state.members.pop(subject, None)
+    state.wrapped_keys.pop(subject, None)
+
+
+def _handle_set_role(state: MembershipState, op: dict[str, Any]) -> None:
+    subject = op["subject"]
+    role = op.get("role", "")
+    if role not in VALID_ROLES or subject not in state.members:
+        raise MembershipError(f"Cannot set role '{role}' for '{subject}'.")
+    state.members[subject].role = role
+
+
+def _handle_rotate_key(state: MembershipState, op: dict[str, Any]) -> None:
+    state.key_epoch = int(op.get("key_epoch") or (state.key_epoch + 1))
+    if isinstance(op.get("wraps"), dict):
+        state.wrapped_keys = dict(op["wraps"])
+
+
+def _handle_add_device(state: MembershipState, op: dict[str, Any]) -> None:
+    subject = op["subject"]
+    if subject not in state.members:
+        raise MembershipError(f"Unknown member '{subject}' for add_device.")
+    ed_pk, x_pk, dev_id = _decode_member_keys(op.get("public_keys"))
+    state.members[subject].devices[dev_id] = {"ed25519": ed_pk, "x25519": x_pk}
+
+
+def _handle_revoke_device(state: MembershipState, op: dict[str, Any]) -> None:
+    subject = op["subject"]
+    if subject in state.members:
+        dev_id = str((op.get("public_keys") or {}).get("name", ""))
+        state.members[subject].devices.pop(dev_id, None)
+
+
+_OP_HANDLERS = {
+    "add_member": _handle_add_member,
+    "remove_member": _handle_remove_member,
+    "set_role": _handle_set_role,
+    "rotate_key": _handle_rotate_key,
+    "add_device": _handle_add_device,
+    "revoke_device": _handle_revoke_device,
+}
+
+
 def _apply_op_mutation(state: MembershipState, op: dict[str, Any]) -> None:
     op_type = op["type"]
-    subject = op["subject"]
-
-    if op_type == "add_member":
-        role = op.get("role", "viewer")
-        if role not in VALID_ROLES:
-            raise MembershipError(f"Invalid role: {role}")
-        ed_pk, x_pk, name = _decode_member_keys(op.get("public_keys"))
-        state.members[subject] = MemberRecord(
-            user_id=subject,
-            name=name,
-            role=role,
-            ed25519_pk=ed_pk,
-            x25519_pk=x_pk,
-            added_at=int(op.get("timestamp", 0)),
-        )
-        if isinstance(op.get("wraps"), dict):
-            state.wrapped_keys.update(op["wraps"])
-    elif op_type == "remove_member":
-        state.members.pop(subject, None)
-        state.wrapped_keys.pop(subject, None)
-    elif op_type == "set_role":
-        role = op.get("role", "")
-        if role not in VALID_ROLES or subject not in state.members:
-            raise MembershipError(f"Cannot set role '{role}' for '{subject}'.")
-        state.members[subject].role = role
-    elif op_type == "rotate_key":
-        state.key_epoch = int(op.get("key_epoch") or (state.key_epoch + 1))
-        if isinstance(op.get("wraps"), dict):
-            state.wrapped_keys = dict(op["wraps"])
-    elif op_type == "add_device":
-        if subject not in state.members:
-            raise MembershipError(f"Unknown member '{subject}' for add_device.")
-        ed_pk, x_pk, dev_id = _decode_member_keys(op.get("public_keys"))
-        state.members[subject].devices[dev_id] = {"ed25519": ed_pk, "x25519": x_pk}
-    elif op_type == "revoke_device":
-        if subject in state.members:
-            dev_id = str((op.get("public_keys") or {}).get("name", ""))
-            state.members[subject].devices.pop(dev_id, None)
-    else:
+    handler = _OP_HANDLERS.get(op_type)
+    if handler is None:
         raise MembershipError(f"Unsupported op type in chain: {op_type}")
+    handler(state, op)
 
 
 def replay_membership_log(ops: list[dict[str, Any]], expected_vault_id: Optional[str] = None) -> MembershipState:
