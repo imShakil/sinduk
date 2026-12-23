@@ -413,3 +413,46 @@ class RelayTransport:
             except Exception:
                 etag = ""
         return etag
+
+
+def push_with_retry(
+    transport,
+    vault_id: str,
+    build_bundle_fn,
+    max_retries: int = 3,
+) -> tuple[str, int]:
+    """
+    Push a Bundle v2 using optimistic concurrency (`If-Match` / `If-None-Match`).
+
+    On `TransportConflictError` (409), pulls the latest remote bundle, invokes
+    `build_bundle_fn(remote_blob)` to merge + re-sign, and retries up to `max_retries`
+    times before raising `TransportConflictError`.
+
+    Returns:
+        (new_etag, attempts_used)
+    """
+    from .core.transport import TransportConflictError
+
+    last_exc: TransportConflictError | None = None
+    for attempt in range(1, max_retries + 2):
+        current = transport.read(vault_id)
+        remote_blob = current[0] if current is not None else None
+        current_etag = current[1] if current is not None else None
+
+        new_blob = build_bundle_fn(remote_blob)
+        try:
+            new_etag = transport.write(
+                vault_id,
+                new_blob,
+                if_match=current_etag if current_etag is not None else None,
+                if_none_match="*" if current_etag is None else None,
+            )
+            return new_etag, attempt
+        except TransportConflictError as exc:
+            last_exc = exc
+            if attempt > max_retries:
+                raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("push_with_retry exhausted without result")
