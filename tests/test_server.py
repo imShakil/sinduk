@@ -208,3 +208,55 @@ class TestServerCliAndSyncClient:
         res = runner.invoke(cli, ["server", "status"])
         assert res.exit_code == 0
         assert "Stopped" in res.output
+
+
+class TestSyncServerDBScalability:
+    def _db(self, isolated_pacli_dir):
+        return SyncServerDB(os.path.join(isolated_pacli_dir, "server", "server.db"))
+
+    def test_wal_mode_enabled(self, isolated_pacli_dir):
+        db = self._db(isolated_pacli_dir)
+        with db._get_conn() as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode.lower() == "wal"
+
+    def test_connection_closed_after_use(self, isolated_pacli_dir):
+        import sqlite3
+
+        db = self._db(isolated_pacli_dir)
+        with db._get_conn() as conn:
+            conn.execute("SELECT 1")
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+    def test_concurrent_pushes_do_not_lose_versions(self, isolated_pacli_dir):
+        from concurrent.futures import ThreadPoolExecutor
+
+        db = self._db(isolated_pacli_dir)
+        pushes = 20
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda i: db.save_blob("race", f"blob-{i}".encode(), "t"), range(pushes)))
+
+        versions = sorted(r["version"] for r in results)
+        assert versions == list(range(1, pushes + 1))
+        assert db.get_status("race")["version"] == pushes
+
+    def test_oversized_push_rejected(self, isolated_pacli_dir, monkeypatch):
+        monkeypatch.setenv("SINDUK_SERVER_MAX_UPLOAD_MB", "1")
+        db = self._db(isolated_pacli_dir)
+        _, token = db.create_token("big")
+        client = create_sync_server_app(db).test_client()
+
+        resp = client.post(
+            "/api/v1/sync/push/bigvault",
+            data=b"x" * (1024 * 1024 + 1),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"},
+        )
+        assert resp.status_code == 413
+        assert db.get_status("bigvault") is None
+
+    def test_invalid_upload_limit_falls_back_to_default(self, monkeypatch):
+        from sinduk.server import _max_upload_bytes, DEFAULT_MAX_UPLOAD_MB
+
+        monkeypatch.setenv("SINDUK_SERVER_MAX_UPLOAD_MB", "lots")
+        assert _max_upload_bytes() == DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
