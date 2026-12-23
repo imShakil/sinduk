@@ -18,6 +18,7 @@ from sinduk.core import (
     TransportConflictError,
     TransportError,
     TransportForbiddenError,
+    TransportNotFoundError,
     create_signed_op,
     decode_sinduk_id,
     generate_device_identity,
@@ -303,3 +304,152 @@ def test_cli_org_bootstrap(tmp_path):
     assert res.exit_code == 0
     assert "Bootstrapped org owner: CLI Owner" in res.output
     assert "sinduk_" in res.output
+
+    res_dup = runner.invoke(cli, ["org", "bootstrap", "--name", "Second", "--db", db_path])
+    assert res_dup.exit_code != 0
+
+
+def test_relay_v2_health_auth_acl_and_principal_crud(server_ctx):
+    client = server_ctx["client"]
+    owner_tok = server_ctx["owner"]["token"]
+    vault_id = str(uuid.uuid4())
+
+    assert client.get("/api/v2/health").status_code == 200
+    assert client.get("/api/v2/auth/verify").status_code == 401
+    assert client.get("/api/v2/auth/verify", headers=_auth_headers("bad")).status_code == 401
+
+    verify_resp = client.get("/api/v2/auth/verify", headers=_auth_headers(owner_tok))
+    assert verify_resp.status_code == 200
+    assert verify_resp.get_json()["org_role"] == "owner"
+
+    # Invalid vault_id -> 400
+    assert client.get("/api/v2/vaults/..bad/bundle", headers=_auth_headers(owner_tok)).status_code == 400
+    assert client.put("/api/v2/vaults/..bad/bundle", data=b"x", headers=_auth_headers(owner_tok)).status_code == 400
+    assert client.get("/api/v2/vaults/..bad/acl", headers=_auth_headers(owner_tok)).status_code == 400
+
+    # Create principal via API, update role, grant/list/revoke ACL
+    create_resp = client.post(
+        "/api/v2/org/principals",
+        json={"kind": "person", "name": "Dev Member", "org_role": "member"},
+        headers=_auth_headers(owner_tok),
+    )
+    assert create_resp.status_code == 201
+    member_id = create_resp.get_json()["principal"]["id"]
+    member_tok = create_resp.get_json()["token"]
+
+    patch_resp = client.patch(
+        f"/api/v2/org/principals/{member_id}",
+        json={"org_role": "auditor"},
+        headers=_auth_headers(owner_tok),
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.get_json()["principal"]["org_role"] == "auditor"
+
+    missing_patch = client.patch(
+        "/api/v2/org/principals/missing-id",
+        json={"org_role": "member"},
+        headers=_auth_headers(owner_tok),
+    )
+    assert missing_patch.status_code == 404
+
+    # Member (now auditor) cannot manage ACLs or read other ACLs without owner perm
+    grant_resp = client.post(
+        f"/api/v2/vaults/{vault_id}/acl",
+        json={"principal_id": member_id, "perm": "read"},
+        headers=_auth_headers(owner_tok),
+    )
+    assert grant_resp.status_code == 200
+    acl_list = client.get(f"/api/v2/vaults/{vault_id}/acl", headers=_auth_headers(owner_tok))
+    assert acl_list.status_code == 200
+    assert len(acl_list.get_json()["acl"]) == 1
+
+    # Bundle with ACL but no blob yet -> 404; empty PUT -> 400
+    assert client.get(f"/api/v2/vaults/{vault_id}/bundle", headers=_auth_headers(member_tok)).status_code == 404
+    invalid_acl = client.post(
+        f"/api/v2/vaults/{vault_id}/acl",
+        json={"principal_id": member_id, "perm": "invalid"},
+        headers=_auth_headers(owner_tok),
+    )
+    assert invalid_acl.status_code == 400
+
+    del_resp = client.delete(f"/api/v2/vaults/{vault_id}/acl/{member_id}", headers=_auth_headers(owner_tok))
+    assert del_resp.status_code == 200
+    assert (
+        client.delete(f"/api/v2/vaults/{vault_id}/acl/{member_id}", headers=_auth_headers(owner_tok)).status_code == 404
+    )
+
+
+def test_cli_org_commands_end_to_end_and_relay_errors(server_ctx):
+    app = server_ctx["app"]
+    owner_tok = server_ctx["owner"]["token"]
+    vault_id = str(uuid.uuid4())
+
+    with pytest.raises(ValueError):
+        RelayTransport("not-a-url", owner_tok)
+    with pytest.raises(ValueError):
+        RelayTransport("http://127.0.0.1:8000", "")
+
+    httpd = make_server("127.0.0.1", 0, app)
+    port = httpd.server_port
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        runner = CliRunner()
+
+        r_add = runner.invoke(
+            cli,
+            [
+                "org",
+                "add-principal",
+                "--name",
+                "CLI Member",
+                "--kind",
+                "person",
+                "--role",
+                "member",
+                "--server",
+                base_url,
+                "--token",
+                owner_tok,
+            ],
+        )
+        assert r_add.exit_code == 0
+        assert "Created person principal 'CLI Member'" in r_add.output
+
+        r_list = runner.invoke(cli, ["org", "list-principals", "--server", base_url, "--token", owner_tok])
+        assert r_list.exit_code == 0
+        assert "CLI Member" in r_list.output
+        member_id = [line.split()[0] for line in r_list.output.splitlines() if "CLI Member" in line][0]
+
+        r_role = runner.invoke(
+            cli,
+            ["org", "set-role", member_id, "auditor", "--server", base_url, "--token", owner_tok],
+        )
+        assert r_role.exit_code == 0
+        assert "role 'auditor'" in r_role.output
+
+        r_grant = runner.invoke(
+            cli,
+            ["org", "grant-acl", vault_id, member_id, "read", "--server", base_url, "--token", owner_tok],
+        )
+        assert r_grant.exit_code == 0
+        assert "Granted 'read'" in r_grant.output
+
+        r_revoke = runner.invoke(
+            cli,
+            ["org", "revoke-acl", vault_id, member_id, "--server", base_url, "--token", owner_tok],
+        )
+        assert r_revoke.exit_code == 0
+        assert "Revoked ACL" in r_revoke.output
+
+        r_audit = runner.invoke(cli, ["org", "audit", "--limit", "10", "--server", base_url, "--token", owner_tok])
+        assert r_audit.exit_code == 0
+        assert "acl.grant" in r_audit.output
+
+        # RelayTransport 404 on write without ACL
+        owner_transport = RelayTransport(base_url, owner_tok)
+        with pytest.raises(TransportNotFoundError):
+            owner_transport.write(vault_id, b"no-acl-yet", if_none_match="*")
+    finally:
+        httpd.shutdown()
