@@ -1,12 +1,10 @@
 name: Auto Merge PR
 
 on:
-  pull_request:
+  workflow_run:
+    workflows: ["SonarQube Scan"]
     types:
-      - synchronize
-      - opened
-      - reopened
-      - ready_for_review
+      - completed
 
 permissions:
   contents: write
@@ -16,19 +14,34 @@ permissions:
 
 jobs:
   automerge:
-    if: github.event.pull_request.draft == false && github.event.pull_request.user.login == 'imShakil'
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.pull_requests[0] != null
     runs-on: ubuntu-latest
     steps:
-      - name: Wait for status checks
+      - name: Wait for remaining checks and merge PR
         uses: actions/github-script@v7.1.0
-        id: wait-for-checks
         with:
           script: |
-            const MAX_RETRIES = 15;
-            const INTERVAL_MS = 20000; // 20 seconds
+            const prNumber = context.payload.workflow_run.pull_requests[0].number;
+            const ref = context.payload.workflow_run.head_sha;
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+
+            if (pr.draft || pr.state !== 'open' || pr.user.login !== 'imShakil') {
+              console.log(`Skipping PR #${prNumber} (draft=${pr.draft}, state=${pr.state}, author=${pr.user.login}).`);
+              return;
+            }
+
+            const MAX_RETRIES = 10;
+            const INTERVAL_MS = 15000;
 
             for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-              const ref = context.payload.pull_request.head.sha;
               const { data: checks } = await github.rest.checks.listForRef({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -55,7 +68,26 @@ jobs:
               );
 
               if (checksDone && checksPassed && statusesDone && statusesPassed) {
-                console.log('All checks and statuses passed.');
+                const { data: latestPr } = await github.rest.pulls.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: prNumber,
+                });
+
+                if (latestPr.mergeable_state !== 'clean') {
+                  core.setFailed(`PR #${prNumber} is not mergeable (state: ${latestPr.mergeable_state}).`);
+                  return;
+                }
+
+                await github.rest.pulls.merge({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: prNumber,
+                  merge_method: 'squash',
+                  commit_title: `${latestPr.title} (#${latestPr.number})`,
+                  commit_message: latestPr.body ?? '',
+                });
+                console.log(`PR #${prNumber} successfully merged.`);
                 return;
               }
 
@@ -75,42 +107,18 @@ jobs:
               }
             }
 
-            core.setFailed('Timed out waiting for status checks to complete.');
-
-      - name: Merge PR
-        uses: actions/github-script@v7.1.0
-        with:
-          script: |
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.payload.pull_request.number
-            });
-
-            if (pr.data.mergeable_state !== 'clean') {
-              core.setFailed(`PR is not mergeable (state: ${pr.data.mergeable_state}). Aborting.`);
-              return;
-            }
-
-            await github.rest.pulls.merge({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.payload.pull_request.number,
-              merge_method: 'squash',
-              commit_title: `${pr.data.title} (#${pr.data.number})`,
-              commit_message: pr.data.body ?? '',
-            });
-
-            console.log(`PR #${pr.data.number} successfully merged.`);
+            core.setFailed(`Timed out waiting for remaining checks on PR #${prNumber}.`);
 
       - name: Comment on failure
         if: failure()
         uses: actions/github-script@v7.1.0
         with:
           script: |
+            const prNumber = context.payload.workflow_run.pull_requests[0]?.number;
+            if (!prNumber) return;
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
+              issue_number: prNumber,
               body: `⚠️ **Auto-merge failed.** Please check the [workflow run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}) for details.`,
             });
