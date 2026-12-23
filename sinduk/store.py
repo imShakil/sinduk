@@ -7,16 +7,16 @@ import sqlite3
 import threading
 import hashlib
 from typing import Optional
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from getpass import getpass
 from .core.crypto import (
     PBKDF2_ITERATIONS,
     default_argon2id_params,
-    derive_fernet_from_kdf,
     derive_argon2id_fernet_key,
     derive_fernet_key,
 )
 from .keychain import load_cached_key, store_cached_key, clear_cached_key
+from .master_rekey import RekeyError, probe_master_key, rekey_all
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
 from .log import get_logger
 
@@ -105,6 +105,63 @@ def save_kdf_params(params: dict) -> None:
     os.replace(tmp_path, kdf_path)
 
 
+INCORRECT_PASSWORD_MSG = "Incorrect master password."
+
+
+class MasterKeyError(PermissionError):
+    """The master password is wrong."""
+
+
+def _config_dir() -> str:
+    return os.path.dirname(SALT_PATH)
+
+
+def _to_bytes(value) -> bytes:
+    return value.encode() if isinstance(value, str) else bytes(value)
+
+
+def _derive_key(password: str, salt: bytes, params: dict) -> bytes:
+    """Derive the raw (URL-safe base64) master key for the given KDF parameters."""
+    if params.get("kdf") == "argon2id":
+        return derive_argon2id_fernet_key(
+            password,
+            salt,
+            iterations=int(params.get("iterations", 3)),
+            lanes=int(params.get("lanes", 4)),
+            memory_cost=int(params.get("memory_cost", 65536)),
+        )
+    return derive_fernet_key(password, salt, iterations=int(params.get("iterations", PBKDF2_ITERATIONS)))
+
+
+def _rekey_marker_path() -> str:
+    return os.path.join(_config_dir(), "rekey_pending.json")
+
+
+def _read_rekey_marker() -> Optional[dict]:
+    path = _rekey_marker_path()
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_rekey_marker(marker: dict) -> None:
+    path = _rekey_marker_path()
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(marker, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _remove_rekey_marker() -> None:
+    path = _rekey_marker_path()
+    if os.path.exists(path):
+        os.remove(path)
+
+
 def get_salt():
     if not os.path.exists(SALT_PATH):
         os.makedirs(os.path.dirname(SALT_PATH), exist_ok=True)
@@ -124,6 +181,7 @@ class SecretStore:
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._local = threading.local()
         self.fernet: Optional[Fernet] = None
+        self._raw_key: Optional[bytes] = None
         self._last_activity: Optional[float] = None
         self._get_conn().execute("""
             CREATE TABLE IF NOT EXISTS secrets (
@@ -175,8 +233,16 @@ class SecretStore:
             return False
         with open(check_path, "rb") as f:
             token = f.read().strip()
-        decrypted = fernet.decrypt(token)
+        try:
+            decrypted = fernet.decrypt(token)
+        except InvalidToken:
+            return False
         return hmac.compare_digest(decrypted, MASTER_CHECK_PLAINTEXT)
+
+    def _set_key(self, raw_key: bytes) -> Fernet:
+        self._raw_key = raw_key
+        self.fernet = Fernet(raw_key)
+        return self.fernet
 
     def initialize_master_password(self, password: str) -> Fernet:
         """Set or reset the master password using Argon2id and an encrypted check value."""
@@ -185,9 +251,9 @@ class SecretStore:
         save_kdf_params(params)
         with open(SALT_PATH + ".set", "w") as f:
             f.write("set")
-        self.fernet = derive_fernet_from_kdf(password, salt, params)
-        self._write_master_check(self.fernet)
-        return self.fernet
+        fernet = self._set_key(_derive_key(password, salt, params))
+        self._write_master_check(fernet)
+        return fernet
 
     def setup_first_run(self):
         """
@@ -220,94 +286,137 @@ class SecretStore:
         self.initialize_master_password(pw1)
         logger.info("Master password set.")
 
+    def change_master_password(self, new_password: str) -> Fernet:
+        """
+        Change the master password and re-encrypt everything the master key protects
+        (secrets, identity keys, vault key wraps, key caches). Requires an unlocked store.
+        Raises RekeyError, with nothing changed, if any required item can't be decrypted.
+        """
+        if not new_password:
+            raise ValueError("New master password cannot be empty.")
+        if self._raw_key is None:
+            raise RuntimeError("Unlock the store with the current master password first.")
+        if _read_rekey_marker() is not None:
+            raise RuntimeError("A previous master key change is unfinished. Unlock once to complete it.")
+        new_params = default_argon2id_params()
+        new_raw = _derive_key(new_password, get_salt(), new_params)
+        self._rekey(self._raw_key, new_raw, new_params)
+        logger.info("Master password changed.")
+        return self._set_key(new_raw)
+
     def update_master_password(self, new_password):
-        clear_cached_key()
-        self.initialize_master_password(new_password)
-        logger.info("Master password updated.")
+        """Backwards-compatible alias for change_master_password."""
+        return self.change_master_password(new_password)
 
     def _derive_fernet(self, password, salt):
-        return derive_fernet_from_kdf(password, salt, get_kdf_params())
+        return Fernet(_derive_key(password, salt, get_kdf_params()))
 
-    def _migrate_kdf_to_argon2id(self, password: str, old_fernet: Fernet) -> Fernet:
+    # ------------------------------------------------------------------
+    # Rekey (KDF upgrade and password change), crash-safe and resumable
+    # ------------------------------------------------------------------
+
+    def _rekey(self, old_raw: bytes, new_raw: bytes, new_params: dict) -> None:
         """
-        Re-encrypt all secrets from PBKDF2 to Argon2id in one atomic transaction.
-        If interrupted before commit, rolls back so the store remains readable with old password.
+        Re-encrypt all master-key-protected data from old_raw to new_raw.
+
+        1. Dry run: refuse (RekeyError) before writing anything if a required item fails.
+        2. Write a pending marker holding each key wrapped under the other, so either
+           password can resume after a crash.
+        3. Re-encrypt (idempotent), then switch the check value and KDF params, then
+           remove the marker.
         """
-        params = get_kdf_params()
-        if params.get("kdf") == "argon2id":
-            return old_fernet
+        old_f, new_f = Fernet(old_raw), Fernet(new_raw)
+        rekey_all(_config_dir(), self.conn, old_f, new_f, dry_run=True)
+        marker = {
+            "v": 1,
+            "old_params": get_kdf_params(),
+            "new_params": new_params,
+            "old_key_under_new": new_f.encrypt(old_raw).decode(),
+            "new_key_under_old": old_f.encrypt(new_raw).decode(),
+            "started_at": int(time.time()),
+        }
+        _write_rekey_marker(marker)
+        self._finish_rekey(old_f, new_f, new_params)
 
-        salt = get_salt()
-        new_params = default_argon2id_params()
-        new_fernet = derive_fernet_from_kdf(password, salt, new_params)
-
-        rows = self.conn.execute("SELECT id, value_encrypted FROM secrets").fetchall()
-        reencrypted: list[tuple[str, str]] = []
-        for sid, old_enc in rows:
-            plain = old_fernet.decrypt(old_enc.encode()).decode()
-            reencrypted.append((new_fernet.encrypt(plain.encode()).decode(), sid))
-
+    def _finish_rekey(self, old_f: Fernet, new_f: Fernet, new_params: dict) -> None:
+        rekey_all(_config_dir(), self.conn, old_f, new_f, dry_run=False)
+        self._write_master_check(new_f)
+        save_kdf_params(new_params)
+        _remove_rekey_marker()
         try:
-            self.conn.execute("BEGIN IMMEDIATE")
-            for new_enc, sid in reencrypted:
-                self.conn.execute("UPDATE secrets SET value_encrypted = ? WHERE id = ?", (new_enc, sid))
-            self._write_master_check(new_fernet)
-            save_kdf_params(new_params)
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
+            clear_cached_key()
+        except Exception as e:  # keychain may be unavailable
+            logger.debug(f"Could not clear cached key after rekey: {e}")
 
-        logger.info("Migrated master key derivation from PBKDF2 to Argon2id.")
-        return new_fernet
+    def _unlock_pending(self, password: str, marker: dict) -> Optional[tuple[bytes, bytes]]:
+        """Recover (old_raw, new_raw) from a pending rekey with either the old or the new password."""
+        salt = get_salt()
+        new_raw = _derive_key(password, salt, marker["new_params"])
+        try:
+            old_raw = Fernet(new_raw).decrypt(marker["old_key_under_new"].encode())
+            return old_raw, new_raw
+        except InvalidToken:
+            pass
+        old_raw = _derive_key(password, salt, marker["old_params"])
+        try:
+            new_raw = Fernet(old_raw).decrypt(marker["new_key_under_old"].encode())
+            return old_raw, new_raw
+        except InvalidToken:
+            return None
 
-    def _migrate_legacy_password_hash(self, password: str, fernet: Fernet) -> bool:
-        """Migrate legacy password_hash.bin to master_check.bin when password matches."""
-        check_path = _get_master_check_path()
-        if os.path.exists(check_path):
+    def _unlock_key(self, password: str) -> Optional[bytes]:
+        """Derive the master key for password and verify it. Returns the raw key, or None."""
+        raw = _derive_key(password, get_salt(), get_kdf_params())
+        fernet = Fernet(raw)
+
+        if os.path.exists(_get_master_check_path()):
+            if not self._verify_check_value(fernet):
+                return None
             self._remove_legacy_password_hash()
-            return False
-        if not os.path.exists(PASSWORD_HASH_PATH):
-            return False
-        with open(PASSWORD_HASH_PATH, "r") as f:
-            stored_hash = f.read().strip()
-        candidate_hash = hashlib.sha256(password.encode()).hexdigest()
-        if hmac.compare_digest(candidate_hash, stored_hash):
-            self._write_master_check(fernet)
-            return True
-        return False
+            return raw
 
-    def _try_unlock_from_keychain(self) -> Optional[Fernet]:
-        """Attempt to load and validate a cached Fernet key from the OS keychain."""
+        # No check value yet (stores created before D11): verify another way, then pin it.
+        if os.path.exists(PASSWORD_HASH_PATH):
+            with open(PASSWORD_HASH_PATH, "r") as f:
+                stored_hash = f.read().strip()
+            candidate_hash = hashlib.sha256(password.encode()).hexdigest()
+            if not hmac.compare_digest(candidate_hash, stored_hash):
+                return None
+        else:
+            row = self.conn.execute("SELECT value_encrypted FROM secrets LIMIT 1").fetchone()
+            if row is not None:
+                try:
+                    fernet.decrypt(_to_bytes(row[0]))
+                except InvalidToken:
+                    return None
+            elif probe_master_key(_config_dir(), fernet) is False:
+                return None
+        self._write_master_check(fernet)
+        return raw
+
+    def _try_unlock_from_keychain(self) -> Optional[bytes]:
+        """Load and validate a cached raw master key from the OS keychain."""
+        if _read_rekey_marker() is not None:
+            return None  # a rekey must be completed with the password
         cached_key = load_cached_key()
         if cached_key is None:
             return None
-        candidate = Fernet(cached_key)
-        check_path = _get_master_check_path()
-        if not os.path.exists(check_path) or self._verify_check_value(candidate):
-            return candidate
+        cached_key = _to_bytes(cached_key)
+        try:
+            candidate = Fernet(cached_key)
+        except Exception:
+            clear_cached_key()
+            return None
+        if self._verify_check_value(candidate):
+            return cached_key
         clear_cached_key()
         return None
 
-    def _maybe_migrate_kdf(self, password: str, fernet: Fernet, migrated_legacy: bool) -> Fernet:
-        """Upgrade a verified PBKDF2 store to Argon2id if not already migrated."""
-        if get_kdf_params().get("kdf") == "argon2id":
-            return fernet
-        check_path = _get_master_check_path()
-        can_migrate = migrated_legacy or (os.path.exists(check_path) and self._verify_check_value(fernet))
-        if not can_migrate and not os.path.exists(check_path):
-            row = self.conn.execute("SELECT value_encrypted FROM secrets LIMIT 1").fetchone()
-            if row:
-                fernet.decrypt(row[0].encode())
-                can_migrate = True
-        if can_migrate:
-            return self._migrate_kdf_to_argon2id(password, fernet)
-        return fernet
-
     def require_fernet(self, password=None, interactive=True) -> Fernet:
         """
-        Ensures the Fernet key is ready and returns it.
+        Ensures the master key is loaded and verified, and returns it.
         On first-ever run (no master set) triggers interactive setup automatically.
+        Raises MasterKeyError if the password is wrong.
         """
         if not self.is_master_set():
             if not interactive:
@@ -315,41 +424,68 @@ class SecretStore:
             self.setup_first_run()
         if self.fernet is not None:
             return self.fernet
-        salt = get_salt()
-        if password is None:
-            password = os.environ.get("SINDUK_MASTER_PASSWORD") or os.environ.get("PACLI_MASTER_PASSWORD")
-        if password is None:
-            cached = self._try_unlock_from_keychain()
-            if cached is not None:
-                self.fernet = cached
-                return self.fernet
-            if not interactive:
-                raise RuntimeError("Master key is not loaded")
-            password = getpass("Enter master password: ")
-        self.fernet = self._derive_fernet(password, salt)
-        if self.fernet is None:
-            raise RuntimeError("Master key is not loaded")
-        migrated_legacy = self._migrate_legacy_password_hash(password, self.fernet)
-        self.fernet = self._maybe_migrate_kdf(password, self.fernet, migrated_legacy)
+
+        password, cached = self._resolve_password(password, interactive)
+        if cached is not None:
+            return self._set_key(cached)
+
+        fernet = self._set_key(self._unlock_and_upgrade(password))
         remember_ttl = os.environ.get("SINDUK_REMEMBER_TTL")
         if remember_ttl and int(remember_ttl) > 0:
             self.cache_key_in_keychain(password, int(remember_ttl))
-        return self.fernet
+        return fernet
+
+    def _resolve_password(self, password: Optional[str], interactive: bool) -> tuple[str, Optional[bytes]]:
+        """Return (password, None), or ("", cached_raw_key) when the keychain cache unlocks the store."""
+        if password is None:
+            password = os.environ.get("SINDUK_MASTER_PASSWORD") or os.environ.get("PACLI_MASTER_PASSWORD")
+        if password is not None:
+            return password, None
+        cached = self._try_unlock_from_keychain()
+        if cached is not None:
+            return "", cached
+        if not interactive:
+            raise RuntimeError("Master key is not loaded")
+        return getpass("Enter master password: "), None
+
+    def _unlock_and_upgrade(self, password: str) -> bytes:
+        """Verify password and return the raw master key, finishing any pending rekey or KDF upgrade."""
+        marker = _read_rekey_marker()
+        if marker is not None:
+            keys = self._unlock_pending(password, marker)
+            if keys is None:
+                raise MasterKeyError(INCORRECT_PASSWORD_MSG)
+            old_raw, new_raw = keys
+            logger.info("Completing an interrupted master key change.")
+            self._finish_rekey(Fernet(old_raw), Fernet(new_raw), marker["new_params"])
+            return new_raw
+
+        raw = self._unlock_key(password)
+        if raw is None:
+            raise MasterKeyError(INCORRECT_PASSWORD_MSG)
+        if get_kdf_params().get("kdf") != "argon2id":
+            return self._upgrade_kdf(password, raw)
+        return raw
+
+    def _upgrade_kdf(self, password: str, old_raw: bytes) -> bytes:
+        """Upgrade a verified PBKDF2 store to Argon2id. Keeps PBKDF2 if the dry run fails."""
+        new_params = default_argon2id_params()
+        new_raw = _derive_key(password, get_salt(), new_params)
+        try:
+            self._rekey(old_raw, new_raw, new_params)
+        except RekeyError as e:
+            logger.warning(f"Argon2id upgrade skipped, staying on PBKDF2: {e}")
+            return old_raw
+        logger.info("Migrated master key derivation from PBKDF2 to Argon2id.")
+        return new_raw
 
     def cache_key_in_keychain(self, password: str, ttl_seconds: int) -> None:
-        """Derive and cache the current Fernet key in the OS keychain for ttl_seconds."""
-        salt = get_salt()
-        params = get_kdf_params()
-        if params.get("kdf") == "argon2id":
-            raw_key = derive_argon2id_fernet_key(
-                password,
-                salt,
-                iterations=int(params.get("iterations", 3)),
-                lanes=int(params.get("lanes", 4)),
-                memory_cost=int(params.get("memory_cost", 65536)),
-            )
-        else:
-            raw_key = derive_fernet_key(password, salt, iterations=int(params.get("iterations", PBKDF2_ITERATIONS)))
+        """Cache the current verified master key in the OS keychain for ttl_seconds."""
+        raw_key = self._raw_key
+        if raw_key is None:
+            raw_key = self._unlock_key(password)
+            if raw_key is None:
+                raise MasterKeyError(INCORRECT_PASSWORD_MSG)
         store_cached_key(raw_key, ttl_seconds)
 
     def save_secret(self, label, secret, secret_type):
@@ -451,34 +587,13 @@ class SecretStore:
         return results
 
     def verify_master_password(self, password):
+        """Return True if password unlocks the store. Never changes stored data except to pin
+        a check value for stores created before it existed."""
         try:
-            salt = get_salt()
-            test_fernet = self._derive_fernet(password, salt)
-
-            check_path = _get_master_check_path()
-            if os.path.exists(check_path):
-                ok = self._verify_check_value(test_fernet)
-                if ok:
-                    self._remove_legacy_password_hash()
-                return ok
-
-            if os.path.exists(PASSWORD_HASH_PATH):
-                with open(PASSWORD_HASH_PATH, "r") as f:
-                    stored_hash = f.read().strip()
-                candidate_hash = hashlib.sha256(password.encode()).hexdigest()
-                if hmac.compare_digest(candidate_hash, stored_hash):
-                    self._write_master_check(test_fernet)
-                    return True
-                return False
-
-            # Fallback: attempt decryption of an existing secret row and migrate
-            cursor = self.conn.execute("SELECT value_encrypted FROM secrets LIMIT 1")
-            row = cursor.fetchone()
-            if row:
-                test_fernet.decrypt(row[0].encode())
-                self._write_master_check(test_fernet)
-                return True
-            return False
+            marker = _read_rekey_marker()
+            if marker is not None:
+                return self._unlock_pending(password, marker) is not None
+            return self._unlock_key(password) is not None
         except Exception as e:
             logger.error(f"Master password verification failed: {e}")
             return False
