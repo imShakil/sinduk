@@ -87,6 +87,10 @@ class MetaStore(Protocol):
         """Bootstrap the first active org owner."""
         ...
 
+    def recover_owner_token(self, token_label: str | None = None) -> dict[str, Any]:
+        """Issue a new bearer token for the existing active org owner."""
+        ...
+
     def create_principal(
         self,
         kind: str,
@@ -469,6 +473,29 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 "org_role": "owner",
                 "active": True,
                 "created_at": now,
+            },
+            "token": raw_token,
+        }
+
+    def recover_owner_token(self, token_label: str | None = None) -> dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, kind, name, org_role, active, created_at FROM principals "
+                "WHERE org_role = 'owner' AND active = 1 LIMIT 1"
+            ).fetchone()
+            if row is None:
+                raise LookupError("No active org owner found. Run 'sinduk org bootstrap' first.")
+            resolved_label = (token_label or "recovered-owner").strip()
+            raw_token = self._issue_token_for_principal(conn, row["id"], resolved_label, role="admin")
+            conn.commit()
+        return {
+            "principal": {
+                "id": row["id"],
+                "kind": row["kind"],
+                "name": row["name"],
+                "org_role": row["org_role"],
+                "active": bool(row["active"]),
+                "created_at": row["created_at"],
             },
             "token": raw_token,
         }

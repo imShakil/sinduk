@@ -347,17 +347,17 @@ def _register_sync_server_routes(app: Flask, db: SyncServerDB, require_token):
             }
         )
 
-    @app.route("/api/v1/sync/push/<vault_name>", methods=["POST"])
+    @app.route("/api/v1/sync/push/<path:vault_name>", methods=["POST"])
     @require_token
     def push_blob(vault_name):
         return _handle_push_blob(db, vault_name)
 
-    @app.route("/api/v1/sync/pull/<vault_name>", methods=["GET"])
+    @app.route("/api/v1/sync/pull/<path:vault_name>", methods=["GET"])
     @require_token
     def pull_blob(vault_name):
         return _handle_pull_blob(db, vault_name)
 
-    @app.route("/api/v1/sync/status/<vault_name>", methods=["GET"])
+    @app.route("/api/v1/sync/status/<path:vault_name>", methods=["GET"])
     @require_token
     def status_blob(vault_name):
         vault_name = vault_name.strip().lower()

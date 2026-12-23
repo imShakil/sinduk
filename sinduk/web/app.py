@@ -934,6 +934,7 @@ def _register_reveal_vault_secret_route(app, store, vault_manager, require_auth)
                 )
             return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
         except (PermissionError, ValueError) as e:
+            logger.warning("Reveal vault secret %s/%s denied: %s", vault_name, secret_id, e)
             return jsonify({"error": str(e)}), 403
         except Exception as e:
             logger.error(f"Error revealing vault secret: {e}")
