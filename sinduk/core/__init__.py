@@ -14,9 +14,28 @@ from .crypto import (
 )
 from .bundle import (
     BUNDLE_MAGIC,
+    BUNDLE_V2_MAGIC,
     BUNDLE_SALT_SIZE,
+    BundleError,
+    RollbackError,
+    VerifiedBundleV2,
     encode_bundle,
     decode_bundle,
+    encode_bundle_v2,
+    decode_and_verify_bundle_v2,
+)
+from .records import (
+    RecordError,
+    MergeResult,
+    create_signed_record,
+    verify_record,
+    merge_records,
+    compact_tombstones,
+)
+from .rotation import (
+    ExposedSecret,
+    RemovalRotationResult,
+    remove_member_and_rotate,
 )
 from .identity import (
     PublicIdentity,
@@ -47,9 +66,24 @@ __all__ = [
     "encrypt_record_aead",
     "decrypt_record_aead",
     "BUNDLE_MAGIC",
+    "BUNDLE_V2_MAGIC",
     "BUNDLE_SALT_SIZE",
+    "BundleError",
+    "RollbackError",
+    "VerifiedBundleV2",
     "encode_bundle",
     "decode_bundle",
+    "encode_bundle_v2",
+    "decode_and_verify_bundle_v2",
+    "RecordError",
+    "MergeResult",
+    "create_signed_record",
+    "verify_record",
+    "merge_records",
+    "compact_tombstones",
+    "ExposedSecret",
+    "RemovalRotationResult",
+    "remove_member_and_rotate",
     "PublicIdentity",
     "encode_sinduk_id",
     "decode_sinduk_id",
