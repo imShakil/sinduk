@@ -60,6 +60,8 @@ sinduk version
 sinduk --help
 ```
 
+> 📖 **Full Setup & Hosting Guide:** See [docs/setup-and-hosting.md](docs/setup-and-hosting.md) for VPS/cloud deployment, Relay Admin Console (`/admin`), team onboarding, Local Web UI (`sinduk web`), offboarding runbooks, and CI/CD setup.
+
 ---
 
 ## 📖 Command Reference

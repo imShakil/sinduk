@@ -2281,3 +2281,180 @@ label {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+/* ============================================================
+   Vault Folder Explorer & List/Grid View (Phase 5)
+   ============================================================ */
+.explorer-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+    padding-bottom: .75rem;
+    border-bottom: 1px solid var(--border);
+}
+
+.explorer-breadcrumb {
+    display: flex;
+    align-items: center;
+    gap: .4rem;
+    font-size: .9rem;
+    font-weight: 600;
+}
+
+.breadcrumb-current {
+    color: var(--accent);
+}
+
+.explorer-actions {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+}
+
+.view-toggle {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+}
+
+.view-toggle .btn.active {
+    background: var(--accent);
+    color: #082f49;
+}
+
+.vaults-folder-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 1rem;
+}
+
+.vault-folder-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.1rem;
+    cursor: pointer;
+    transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease;
+    display: flex;
+    flex-direction: column;
+    gap: .5rem;
+}
+
+.vault-folder-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+}
+
+.vault-folder-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+}
+
+.vault-folder-icon {
+    font-size: 1.75rem;
+    line-height: 1;
+}
+
+.vault-folder-name {
+    font-weight: 700;
+    font-size: 1rem;
+    color: var(--text);
+    word-break: break-word;
+}
+
+.vault-folder-meta {
+    font-size: .8rem;
+    color: var(--muted);
+}
+
+.secrets-grid.secrets-list-mode {
+    display: flex;
+    flex-direction: column;
+    gap: .5rem;
+}
+
+.secrets-grid.secrets-list-mode .secret-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: .75rem 1rem;
+}
+
+.secrets-grid.secrets-list-mode .secret-card-top {
+    margin-bottom: 0;
+    flex: 1;
+    gap: .75rem;
+}
+
+.secrets-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+}
+
+.secrets-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: .88rem;
+}
+
+.secrets-table caption {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+}
+
+.secrets-table th,
+.secrets-table td {
+    text-align: left;
+    padding: .75rem 1rem;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+}
+
+.secrets-table th {
+    font-size: .75rem;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+    color: var(--muted);
+    background: var(--surface2);
+}
+
+.secrets-table-row {
+    cursor: pointer;
+    transition: background .12s ease;
+}
+
+.secrets-table-row:hover {
+    background: var(--surface2);
+}
+
+.secrets-table-name {
+    font-weight: 600;
+    color: var(--text);
+}
+
+.secrets-table-date {
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: .8rem;
+    white-space: nowrap;
+}
+
+.secrets-table-actions {
+    display: flex;
+    align-items: center;
+    gap: .35rem;
+    white-space: nowrap;
+}

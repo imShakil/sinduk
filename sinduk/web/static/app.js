@@ -6,6 +6,8 @@ const S = {
   secrets: [],
   vaults: [],
   currentVault: '',
+  view: 'folders',
+  viewMode: 'grid',
   myVaultRole: null,
   myIdentity: null,
   filter: 'all',
@@ -187,6 +189,81 @@ async function loadVaults() {
   const res = await api('GET', '/api/vaults');
   S.vaults = res?.vaults || [];
   renderVaultSelect();
+  renderVaultFolders();
+}
+
+function renderVaultFolders() {
+  const grid = document.getElementById('vaults-folder-grid');
+  if (!grid) return;
+
+  const personalCard = `
+    <div class="vault-folder-card" onclick="openVaultFolder('')">
+      <div class="vault-folder-top">
+        <span class="vault-folder-icon">🔒</span>
+        <span class="badge badge-vault">personal</span>
+      </div>
+      <div class="vault-folder-name">Personal Store</div>
+      <div class="vault-folder-meta">Your private encrypted secrets</div>
+    </div>`;
+
+  const vaultCards = S.vaults.map(v => `
+    <div class="vault-folder-card" onclick="openVaultFolder('${esc(v.name)}')">
+      <div class="vault-folder-top">
+        <span class="vault-folder-icon">📁</span>
+        <span class="badge badge-vault">${esc(v.role)}</span>
+      </div>
+      <div class="vault-folder-name">${esc(v.name)}</div>
+      <div class="vault-folder-meta">${v.secret_count ?? 0} secret${v.secret_count === 1 ? '' : 's'}${v.description ? ' · ' + esc(v.description) : ''}</div>
+    </div>`).join('');
+
+  grid.innerHTML = personalCard + vaultCards;
+  updateExplorerVisibility();
+}
+
+function updateExplorerVisibility() {
+  const folderGrid = document.getElementById('vaults-folder-grid');
+  const secretsGrid = document.getElementById('secrets-grid');
+  const sep = document.getElementById('breadcrumb-sep');
+  const cur = document.getElementById('breadcrumb-current');
+  const actions = document.getElementById('explorer-actions');
+  const inboxBtn = document.getElementById('open-inbox-btn');
+
+  if (S.view === 'folders') {
+    folderGrid?.classList.remove('hidden');
+    secretsGrid?.classList.add('hidden');
+    sep?.classList.add('hidden');
+    cur?.classList.add('hidden');
+    actions?.classList.add('hidden');
+  } else {
+    folderGrid?.classList.add('hidden');
+    secretsGrid?.classList.remove('hidden');
+    sep?.classList.remove('hidden');
+    if (cur) {
+      cur.textContent = S.currentVault ? `📁 ${S.currentVault}` : '🔒 Personal Store';
+      cur.classList.remove('hidden');
+    }
+    actions?.classList.remove('hidden');
+    if (inboxBtn) inboxBtn.classList.toggle('hidden', !S.currentVault);
+  }
+}
+
+function showVaultFolders() {
+  S.view = 'folders';
+  renderVaultFolders();
+}
+
+async function openVaultFolder(vaultName) {
+  S.view = 'secrets';
+  await onVaultChange(vaultName);
+  updateExplorerVisibility();
+}
+
+function setViewMode(mode) {
+  S.viewMode = mode === 'list' ? 'list' : 'grid';
+  document.getElementById('view-grid-btn')?.classList.toggle('active', S.viewMode === 'grid');
+  document.getElementById('view-list-btn')?.classList.toggle('active', S.viewMode === 'list');
+  document.getElementById('secrets-grid')?.classList.toggle('secrets-list-mode', S.viewMode === 'list');
+  renderGrid();
 }
 
 function renderVaultSelect() {
@@ -210,15 +287,31 @@ function renderVaultSelect() {
 
 async function onVaultChange(vaultName) {
   S.currentVault = vaultName;
+  S.view = 'secrets';
   renderVaultSelect();
+  updateExplorerVisibility();
   await loadSecrets();
+  if (vaultName) await refreshInboxBadge();
+}
+
+async function refreshInboxBadge() {
+  const badge = document.getElementById('inbox-count-badge');
+  if (!badge || !S.currentVault) return;
+  try {
+    const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox?status=pending`);
+    const count = (res?.requests || []).length;
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count === 0);
+  } catch (_) {
+    badge.classList.add('hidden');
+  }
 }
 
 // ------------------------------------------------------------------
 // Secrets
 // ------------------------------------------------------------------
 async function loadSecrets() {
-  const endpoint = S.currentVault ? `/api/vaults/${S.currentVault}/secrets` : '/api/secrets';
+  const endpoint = S.currentVault ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets` : '/api/secrets';
   const res = await api('GET', endpoint);
   S.secrets = res?.secrets || [];
   renderGrid();
@@ -244,6 +337,44 @@ function renderGrid() {
 
   if (!visible.length) {
     grid.innerHTML = `<div class="empty-state"><div class="es-icon">🔍</div><h3>${S.query ? 'No results found' : 'No secrets yet'}</h3><p>${S.query ? 'Try a different search.' : 'Click "+ Add Secret" to get started.'}</p></div>`;
+    return;
+  }
+
+  if (S.viewMode === 'list') {
+    grid.innerHTML = `
+      <div class="secrets-table-wrap">
+        <table class="secrets-table">
+          <caption>Secrets listing</caption>
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Type</th>
+              <th scope="col">Last Updated</th>
+              <th scope="col">Added</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${visible.map(s => {
+              const typeIcon = { password: '🔑', token: '🪙', ssh: '🖥️' }[s.type] || '🔐';
+              return `
+                <tr class="secrets-table-row" onclick="openViewModal('${esc(s.id)}')">
+                  <td class="secrets-table-name">${esc(s.label)}</td>
+                  <td><span class="badge badge-${esc(s.type)}">${typeIcon} ${esc(s.type)}</span></td>
+                  <td class="secrets-table-date">${esc(s.update_date || '—')}</td>
+                  <td class="secrets-table-date">${esc(s.creation_date || '—')}</td>
+                  <td class="secrets-table-actions" onclick="event.stopPropagation()">
+                    <button type="button" class="card-action-btn" title="View" onclick="openViewModal('${esc(s.id)}')">👁️</button>
+                    <button type="button" class="card-action-btn" title="Copy" onclick="quickCopy('${esc(s.id)}')">📋</button>
+                    <button type="button" class="card-action-btn" title="Edit" onclick="quickEdit('${esc(s.id)}')">✏️</button>
+                    <button type="button" class="card-action-btn" title="Delete" onclick="quickDelete('${esc(s.id)}')">🗑️</button>
+                    ${s.type === 'ssh' ? `<button type="button" class="card-action-btn" title="Connect SSH" onclick="quickSSH('${esc(s.id)}')">⌨️</button>` : ''}
+                  </td>
+                </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>`;
     return;
   }
 
@@ -274,9 +405,31 @@ function setFilter(f, btn) {
 
 function doSearch(q) { S.query = q.toLowerCase(); renderGrid(); }
 
+async function quickEdit(id) {
+  await openViewModal(id);
+  if (typeof openEditFromView === 'function') {
+    openEditFromView();
+  }
+}
+
+async function quickDelete(id) {
+  const s = S.secrets.find(x => x.id === id);
+  const label = s?.label || id;
+  if (!confirm(`Delete "${label}"? This cannot be undone.`)) return;
+  const endpoint = S.currentVault
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${id}`
+    : `/api/secrets/${id}`;
+  await api('DELETE', endpoint);
+  showToast('Secret deleted');
+  await loadSecrets();
+}
+
 // Quick copy from card (no modal needed)
 async function quickCopy(id) {
-  const res = await api('GET', `/api/secrets/${id}/reveal`);
+  const endpoint = S.currentVault
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${id}/reveal`
+    : `/api/secrets/${id}/reveal`;
+  const res = await api('GET', endpoint);
   if (!res?.secret) return;
   const s = S.secrets.find(x => x.id === id);
   const type = res.type || s?.type || 'password';
@@ -750,9 +903,9 @@ async function saveSecret() {
   let res;
   if (S.currentVault) {
     if (S.editingId) {
-      res = await api('PUT', `/api/vaults/${S.currentVault}/secrets/${S.editingId}`, { secret });
+      res = await api('PUT', `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${S.editingId}`, { secret });
     } else {
-      res = await api('POST', `/api/vaults/${S.currentVault}/secrets`, { label, type, secret });
+      res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets`, { label, type, secret });
     }
   } else if (S.editingId) {
     res = await api('PUT', `/api/secrets/${S.editingId}`, { secret });
@@ -900,7 +1053,7 @@ function formatSSHDisplay(raw) {
 async function fetchSecret() {
   if (S.currentSecret) return S.currentSecret.secret;
   const endpoint = S.currentVault
-    ? `/api/vaults/${S.currentVault}/secrets/${S.currentId}/reveal`
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${S.currentId}/reveal`
     : `/api/secrets/${S.currentId}/reveal`;
   const res = await api('GET', endpoint);
   if (res?.secret !== undefined) {
@@ -1014,7 +1167,7 @@ async function deleteSecret() {
   const s = S.secrets.find(x => x.id === S.currentId);
   if (!confirm(`Delete "${s?.label}"? This cannot be undone.`)) return;
   const endpoint = S.currentVault
-    ? `/api/vaults/${S.currentVault}/secrets/${S.currentId}`
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${S.currentId}`
     : `/api/secrets/${S.currentId}`;
   const res = await api('DELETE', endpoint);
   if (res?.success) { closeViewModal(); await loadSecrets(); showToast('🗑️ Deleted'); }
@@ -1493,6 +1646,46 @@ async function openTeamModal() {
   hide('team-msg');
   show('team-backdrop');
   await loadTeamDetails();
+  await loadVaultInbox();
+}
+
+async function loadVaultInbox() {
+  const list = document.getElementById('team-inbox-list');
+  if (!list || !S.currentVault) return;
+  try {
+    const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox?status=pending`);
+    const reqs = res?.requests || [];
+    if (!reqs.length) {
+      list.innerHTML = '<div class="muted" style="font-size:.85rem;padding:.5rem 0;">No pending requests in inbox.</div>';
+      return;
+    }
+    list.innerHTML = reqs.map(r => `
+      <div class="member-row" style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.6rem 0;border-bottom:1px solid var(--border);">
+        <div>
+          <div><strong>${esc(r.action)}</strong> · ${esc(r.subject_name)} (<code class="inline-code">${esc(r.subject_user_id)}</code>)</div>
+          <div style="font-size:.78rem;color:var(--muted);">Role: ${esc(r.role)}${r.safety_code ? ` · Safety code: <code class="inline-code">${esc(r.safety_code)}</code>` : ''}</div>
+        </div>
+        <div style="display:flex;gap:.4rem;">
+          <button class="btn btn-primary btn-sm" onclick="approveInboxReq('${esc(r.id)}')">Approve &amp; Sign</button>
+          <button class="btn btn-danger btn-sm" onclick="rejectInboxReq('${esc(r.id)}')">Reject</button>
+        </div>
+      </div>`).join('');
+  } catch (e) {
+    list.innerHTML = `<div class="alert alert-error">${esc(e.message)}</div>`;
+  }
+}
+
+async function approveInboxReq(reqId) {
+  await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox/${encodeURIComponent(reqId)}/approve`);
+  await loadTeamDetails();
+  await loadVaultInbox();
+  await refreshInboxBadge();
+}
+
+async function rejectInboxReq(reqId) {
+  await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox/${encodeURIComponent(reqId)}/reject`);
+  await loadVaultInbox();
+  await refreshInboxBadge();
 }
 
 function closeTeamModal() { hide('team-backdrop'); }
@@ -1512,7 +1705,7 @@ function toggleAddMemberForm() {
 
 async function loadTeamDetails() {
   // Load identity info
-  const idRes = await api('GET', `/api/vaults/${S.currentVault}/identity`);
+  const idRes = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/identity`);
   if (idRes && !idRes.error) {
     S.myIdentity = idRes;
     document.getElementById('my-identity-name').textContent = idRes.user_name || '—';
@@ -1522,7 +1715,7 @@ async function loadTeamDetails() {
   }
 
   // Load members
-  const res = await api('GET', `/api/vaults/${S.currentVault}/members`);
+  const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/members`);
   const members = res?.members || [];
 
   const isAdmin = S.myIdentity?.role === 'admin';
@@ -1589,7 +1782,7 @@ async function doAddMember() {
   if (!userId || !userName) return showMsg('add-member-error', 'error', 'User ID and Display Name are required.');
   hide('add-member-error');
 
-  const res = await api('POST', `/api/vaults/${S.currentVault}/members`, {
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/members`, {
     user_id: userId,
     user_name: userName,
     role: role,
@@ -1605,7 +1798,7 @@ async function doAddMember() {
 }
 
 async function doChangeMemberRole(userId, newRole) {
-  const res = await api('PUT', `/api/vaults/${S.currentVault}/members/${userId}/role`, { role: newRole });
+  const res = await api('PUT', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${userId}/role`, { role: newRole });
   if (res?.success) {
     showToast(`✅ Role updated to ${newRole}`);
     await loadTeamDetails();
@@ -1616,7 +1809,7 @@ async function doChangeMemberRole(userId, newRole) {
 
 async function doRemoveMember(userId) {
   if (!confirm(`Remove member with ID "${userId}" from this vault?`)) return;
-  const res = await api('DELETE', `/api/vaults/${S.currentVault}/members/${userId}`);
+  const res = await api('DELETE', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${userId}`);
   if (res?.success) {
     showToast('🗑️ Member removed');
     await loadTeamDetails();
@@ -1628,7 +1821,7 @@ async function doRemoveMember(userId) {
 async function doDeleteCurrentVault() {
   if (!S.currentVault) return;
   if (!confirm(`Are you sure you want to permanently delete vault "${S.currentVault}" and ALL its secrets? This cannot be undone.`)) return;
-  const res = await api('DELETE', `/api/vaults/${S.currentVault}`);
+  const res = await api('DELETE', `/api/vaults/${encodeURIComponent(S.currentVault)}`);
   if (res?.success) {
     closeTeamModal();
     S.currentVault = '';
@@ -1656,7 +1849,7 @@ async function loadAuditLog() {
   const container = document.getElementById('audit-log-container');
   container.innerHTML = '<div class="empty-state"><p>Loading audit log…</p></div>';
 
-  const res = await api('GET', `/api/vaults/${S.currentVault}/audit?limit=50`);
+  const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/audit?limit=50`);
   const entries = res?.entries || [];
 
   if (!entries.length) {
@@ -1745,7 +1938,7 @@ async function loadVaultSyncStatus() {
   if (!statusEl || !S.currentVault) return;
   statusEl.textContent = 'Status: Checking…';
 
-  const res = await api('GET', `/api/vaults/${S.currentVault}/sync/status`);
+  const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/sync/status`);
   if (!res) {
     statusEl.textContent = 'Status: Offline / Local only';
     return;
@@ -1769,7 +1962,7 @@ async function loadVaultSyncStatus() {
 async function doVaultPush() {
   if (!S.currentVault) return;
   showToast(`☁️ Pushing vault '${S.currentVault}'…`);
-  const res = await api('POST', `/api/vaults/${S.currentVault}/sync/push`);
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/sync/push`);
   if (res?.success) {
     showToast(`✅ Pushed vault '${S.currentVault}' (v${res.result?.version || 'latest'}) to server!`);
     await loadVaultSyncStatus();
@@ -1781,7 +1974,7 @@ async function doVaultPush() {
 async function doVaultPull() {
   if (!S.currentVault) return;
   showToast(`☁️ Pulling vault '${S.currentVault}'…`);
-  const res = await api('POST', `/api/vaults/${S.currentVault}/sync/pull`);
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/sync/pull`);
   if (res?.success) {
     if (res.result?.up_to_date) {
       showToast(`✅ Vault '${S.currentVault}' is already up-to-date.`);

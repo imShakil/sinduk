@@ -137,7 +137,24 @@
         </div>
       </aside>
       <main class="main">
-        <div id="secrets-grid" class="secrets-grid"></div>
+        <div id="explorer-toolbar" class="explorer-toolbar">
+          <div class="explorer-breadcrumb">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="showVaultFolders()">📁 All Vaults</button>
+            <span id="breadcrumb-sep" class="hidden">/</span>
+            <span id="breadcrumb-current" class="breadcrumb-current hidden"></span>
+          </div>
+          <div id="explorer-actions" class="explorer-actions hidden">
+            <div class="view-toggle" role="group" aria-label="Secrets view mode">
+              <button type="button" id="view-grid-btn" class="btn btn-ghost btn-sm active" onclick="setViewMode('grid')">⊞ Grid</button>
+              <button type="button" id="view-list-btn" class="btn btn-ghost btn-sm" onclick="setViewMode('list')">☰ List</button>
+            </div>
+            <button type="button" id="open-inbox-btn" class="btn btn-ghost btn-sm hidden" onclick="openTeamModal()">
+              📥 Inbox <span id="inbox-count-badge" class="badge badge-vault hidden">0</span>
+            </button>
+          </div>
+        </div>
+        <div id="vaults-folder-grid" class="vaults-folder-grid"></div>
+        <div id="secrets-grid" class="secrets-grid hidden"></div>
       </main>
     </div>
   </div>
@@ -517,6 +534,15 @@
 
         <!-- Members list -->
         <div id="team-members-list" class="team-members-list"></div>
+
+        <!-- Request Inbox (Phase 5 #116) -->
+        <div id="team-inbox-section" style="margin-top:1.25rem;">
+          <div class="team-members-header">
+            <h4>📥 Request Inbox</h4>
+            <button class="btn btn-ghost btn-sm" onclick="loadVaultInbox()">↻ Refresh</button>
+          </div>
+          <div id="team-inbox-list" class="team-members-list"></div>
+        </div>
 
         <!-- Team Sync Section -->
         <div class="team-sync-box" style="margin-top:1.25rem;padding:0.75rem 1rem;border-radius:var(--radius);background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">

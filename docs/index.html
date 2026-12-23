@@ -790,9 +790,10 @@
     <li><a href="#commands">Commands</a></li>
     <li><a href="#webui">Web UI</a></li>
     <li><a href="#install">Install</a></li>
+    <li><a href="#setup">Setup &amp; Hosting</a></li>
     <li><img alt="hits" src="https://hitscounter.dev/api/hit?url=https%3A%2F%2Fmhosen.com%2Fsinduk&label=&icon=cloud-check-fill&color=%23000&message=&style=social&tz=UTC"></li>
   </ul>
-  <a href="https://github.com/imShakil/pacli" target="_blank" class="nav-cta">GitHub ↗</a>
+  <a href="https://github.com/imShakil/sinduk" target="_blank" class="nav-cta">GitHub ↗</a>
 </nav>
 
 <!-- HERO -->
@@ -1100,6 +1101,61 @@
   </div>
 </section>
 
+<!-- SETUP & HOSTING DOCS -->
+<section id="setup">
+  <div class="container">
+    <div class="section-label">Setup &amp; Hosting</div>
+    <h2 class="section-title">Deploy the Relay,<br>connect your team.</h2>
+    <p style="font-family: var(--mono); font-size: 0.85rem; color: var(--muted); max-width: 620px; margin-top: 1rem; line-height: 1.8;">
+      Run <code style="color:var(--green)">sinduk-server</code> on any VPS, Docker host, or Tailscale tailnet, manage principals in the
+      <code style="color:var(--green)">/admin</code> console, and connect developer laptops + CI runners with zero-knowledge sync.
+    </p>
+
+    <div class="features-grid" style="margin-top: 2.5rem;">
+      <div class="feature-card">
+        <div class="feature-icon">🖥️</div>
+        <h3>1. Host Relay on VPS / Cloud</h3>
+        <p>Install <code>sinduk[server]</code>, bootstrap the first org owner, run behind <code>systemd</code> + Caddy TLS (or Docker / Tailscale Serve).</p>
+        <pre style="margin-top:1rem;font-family:var(--mono);font-size:0.75rem;color:var(--green);overflow-x:auto;">pip install "sinduk[server]"
+sinduk org bootstrap --name "Alice"
+sinduk-server --host 127.0.0.1 --port 58380</pre>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">🛡️</div>
+        <h3>2. Relay Admin Console (/admin)</h3>
+        <p>Open <code>https://relay.example.com/admin</code> with your org token to manage People, Devices, Vault ACLs, Audit Logs, and Offboarding status.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">👥</div>
+        <h3>3. Connect Clients &amp; Web UI</h3>
+        <p>Set your relay URL, create <code>app/dev</code> &amp; <code>app/prod</code> vaults, onboard teammates via <code>sinduk_id_…</code>, and approve requests in <code>sinduk web</code>.</p>
+        <pre style="margin-top:1rem;font-family:var(--mono);font-size:0.75rem;color:var(--green);overflow-x:auto;">sinduk sync config set --server https://relay.example.com --token &lt;tok&gt;
+sinduk project create app --envs dev,staging,prod
+sinduk web</pre>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">⚡</div>
+        <h3>4. CI/CD with SINDUK_IDENTITY</h3>
+        <p>Create a scoped machine identity and inject secrets in memory via <code>imShakil/sinduk-action@v1</code> — zero <code>.env</code> files on disk.</p>
+        <pre style="margin-top:1rem;font-family:var(--mono);font-size:0.75rem;color:var(--green);overflow-x:auto;">sinduk identity create --machine ci-prod --project app --env prod
+sinduk run --project app --env prod -- pytest</pre>
+      </div>
+    </div>
+
+    <div class="hero-actions" style="margin-top: 2rem;">
+      <a href="https://github.com/imShakil/sinduk/blob/main/docs/setup-and-hosting.md" target="_blank" class="btn-primary">
+        Full Setup &amp; Hosting Guide ↗
+      </a>
+      <a href="https://github.com/imShakil/sinduk/blob/main/docs/relay-deployment.md" target="_blank" class="btn-ghost">
+        Relay Deployment Reference ↗
+      </a>
+      <a href="https://github.com/imShakil/sinduk/tree/main/docs/phases" target="_blank" class="btn-ghost">
+        Architecture &amp; Phases ↗
+      </a>
+    </div>
+  </div>
+</section>
+
 <!-- CTA -->
 <section class="cta-section">
   <div class="cta-grid"></div>
@@ -1113,7 +1169,7 @@
       <a href="https://pypi.org/project/sinduk/" target="_blank" class="btn-primary">
         Install from PyPI
       </a>
-      <a href="https://github.com/imShakil/pacli" target="_blank" class="btn-ghost">
+      <a href="#setup" class="btn-ghost">
         Read the Docs
       </a>
     </div>
@@ -1124,9 +1180,10 @@
 <footer>
   <div class="footer-logo">🔐 sinduk</div>
   <ul class="footer-links">
-    <li><a href="https://github.com/imShakil/pacli" target="_blank">GitHub</a></li>
+    <li><a href="https://github.com/imShakil/sinduk" target="_blank">GitHub</a></li>
     <li><a href="https://pypi.org/project/sinduk/" target="_blank">PyPI</a></li>
-    <li><a href="https://github.com/imShakil/pacli/blob/main/LICENSE" target="_blank">MIT License</a></li>
+    <li><a href="https://github.com/imShakil/sinduk/blob/main/docs/setup-and-hosting.md" target="_blank">Setup Guide</a></li>
+    <li><a href="https://github.com/imShakil/sinduk/blob/main/LICENSE" target="_blank">MIT License</a></li>
   </ul>
   <span class="footer-copy">Built with ❤️ by imShakil</span>
 </footer>
