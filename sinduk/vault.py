@@ -40,8 +40,14 @@ VAULTS_DIR = os.path.join(SINDUK_DIR, VAULTS_KEY)
 REGISTRY_PATH = os.path.join(VAULTS_DIR, "vault_registry.json")
 USER_IDENTITY_PATH = os.path.join(SINDUK_DIR, "user_identity.json")
 
-INVITE_TOKEN_PREFIX = "sinduk-inv-"
 SQL_ADD_PUBLIC_KEY_COLUMN = "ALTER TABLE members ADD COLUMN public_key TEXT"
+SQL_CREATE_LOCAL_KEY_CACHE = """
+    CREATE TABLE IF NOT EXISTS local_key_cache (
+        user_id TEXT PRIMARY KEY,
+        wrapped_key BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+"""
 PERMISSION_ERROR_MSG = "No user identity configured. Run 'sinduk team init' first."
 
 
@@ -491,39 +497,57 @@ class VaultManager:
             raise ValueError(f"Vault database for '{name}' not found")
 
         conn = sqlite3.connect(db_path)
+        conn.execute(SQL_CREATE_LOCAL_KEY_CACHE)
         row = conn.execute("SELECT wrapped_key FROM members WHERE user_id = ?", (user_id,)).fetchone()
-        conn.close()
-
         if not row:
+            conn.close()
             raise PermissionError(f"You are not a member of vault '{name}'")
 
-        wrapped_key = row[0]
-        if isinstance(wrapped_key, str):
-            wrapped_key_bytes = wrapped_key.encode()
-        else:
-            wrapped_key_bytes = bytes(wrapped_key)
+        raw_vault_key = self._read_cached_local_key(conn, user_id, master_fernet)
+        conn.close()
 
-        if wrapped_key_bytes.startswith(X25519_WRAP_PREFIX):
-            priv = get_user_private_key(master_fernet)
-            raw_vault_key = unwrap_vault_key_with_private_key(wrapped_key_bytes, priv)
-            # Re-wrap locally with master_fernet for fast future unlocks
-            try:
-                local_wrapped = master_fernet.encrypt(raw_vault_key)
-                conn = sqlite3.connect(db_path)
-                conn.execute("UPDATE members SET wrapped_key = ? WHERE user_id = ?", (local_wrapped, user_id))
-                conn.commit()
-                conn.close()
-            except Exception as e:
-                logger.debug(f"Failed to cache re-wrapped key: {e}")
-        else:
-            try:
-                raw_vault_key = master_fernet.decrypt(wrapped_key_bytes)
-            except Exception:
-                raise PermissionError("Failed to unwrap vault key. Incorrect master password.")
+        if raw_vault_key is None:
+            raw_vault_key = self._unwrap_member_key_row(db_path, user_id, row[0], master_fernet)
 
         vault_fernet = Fernet(raw_vault_key)
         self._vault_fernets[name] = vault_fernet
         return vault_fernet
+
+    def _read_cached_local_key(self, conn: sqlite3.Connection, user_id: str, master_fernet: Fernet) -> bytes | None:
+        cached_row = conn.execute("SELECT wrapped_key FROM local_key_cache WHERE user_id = ?", (user_id,)).fetchone()
+        if not cached_row:
+            return None
+        try:
+            return master_fernet.decrypt(bytes(cached_row[0]))
+        except Exception:
+            return None
+
+    def _unwrap_member_key_row(self, db_path: str, user_id: str, wrapped_key, master_fernet: Fernet) -> bytes:
+        wrapped_key_bytes = wrapped_key.encode() if isinstance(wrapped_key, str) else bytes(wrapped_key)
+        if wrapped_key_bytes.startswith(X25519_WRAP_PREFIX):
+            priv = get_user_private_key(master_fernet)
+            raw_vault_key = unwrap_vault_key_with_private_key(wrapped_key_bytes, priv)
+            self._cache_local_vault_key(db_path, user_id, raw_vault_key, master_fernet)
+            return raw_vault_key
+        try:
+            return master_fernet.decrypt(wrapped_key_bytes)
+        except Exception:
+            raise PermissionError("Failed to unwrap vault key. Incorrect master password.")
+
+    def _cache_local_vault_key(self, db_path: str, user_id: str, raw_vault_key: bytes, master_fernet: Fernet) -> None:
+        """Store master-fernet-wrapped vault key in the local-only cache table (never in members)."""
+        try:
+            local_wrapped = master_fernet.encrypt(raw_vault_key)
+            conn = sqlite3.connect(db_path)
+            conn.execute(SQL_CREATE_LOCAL_KEY_CACHE)
+            conn.execute(
+                "INSERT OR REPLACE INTO local_key_cache (user_id, wrapped_key, updated_at) VALUES (?, ?, ?)",
+                (user_id, local_wrapped, int(time.time())),
+            )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logger.debug(f"Failed to cache local vault key: {e}")
 
     def get_raw_vault_key(self, name: str, master_fernet: Fernet) -> bytes:
         """Get the raw 32-byte symmetric key for a vault."""
@@ -695,6 +719,46 @@ class VaultManager:
         if rotate_key and master_fernet is not None:
             self.rotate_vault_key(vault_name, master_fernet)
 
+    def _reencrypt_vault_secrets(
+        self, conn: sqlite3.Connection, old_fernet: Fernet, new_fernet: Fernet
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        rows = conn.execute("SELECT id, value_encrypted FROM secrets").fetchall()
+        reencrypted: list[tuple[str, str]] = []
+        failed: list[str] = []
+        for sid, old_val_enc in rows:
+            try:
+                plain = old_fernet.decrypt(old_val_enc.encode()).decode()
+                reencrypted.append((new_fernet.encrypt(plain.encode()).decode(), sid))
+            except Exception as e:
+                logger.error(f"Failed to decrypt secret {sid} during key rotation: {e}")
+                failed.append(sid)
+        return reencrypted, failed
+
+    def _rewrap_vault_members(
+        self, conn: sqlite3.Connection, caller_user_id: str, new_raw_vault_key: bytes
+    ) -> tuple[list[tuple[bytes, str]], list[str], list[str]]:
+        other_members = conn.execute(
+            "SELECT user_id, public_key FROM members WHERE user_id != ?", (caller_user_id,)
+        ).fetchall()
+        rewrapped: list[tuple[bytes, str]] = []
+        missing_pubkeys: list[str] = []
+        failed_members: list[str] = []
+        for m_uid, m_pub in other_members:
+            if not m_pub or not m_pub.strip():
+                missing_pubkeys.append(m_uid)
+                continue
+            clean_pub = m_pub.strip()
+            if clean_pub.startswith("x25519_pk_"):
+                clean_pub = clean_pub[len("x25519_pk_") :]
+            try:
+                pub_bytes = base64.urlsafe_b64decode(clean_pub.encode())
+                rec_pub = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
+                rewrapped.append((wrap_vault_key_for_public_key(new_raw_vault_key, rec_pub), m_uid))
+            except Exception as e:
+                logger.warning(f"Could not re-wrap key for member {m_uid}: {e}")
+                failed_members.append(m_uid)
+        return rewrapped, missing_pubkeys, failed_members
+
     def rotate_vault_key(self, vault_name: str, master_fernet: Fernet) -> dict:
         """
         Rotate the vault's symmetric encryption key.
@@ -721,53 +785,21 @@ class VaultManager:
         new_vault_fernet = Fernet(new_raw_vault_key)
 
         try:
-            # 1. Decrypt and re-encrypt all secrets in memory first; abort on any failure
-            rows = conn.execute("SELECT id, value_encrypted FROM secrets").fetchall()
-            reencrypted_secrets: list[tuple[str, str]] = []
-            failed_secrets: list[str] = []
-            for sid, old_val_enc in rows:
-                try:
-                    plain = old_fernet.decrypt(old_val_enc.encode()).decode()
-                    new_val_enc = new_vault_fernet.encrypt(plain.encode()).decode()
-                    reencrypted_secrets.append((new_val_enc, sid))
-                except Exception as e:
-                    logger.error(f"Failed to decrypt secret {sid} during key rotation: {e}")
-                    failed_secrets.append(sid)
+            reencrypted_secrets, failed_secrets = self._reencrypt_vault_secrets(conn, old_fernet, new_vault_fernet)
+            rewrapped_members, missing_pubkeys, failed_members = self._rewrap_vault_members(
+                conn, user_id, new_raw_vault_key
+            )
 
-            # 2. Wrap new key for all remaining members; block if any lack a valid public key
-            other_members = conn.execute(
-                "SELECT user_id, public_key FROM members WHERE user_id != ?", (user_id,)
-            ).fetchall()
-            rewrapped_members: list[tuple[bytes, str]] = []
-            missing_pubkeys: list[str] = []
-            failed_members: list[str] = []
-            for m_uid, m_pub in other_members:
-                if not m_pub or not m_pub.strip():
-                    missing_pubkeys.append(m_uid)
-                    continue
-                clean_pub = m_pub.strip()
-                if clean_pub.startswith("x25519_pk_"):
-                    clean_pub = clean_pub[len("x25519_pk_") :]
-                try:
-                    pub_bytes = base64.urlsafe_b64decode(clean_pub.encode())
-                    rec_pub = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
-                    m_wrapped = wrap_vault_key_for_public_key(new_raw_vault_key, rec_pub)
-                    rewrapped_members.append((m_wrapped, m_uid))
-                except Exception as e:
-                    logger.warning(f"Could not re-wrap key for member {m_uid}: {e}")
-                    failed_members.append(m_uid)
-
-            if failed_secrets or missing_pubkeys or failed_members:
-                reasons = []
-                if failed_secrets:
-                    reasons.append(f"failed to decrypt secrets: {', '.join(failed_secrets)}")
-                if missing_pubkeys:
-                    reasons.append(f"members missing public_key: {', '.join(missing_pubkeys)}")
-                if failed_members:
-                    reasons.append(f"invalid public_key for members: {', '.join(failed_members)}")
+            reasons = []
+            if failed_secrets:
+                reasons.append(f"failed to decrypt secrets: {', '.join(failed_secrets)}")
+            if missing_pubkeys:
+                reasons.append(f"members missing public_key: {', '.join(missing_pubkeys)}")
+            if failed_members:
+                reasons.append(f"invalid public_key for members: {', '.join(failed_members)}")
+            if reasons:
                 raise ValueError(f"Atomic key rotation aborted ({'; '.join(reasons)})")
 
-            # 3. Apply all updates in a single atomic transaction
             caller_wrapped = master_fernet.encrypt(new_raw_vault_key)
             conn.execute("BEGIN IMMEDIATE")
             for new_val_enc, sid in reencrypted_secrets:
@@ -783,6 +815,7 @@ class VaultManager:
             conn.close()
 
         rewrapped_count = 1 + len(rewrapped_members)
+        secrets_count = len(reencrypted_secrets)
 
         # Update cached fernet
         self._vault_fernets[vault_name] = new_vault_fernet
@@ -793,10 +826,10 @@ class VaultManager:
             user_id,
             "rotate_key",
             vault_name,
-            f"Rotated vault key for {len(rows)} secrets and {rewrapped_count} members",
+            f"Rotated vault key for {secrets_count} secrets and {rewrapped_count} members",
         )
         logger.info(f"Vault key rotated for '{vault_name}'")
-        return {"secrets_reencrypted": len(rows), "members_rewrapped": rewrapped_count}
+        return {"secrets_reencrypted": secrets_count, "members_rewrapped": rewrapped_count}
 
     def set_member_role(self, vault_name: str, target_user_id: str, new_role: str):
         """Change a member's role in a vault."""
@@ -1218,175 +1251,159 @@ class VaultManager:
         return stats
 
     # ------------------------------------------------------------------
-    # Team Invite & Onboarding Flow
+    # Vault v2 Migration (sinduk migrate)
     # ------------------------------------------------------------------
 
-    def create_vault_invite(
-        self,
-        vault_name: str,
-        role: str,
-        master_fernet: Fernet,
-        expires_in_hours: int = 24,
-    ) -> str:
-        """
-        Create a one-time cryptographic invite token to onboard a team member.
-        """
-        self._check_permission(vault_name, "add_member")
-        if role not in [r.value for r in VaultRole]:
-            raise ValueError(f"Invalid role: {role}. Must be one of: viewer, editor, admin")
+    def _ensure_v2_device_identity(self, master_fernet: Fernet) -> dict:
+        from .core.identity import generate_device_identity
 
+        identity = get_user_identity()
+        if "encrypted_ed25519_sk" not in identity or "encrypted_x25519_sk" not in identity:
+            v2_ident = generate_device_identity(identity.get("user_name", "admin"), master_fernet)
+            identity = {**identity, **v2_ident}
+            with open(USER_IDENTITY_PATH, "w", encoding="utf-8") as f:
+                json.dump(identity, f, indent=2)
+        return identity
+
+    def _migrate_v2_members(
+        self,
+        member_rows: list[tuple],
+        vault_id: str,
+        admin_uid: str,
+        ed_priv,
+        new_aead_key: bytes,
+        ops: list[dict],
+        prev_h: str,
+    ) -> list[str]:
+        from .core.identity import _b64u_encode
+        from .core.membership import create_signed_op, op_hash
+
+        pending_rekey: list[str] = []
+        for m_uid, m_name, m_role, m_pub in member_rows:
+            if m_uid == admin_uid:
+                continue
+            clean_pub = (m_pub or "").strip()
+            if clean_pub.startswith("x25519_pk_"):
+                clean_pub = clean_pub[len("x25519_pk_") :]
+            if not clean_pub:
+                pending_rekey.append(m_uid)
+                continue
+            try:
+                pub_bytes = base64.urlsafe_b64decode(clean_pub.encode("ascii"))
+                rec_pub = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
+                wrapped = _b64u_encode(wrap_vault_key_for_public_key(new_aead_key, rec_pub))
+                add_op = create_signed_op(
+                    "add_member",
+                    vault_id,
+                    len(ops),
+                    prev_h,
+                    admin_uid,
+                    ed_priv,
+                    m_uid,
+                    role=m_role,
+                    public_keys={"ed25519": clean_pub, "x25519": clean_pub, "name": m_name or m_uid},
+                    wraps={m_uid: wrapped},
+                )
+                ops.append(add_op)
+                prev_h = op_hash(add_op)
+            except Exception:
+                pending_rekey.append(m_uid)
+        return pending_rekey
+
+    def migrate_vault_to_v2(self, vault_name: str, master_fernet: Fernet) -> dict:
+        """
+        Migrate an existing v2.x vault to signed v3.0 format (epoch 1 AEAD + genesis op).
+        Members without an X25519 public key are marked as pending_rekey.
+        """
+        from .core.crypto import generate_vault_aead_key
+        from .core.identity import _b64u_encode, load_device_keys
+        from .core.membership import create_signed_op, op_hash
+        from .core.records import create_signed_record
+
+        self._check_permission(vault_name, "rotate_key")
+        old_fernet = self.unlock_vault(vault_name, master_fernet)
         meta = self.get_vault(vault_name)
         if not meta:
             raise ValueError(f"Vault '{vault_name}' not found")
 
-        raw_vault_key = self.get_raw_vault_key(vault_name, master_fernet)
-        token_key = Fernet.generate_key()
-        enc_vault_key = Fernet(token_key).encrypt(raw_vault_key).decode()
-
-        identity = get_user_identity()
-        expires_at = int(time.time()) + (expires_in_hours * 3600)
-
-        payload = {
-            "v": 1,
-            "vault_name": vault_name,
-            "vault_id": meta["id"],
-            "description": meta.get("description", ""),
-            "role": role,
-            "enc_key": enc_vault_key,
-            "key": token_key.decode(),
-            "expires_at": expires_at,
-            "created_by": identity.get("user_id", ""),
-            "nonce": uuid.uuid4().hex[:8],
-        }
-
-        b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-        invite_token = INVITE_TOKEN_PREFIX + b64
-
-        self._log_audit(
-            vault_name,
-            identity.get("user_id", ""),
-            "create_invite",
-            meta["id"],
-            f"Created invite with role {role}, expires in {expires_in_hours}h",
-        )
-        return invite_token
-
-    def accept_vault_invite(self, invite_token: str, master_fernet: Fernet) -> dict:
-        """
-        Accept an invite token and initialize access to the vault.
-        """
-        if not invite_token.startswith(INVITE_TOKEN_PREFIX):
-            raise ValueError("Invalid invite token format")
-
-        raw_b64 = invite_token[len(INVITE_TOKEN_PREFIX) :]
-        pad = len(raw_b64) % 4
-        if pad:
-            raw_b64 += "=" * (4 - pad)
-
-        try:
-            payload = json.loads(base64.urlsafe_b64decode(raw_b64.encode()).decode())
-        except Exception:
-            raise ValueError("Corrupted invite token")
-
-        if time.time() > payload.get("expires_at", 0):
-            raise ValueError("This invite token has expired")
-
-        vault_name = payload["vault_name"]
-        role = payload.get("role", VaultRole.VIEWER.value)
-        token_key = payload["key"].encode()
-        enc_key = payload["enc_key"].encode()
-
-        try:
-            raw_vault_key = Fernet(token_key).decrypt(enc_key)
-        except Exception:
-            raise ValueError("Failed to decrypt vault key from invite token")
-
-        identity = get_user_identity()
-        if not identity:
-            raise PermissionError(PERMISSION_ERROR_MSG)
-        user_id = identity["user_id"]
-        user_name = identity["user_name"]
+        identity = self._ensure_v2_device_identity(master_fernet)
+        ed_priv, x_priv = load_device_keys(identity, master_fernet)
+        admin_uid = identity["user_id"]
+        admin_dev_id = identity["device_id"]
 
         vault_dir = self._get_vault_dir(vault_name)
-        os.makedirs(vault_dir, exist_ok=True)
         db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-
-        wrapped_for_user = master_fernet.encrypt(raw_vault_key)
-
         conn = sqlite3.connect(db_path)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS secrets (
-                id TEXT PRIMARY KEY,
-                label TEXT,
-                value_encrypted TEXT,
-                type TEXT,
-                created_by TEXT,
-                creation_time INTEGER,
-                update_time INTEGER
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS members (
-                user_id TEXT PRIMARY KEY,
-                user_name TEXT,
-                role TEXT NOT NULL DEFAULT 'viewer',
-                wrapped_key BLOB,
-                added_at INTEGER,
-                public_key TEXT
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS audit_log (
-                id TEXT PRIMARY KEY,
-                user_id TEXT,
-                action TEXT,
-                target_id TEXT,
-                details TEXT,
-                timestamp INTEGER
-            )
-        """)
-        try:
-            conn.execute(SQL_ADD_PUBLIC_KEY_COLUMN)
-        except sqlite3.OperationalError:
-            pass
-
-        now = int(time.time())
-        conn.execute(
-            "INSERT OR REPLACE INTO members (user_id, user_name, role, wrapped_key, added_at, public_key) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (user_id, user_name, role, wrapped_for_user, now, identity.get("public_key", "")),
-        )
-        conn.commit()
+        secret_rows = conn.execute("SELECT id, label, value_encrypted, type, update_time FROM secrets").fetchall()
+        member_rows = conn.execute("SELECT user_id, user_name, role, public_key FROM members").fetchall()
         conn.close()
 
-        # Update registry
-        vault_meta = {
-            "id": payload.get("vault_id", uuid.uuid4().hex),
-            "name": vault_name,
-            "description": payload.get("description", ""),
-            "owner": payload.get("created_by", ""),
-            "role_default": VaultRole.VIEWER.value,
-            "created_at": now,
-            "updated_at": now,
+        new_aead_key = generate_vault_aead_key()
+        wraps: dict[str, str] = {
+            admin_uid: _b64u_encode(wrap_vault_key_for_public_key(new_aead_key, x_priv.public_key()))
         }
-        self._registry[VAULTS_KEY][vault_name] = vault_meta
-        self._save_registry()
-
-        # Cache in memory
-        self._vault_fernets[vault_name] = Fernet(raw_vault_key)
-
-        self._log_audit(
-            vault_name,
-            user_id,
-            "accept_invite",
-            payload.get("vault_id", ""),
-            f"{user_name} accepted invite as {role}",
+        pub_info = {
+            "ed25519": identity["ed25519_pk"],
+            "x25519": identity["x25519_pk"],
+            "name": identity.get("user_name", "admin"),
+        }
+        genesis = create_signed_op(
+            "genesis",
+            meta["id"],
+            0,
+            "",
+            admin_uid,
+            ed_priv,
+            admin_uid,
+            role="admin",
+            public_keys=pub_info,
+            key_epoch=1,
+            wraps=wraps,
         )
+        ops = [genesis]
+        pending_rekey = self._migrate_v2_members(
+            member_rows, meta["id"], admin_uid, ed_priv, new_aead_key, ops, op_hash(genesis)
+        )
+
+        v2_records = [
+            create_signed_record(
+                new_aead_key,
+                vault_id=meta["id"],
+                record_id=sid,
+                rev=1,
+                key_epoch=1,
+                author_user_id=admin_uid,
+                author_device_id=admin_dev_id,
+                author_ed_priv=ed_priv,
+                label=label,
+                secret_type=stype or "token",
+                value=old_fernet.decrypt(val_enc.encode()).decode(),
+                timestamp=utime,
+            )
+            for sid, label, val_enc, stype, utime in secret_rows
+        ]
+
+        self._cache_local_vault_key(db_path, admin_uid, new_aead_key, master_fernet)
+        v2_state_path = os.path.join(vault_dir, "v2_state.json")
+        with open(v2_state_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "vault_id": meta["id"],
+                    "membership_log": ops,
+                    "records": v2_records,
+                    "pending_rekey": pending_rekey,
+                    "bundle_seq": 0,
+                    "last_bundle_hash": "",
+                },
+                f,
+                indent=2,
+            )
+
         return {
-            "vault_name": vault_name,
-            "role": role,
-            "vault_id": vault_meta["id"],
-            "description": vault_meta["description"],
+            "vault_id": meta["id"],
+            "records_migrated": len(v2_records),
+            "pending_rekey": pending_rekey,
+            "key_epoch": 1,
         }
 
     # ------------------------------------------------------------------

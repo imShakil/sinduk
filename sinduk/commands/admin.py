@@ -149,3 +149,23 @@ def lock():
         click.echo("🔒 Cleared cached master key from OS keychain.")
     else:
         click.echo("🔒 No cached master key found in OS keychain.")
+
+
+@click.command()
+@click.argument("vault_name")
+@master_password_required
+def migrate(vault_name):
+    """Migrate an existing v2.x vault to v3.0 signed AEAD format (epoch 1)."""
+    from ..vault import VaultManager
+
+    store = SecretStore()
+    fernet = store.require_fernet()
+    vm = VaultManager()
+    try:
+        res = vm.migrate_vault_to_v2(vault_name, fernet)
+        click.echo(f"✅ Migrated vault '{vault_name}' (ID: {res['vault_id']}) to epoch {res['key_epoch']}.")
+        click.echo(f"   Records migrated: {res['records_migrated']}")
+        if res["pending_rekey"]:
+            click.echo(f"   ⚠️  Members pending re-key (need sinduk_id): {', '.join(res['pending_rekey'])}")
+    except (ValueError, PermissionError, RuntimeError) as e:
+        click.echo(f"❌ Migration failed: {e}")

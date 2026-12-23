@@ -73,19 +73,26 @@ def team_id(copy):
         return
     pub = identity.get("public_key", "")
     full_pub = f"x25519_pk_{pub}" if pub else ""
-    click.echo(f"📋 User ID:    {identity['user_id']}")
-    click.echo(f"   Name:       {identity['user_name']}")
-    click.echo(f"   Public Key: {full_pub or '—'}")
+    sinduk_id = identity.get("sinduk_id", "")
+    safety_code = identity.get("safety_code", "")
+    click.echo(f"📋 User ID:     {identity['user_id']}")
+    click.echo(f"   Name:        {identity['user_name']}")
+    if sinduk_id:
+        click.echo(f"   Sinduk ID:   {sinduk_id}")
+    if safety_code:
+        click.echo(f"   Safety Code: {safety_code}")
+    click.echo(f"   Public Key:  {full_pub or '—'}")
     if identity.get("fingerprint"):
-        click.echo(f"   Fingerprint:{identity['fingerprint']}")
-    if copy and full_pub:
+        click.echo(f"   Fingerprint: {identity['fingerprint']}")
+    copy_val = sinduk_id or full_pub
+    if copy and copy_val:
         try:
             import pyperclip
 
-            pyperclip.copy(full_pub)
-            click.echo("\n📋 Public key copied to clipboard!")
+            pyperclip.copy(copy_val)
+            click.echo("\n📋 Public identity copied to clipboard!")
         except Exception:
-            logger.info("Failed to copy public key to clipboard.")
+            logger.info("Failed to copy public identity to clipboard.")
 
 
 def _try_auto_push(vault_name: str, fernet) -> None:
@@ -217,8 +224,9 @@ def vault_info(name):
 
 @team.command("add-member")
 @click.argument("vault_name")
-@click.argument("user_id")
-@click.option("--name", "-n", "user_name", required=True, help="Display name for the new member.")
+@click.argument("user_id", required=False, default=None)
+@click.option("--id", "sinduk_id", default=None, help="Member's 'sinduk_id_…' public identity string.")
+@click.option("--name", "-n", "user_name", default=None, help="Display name for the new member.")
 @click.option(
     "--role",
     "-r",
@@ -229,12 +237,25 @@ def vault_info(name):
 )
 @click.option("--pubkey", "-k", "public_key", default=None, help="Member's X25519 public key.")
 @master_password_required
-def add_member(vault_name, user_id, user_name, role, public_key):
-    """Add a member to a vault.
+def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
+    """Add a member to a vault using their 'sinduk_id_…' or user ID."""
+    import base64
+    from ..core.identity import decode_sinduk_id
 
-    VAULT_NAME is the name of the vault. USER_ID is the member's user ID
-    (they can find it with 'sinduk team whoami').
-    """
+    if sinduk_id:
+        try:
+            pub_ident = decode_sinduk_id(sinduk_id)
+        except ValueError as e:
+            click.echo(f"❌ {e}")
+            return
+        user_id = pub_ident.user_id
+        user_name = user_name or pub_ident.name
+        public_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
+        click.echo(f"🔒 Safety code for {user_name} ({user_id}): {pub_ident.safety_code}")
+    elif not user_id or not user_name:
+        click.echo("❌ Provide '--id sinduk_id_…' or both USER_ID and '--name'.")
+        return
+
     store = SecretStore()
     store.require_fernet()
     if store.fernet is None:
@@ -298,71 +319,6 @@ def rotate_key_cmd(vault_name):
         click.echo(f"   Secrets re-encrypted: {res['secrets_reencrypted']}")
         click.echo(f"   Members re-wrapped:   {res['members_rewrapped']}")
         _try_auto_push(vault_name, fernet)
-    except (ValueError, PermissionError) as e:
-        click.echo(f"❌ {e}")
-
-
-@team.command("invite")
-@click.argument("vault_name")
-@click.option(
-    "--role",
-    "-r",
-    type=click.Choice(["viewer", "editor", "admin"]),
-    default="viewer",
-    show_default=True,
-    help="Role to grant via this invite.",
-)
-@click.option(
-    "--expires",
-    "-e",
-    "expires_hours",
-    type=int,
-    default=24,
-    show_default=True,
-    help="Expiration time in hours.",
-)
-@master_password_required
-def invite_cmd(vault_name, role, expires_hours):
-    """Generate a one-time cryptographic invite token to onboard a member."""
-    store = SecretStore()
-    fernet = store.require_fernet()
-
-    vm = VaultManager()
-    try:
-        token = vm.create_vault_invite(vault_name, role, fernet, expires_in_hours=expires_hours)
-        click.echo(
-            "\n⚠️  WARNING (D7): This v1 invite token embeds the vault encryption key.\n"
-            "   Send it ONLY over a private, end-to-end encrypted channel.\n"
-            "   Legacy invite tokens will be removed in v3.0 (replaced by join-request invites).",
-            err=True,
-        )
-        click.echo(f"\n📨 Invite token created for vault '{vault_name}' (Role: {role}, Expires in {expires_hours}h):")
-        click.echo(f"\n{token}\n")
-        click.echo("💡 Share this token with your teammate via Slack, email, or chat.")
-        click.echo("   They can accept it by running:")
-        click.echo("   sinduk team accept <token>")
-    except (ValueError, PermissionError) as e:
-        click.echo(f"❌ {e}")
-
-
-@team.command("accept")
-@click.argument("invite_token")
-@master_password_required
-def accept_cmd(invite_token):
-    """Accept an invite token to join a shared team vault."""
-    store = SecretStore()
-    fernet = store.require_fernet()
-
-    vm = VaultManager()
-    try:
-        res = vm.accept_vault_invite(invite_token, fernet)
-        click.echo(f"\n🎉 Successfully joined vault '{res['vault_name']}'!")
-        click.echo(f"   Your Role:   {res['role']}")
-        click.echo(f"   Vault ID:    {res['vault_id']}")
-        if res.get("description"):
-            click.echo(f"   Description: {res['description']}")
-        click.echo(f"\n💡 Use 'sinduk list --vault {res['vault_name']}' to view secrets.")
-        click.echo(f"   Use 'sinduk sync pull {res['vault_name']}' to sync latest changes.")
     except (ValueError, PermissionError) as e:
         click.echo(f"❌ {e}")
 

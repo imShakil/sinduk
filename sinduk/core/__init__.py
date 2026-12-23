@@ -37,6 +37,13 @@ from .rotation import (
     RemovalRotationResult,
     remove_member_and_rotate,
 )
+from .folder_sync import (
+    FolderForkError,
+    FolderPullResult,
+    folder_bundle_path,
+    push_folder_v2,
+    pull_folder_v2,
+)
 from .identity import (
     PublicIdentity,
     encode_sinduk_id,
@@ -84,6 +91,11 @@ __all__ = [
     "ExposedSecret",
     "RemovalRotationResult",
     "remove_member_and_rotate",
+    "FolderForkError",
+    "FolderPullResult",
+    "folder_bundle_path",
+    "push_folder_v2",
+    "pull_folder_v2",
     "PublicIdentity",
     "encode_sinduk_id",
     "decode_sinduk_id",
