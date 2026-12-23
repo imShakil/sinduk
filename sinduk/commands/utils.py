@@ -1,60 +1,169 @@
 import os
 import sys
-import json
-import csv
 import click
 import datetime
 from ..store import SecretStore
+from ..vault import VaultManager
 from ..log import get_logger
 from ..decorators import master_password_required
 from ..helpers import copy_to_clipboard
+from ..importers import IMPORT_FORMATS, parse_import_content
+from ..exporters import (
+    EXPORT_FORMATS,
+    collect_personal_export_rows,
+    collect_vault_export_rows,
+    format_export_payload,
+    write_secret_file_0600,
+)
 from ..linklyhq import LinklyHQ
 
 logger = get_logger("sinduk.commands.utils")
 
 
-@click.command()
-@click.option("--format", "-f", type=click.Choice(["json", "csv"]), default="csv", help="Export format (json or csv)")
-@click.option("--output", "-o", help="Output file path")
+def _plan_import_operations(existing_by_label: dict[str, tuple[str, str]], entries):
+    new_items, changed_items, skipped_items = [], [], []
+    for entry in entries:
+        if entry.label not in existing_by_label:
+            new_items.append(entry)
+        else:
+            existing_id, existing_val = existing_by_label[entry.label]
+            if existing_val == entry.secret:
+                skipped_items.append(entry)
+            else:
+                changed_items.append((existing_id, entry))
+    return new_items, changed_items, skipped_items
+
+
+def _collect_existing_by_label(store: SecretStore, vault_name: str | None, fernet) -> dict[str, tuple[str, str]]:
+    existing: dict[str, tuple[str, str]] = {}
+    if vault_name:
+        vm = VaultManager()
+        for sid, label, *_rest in vm.list_secrets(vault_name):
+            sec = vm.get_secret_by_id(vault_name, sid, fernet)
+            if sec:
+                existing[label] = (sid, sec["secret"])
+        return existing
+
+    for sid, label, *_rest in store.list_secrets():
+        sec = store.get_secret_by_id(sid)
+        if sec:
+            existing[label] = (sid, sec["secret"])
+    return existing
+
+
+def _apply_import_changes(store: SecretStore, vault_name: str | None, fernet, new_items, changed_items) -> None:
+    if vault_name:
+        vm = VaultManager()
+        for entry in new_items:
+            vm.save_secret(vault_name, entry.label, entry.secret, entry.secret_type, fernet)
+        for existing_id, entry in changed_items:
+            vm.update_secret(vault_name, existing_id, entry.secret, fernet)
+        return
+
+    for entry in new_items:
+        store.save_secret(entry.label, entry.secret, entry.secret_type)
+    for existing_id, entry in changed_items:
+        store.update_secret(existing_id, entry.secret)
+
+
+@click.command("import")
+@click.argument("file_path", type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "--format",
+    "-f",
+    "fmt",
+    type=click.Choice(IMPORT_FORMATS),
+    default="auto",
+    show_default=True,
+    help="Source file format.",
+)
+@click.option("--vault", "-v", "vault_name", default=None, help="Import into a team vault instead of personal store.")
+@click.option("--apply", is_flag=True, default=False, help="Apply changes (default is dry-run).")
 @master_password_required
-def export(format, output):
-    """Export secrets to JSON or CSV format."""
+def import_cmd(file_path, fmt, vault_name, apply):
+    """Import secrets from .env, 1Password, Bitwarden, Infisical/Doppler, or Vault KV JSON."""
+    with open(file_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    try:
+        resolved_fmt, entries = parse_import_content(content, fmt=fmt, filename=file_path)
+    except Exception as e:
+        click.echo(f"❌ Failed to parse {file_path}: {e}")
+        return
+
+    if not entries:
+        click.echo("📭 No secrets found in input file.")
+        return
+
     store = SecretStore()
-    secrets = store.list_secrets()
-    if not secrets:
+    fernet = store.require_fernet()
+    existing_by_label = _collect_existing_by_label(store, vault_name, fernet)
+    new_items, changed_items, skipped_items = _plan_import_operations(existing_by_label, entries)
+
+    mode = "Applying" if apply else "Dry run"
+    click.echo(f"📥 {mode} import ({resolved_fmt}):")
+    click.echo(f"   New:     {len(new_items)}")
+    click.echo(f"   Changed: {len(changed_items)}")
+    click.echo(f"   Skipped: {len(skipped_items)}")
+
+    if not apply:
+        click.echo("\n💡 Re-run with --apply to write these changes.")
+        return
+
+    _apply_import_changes(store, vault_name, fernet, new_items, changed_items)
+    click.echo(f"✅ Imported {len(new_items)} new and updated {len(changed_items)} existing secrets.")
+
+
+@click.command()
+@click.option(
+    "--format",
+    "-f",
+    type=click.Choice(EXPORT_FORMATS),
+    default="csv",
+    show_default=True,
+    help="Export format (json, csv, env, k8s-yaml).",
+)
+@click.option("--output", "-o", default=None, help="Output file path (use '-' for stdout).")
+@click.option("--vault", "-v", "vault_name", default=None, help="Export from a team vault instead of personal store.")
+@click.option(
+    "--name", "k8s_name", default="sinduk-secrets", show_default=True, help="Kubernetes Secret metadata.name."
+)
+@click.option("--yes", "-y", is_flag=True, default=False, help="Skip confirmation prompt.")
+@click.option("--force", is_flag=True, default=False, help="Allow writing plaintext to non-TTY stdout.")
+@master_password_required
+def export(format, output, vault_name, k8s_name, yes, force):
+    """Export plaintext secrets to JSON, CSV, .env, or Kubernetes Secret YAML."""
+    if output == "-" and not sys.stdout.isatty() and not force:
+        click.echo("❌ Refusing to write plaintext secrets to non-TTY stdout without --force.", err=True)
+        return
+
+    store = SecretStore()
+    if vault_name:
+        fernet = store.require_fernet()
+        export_data = collect_vault_export_rows(VaultManager(), vault_name, fernet)
+    else:
+        export_data = collect_personal_export_rows(store)
+
+    if not export_data:
         click.echo("❌ No secrets to export.")
         return
 
-    export_data = []
-    for sid, label, stype, ctime, utime in secrets:
-        secret_data = store.get_secret_by_id(sid)
-        if secret_data:
-            export_data.append(
-                {
-                    "id": sid,
-                    "label": label,
-                    "secret": secret_data["secret"],
-                    "type": stype,
-                    "created": datetime.datetime.fromtimestamp(ctime).isoformat() if ctime else None,
-                    "updated": datetime.datetime.fromtimestamp(utime).isoformat() if utime else None,
-                }
-            )
+    if not yes and not force and not click.confirm(f"Export {len(export_data)} plaintext secrets as {format}?"):
+        click.echo("Cancelled.")
+        return
 
-    if not output:
-        output = f"sinduk_export_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.{format}"
+    ext_map = {"json": "json", "csv": "csv", "env": "env", "k8s-yaml": "yaml"}
+    payload = format_export_payload(export_data, format, k8s_name=k8s_name)
 
     try:
-        if format == "json":
-            with open(output, "w") as f:
-                json.dump(export_data, f, indent=2)
-        else:  # csv
-            with open(output, "w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=["id", "label", "secret", "type", "created", "updated"])
-                writer.writeheader()
-                writer.writerows(export_data)
+        if output == "-":
+            click.echo(payload, nl=False)
+            return
 
-        click.echo(f"✅ Exported {len(export_data)} secrets to {output}")
-        logger.info(f"Exported {len(export_data)} secrets to {output}")
+        target = output or f"sinduk_export_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.{ext_map[format]}"
+        write_secret_file_0600(target, payload)
+        click.echo(f"✅ Exported {len(export_data)} secrets to {target} (mode 0600)")
+        logger.info(f"Exported {len(export_data)} secrets to {target}")
     except Exception as e:
         click.echo(f"❌ Export failed: {e}")
         logger.error(f"Export failed: {e}")
