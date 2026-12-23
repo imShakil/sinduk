@@ -1,0 +1,236 @@
+# Sinduk Setup & Hosting Guide
+
+Complete guide to setting up the **Sinduk Relay Server** on a VPS/cloud host, managing your org via the **Relay Admin Console**, connecting **CLI clients**, using the **Local Web UI**, and running **CI/CD** with machine identities.
+
+---
+
+## Architecture Overview
+
+| Component | Where it runs | Purpose |
+|---|---|---|
+| **Relay Server (`sinduk-server`)** | VPS / Cloud / Tailnet | Stores **encrypted** Bundle v2 blobs, org principals, ACLs, and server audit log. Never sees plaintext secrets. |
+| **Relay Admin Console (`/admin`)** | Served by `sinduk-server` | Web UI for org admins to manage people, devices, vault ACLs, audit logs, and offboarding status. |
+| **CLI Client (`sinduk`)** | Developer laptops & CI | Encrypts/decrypts secrets locally, signs membership changes, runs `sinduk run` in memory. |
+| **Local Web UI (`sinduk web`)** | `127.0.0.1` on user's laptop | Browser UI with Vault Folder Explorer, Grid/List secret views, SSH terminal, and **Request Inbox**. |
+
+---
+
+## 1. Hosting the Relay Server on a VPS / Cloud
+
+### Option A: Python + `systemd` + Caddy (Recommended for VPS)
+
+1. **Install `sinduk[server]` on the VPS** (Ubuntu/Debian example):
+   ```bash
+   python3 -m venv /opt/sinduk-venv
+   /opt/sinduk-venv/bin/pip install --upgrade pip
+   /opt/sinduk-venv/bin/pip install "sinduk[server]"
+   ```
+
+2. **Bootstrap the first Organization Owner** (run once):
+   ```bash
+   /opt/sinduk-venv/bin/sinduk org bootstrap --name "Alice Owner" --label "owner-laptop"
+   ```
+   Save the printed bearer token (`sinduk_tok_...`) securely — you will use it for `sinduk org ...` CLI commands and the **Relay Admin Console**.
+
+3. **Create a `systemd` service** (`/etc/systemd/system/sinduk-relay.service`):
+   ```ini
+   [Unit]
+   Description=Sinduk Relay v2 Server
+   After=network.target
+
+   [Service]
+   Type=simple
+   User=sinduk
+   Group=sinduk
+   WorkingDirectory=/var/lib/sinduk
+   Environment="HOME=/var/lib/sinduk"
+   ExecStart=/opt/sinduk-venv/bin/sinduk-server --host 127.0.0.1 --port 58380
+   Restart=on-failure
+   RestartSec=5
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   Create the service user and start the relay:
+   ```bash
+   sudo useradd --system --create-home --home-dir /var/lib/sinduk sinduk
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now sinduk-relay
+   ```
+
+4. **Terminate HTTPS with Caddy** (`/etc/caddy/Caddyfile`):
+   ```caddyfile
+   relay.example.com {
+       reverse_proxy 127.0.0.1:58380 {
+           header_up X-Real-IP {remote_host}
+       }
+   }
+   ```
+   Reload Caddy (`sudo systemctl reload caddy`) and verify:
+   ```bash
+   curl -fsS https://relay.example.com/api/v2/health
+   ```
+
+   *(Using Nginx instead? Proxy `https://relay.example.com` to `http://127.0.0.1:58380` with Let's Encrypt / Certbot TLS.)*
+
+### Option B: Docker
+
+```bash
+docker build -t sinduk-relay .
+docker run -d \
+  --name sinduk-relay \
+  -p 127.0.0.1:58380:58380 \
+  -v sinduk_server_data:/root/.config/sinduk/server \
+  sinduk-relay
+
+# Bootstrap org owner inside the container
+docker exec -it sinduk-relay sinduk org bootstrap --name "Alice Owner"
+```
+
+### Option C: Private Tailscale Mesh (Zero Public Ports)
+
+```bash
+sinduk server start --host 127.0.0.1 --port 58380 --daemon
+tailscale serve --bg 58380
+```
+Clients use `https://<machine>.<tailnet>.ts.net` as their sync server URL.
+
+---
+
+## 2. Using the Relay Admin Console (`/admin`)
+
+Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/admin`):
+
+1. Open **`https://relay.example.com/admin`** in your browser.
+2. Paste your org owner/admin bearer token (`sinduk_tok_...`) into the top bar and click **Connect**.
+3. From the sidebar tabs you can manage:
+   - **People:** Add human (`person`) or CI (`machine`) principals (save the one-time bearer token shown in the banner), or click **Offboard** to immediately revoke a user's relay tokens.
+   - **Offboarding:** Track `offboarding pending` status until vault admins have signed `remove_member` + key rotation in all affected vaults.
+   - **Devices:** Register or immediately revoke a lost laptop's relay access.
+   - **Vault ACLs:** Grant or revoke `read` / `write` / `admin` transport ACLs per vault (`app/dev`, `app/prod`).
+   - **Audit Log:** Filter and inspect server ciphertext access and admin events.
+
+> **Security note:** Org admins on the Relay Admin Console control *who can talk to the relay*, **not** who can decrypt secrets. Only a **vault admin** on their local client can cryptographically add/remove vault members or rotate vault keys.
+
+---
+
+## 3. Setting Up Clients & Connecting Your Team
+
+### Admin / First User Setup
+
+1. **Install `sinduk` locally:**
+   ```bash
+   pipx install sinduk
+   ```
+2. **Initialize your master password and team identity:**
+   ```bash
+   sinduk init
+   sinduk team init
+   ```
+3. **Point your client at the Relay Server:**
+   ```bash
+   sinduk sync config set --server https://relay.example.com --token <your-sinduk_tok>
+   ```
+4. **Create per-environment project vaults:**
+   ```bash
+   sinduk project create app --envs dev,staging,prod
+   ```
+   *(Recommended: add a second admin or create an offline recovery key so you never lose access if an admin loses their master password:)*
+   ```bash
+   sinduk recovery create --project app --env prod
+   ```
+5. **Add secrets and push:**
+   ```bash
+   sinduk add --project app --env prod DB_URL "postgres://..."
+   sinduk sync push app/prod
+   ```
+
+### Onboarding a Teammate (Bob)
+
+1. **Bob** installs `sinduk`, runs `sinduk init` and `sinduk team init`, and shares his public identity:
+   ```bash
+   sinduk team id --copy
+   # Outputs: sinduk_id_...
+   ```
+2. **Org Admin** adds Bob on the relay (via `/admin` or `sinduk org add-principal`) and grants him a vault ACL:
+   ```bash
+   sinduk org add-principal --name "Bob" --kind person --role member
+   sinduk org grant-acl app/prod <bob_principal_id> --perm read
+   ```
+   Give Bob his relay bearer token (`sinduk_tok_...`), and Bob configures his client:
+   ```bash
+   sinduk sync config set --server https://relay.example.com --token <bob-sinduk_tok>
+   ```
+3. **Vault Admin** adds Bob cryptographically (verifying his safety code):
+   ```bash
+   sinduk team add-member app/prod --id <bob_sinduk_id> --role editor
+   sinduk sync push app/prod
+   ```
+4. **Bob** pulls and uses the vault:
+   ```bash
+   sinduk sync pull app/prod
+   sinduk env diff app dev prod
+   sinduk run --project app --env prod -- pytest
+   ```
+
+---
+
+## 4. Using the Local Web UI (`sinduk web`)
+
+Launch the local dashboard (bound strictly to `127.0.0.1:58371`):
+
+```bash
+sinduk web
+```
+
+Features in the Local Web UI:
+- **Vault Folder Explorer:** Main view displays `Personal Store` and all team vaults as folders.
+- **Grid & Multi-Column List View:** Inside any vault, toggle between **Grid** cards and **List** rows (Name, Type, Last Updated, Added, Actions: View / Copy / Edit / Delete / SSH).
+- **📥 Request Inbox:** Inside a team vault, open the Team modal to review pending `add_member` / `remove_member` requests, verify safety codes, and click **Approve & Sign** (which wraps keys or removes members + rotates the vault key).
+
+---
+
+## 5. Multi-Device Linking & Offboarding Runbooks
+
+### Adding a New Laptop
+- On the **new laptop**: `sinduk device link --name work-macbook` (prints `sinduk_pair_...` + safety code).
+- On your **existing laptop**: `sinduk device link --pair <sinduk_pair_...> --all`.
+
+### Lost Device
+```bash
+sinduk device revoke <device_id> --all --server https://relay.example.com --token <admin_tok>
+```
+This revokes the device, rotates keys in every affected vault, and cuts off its relay access immediately.
+
+### Offboarding a Person Leaving the Team
+1. **Immediate relay cut-off (Org Admin):**
+   In `/admin` click **Offboard**, or via CLI:
+   ```bash
+   sinduk org offboard <bob_principal_id> --vaults app/dev,app/prod
+   ```
+   Bob's relay tokens are revoked immediately (`HTTP 401`), and offboarding status becomes `offboarding pending`.
+2. **Cryptographic removal & rotation (Vault Admin):**
+   Open `sinduk web` (or `sinduk team remove-member <vault> <user_id>`), approve the `remove_member` request in the **Request Inbox** (which rotates the vault key), and push (`sinduk sync push <vault>`). Once all affected vaults are resolved, offboarding status automatically becomes `completed`.
+
+---
+
+## 6. CI/CD with Machine Identities (`sinduk run`)
+
+1. Create a machine identity scoped to one environment:
+   ```bash
+   sinduk identity create --machine ci-prod --project app --env prod
+   ```
+2. Store `SINDUK_IDENTITY` (and `SINDUK_SYNC_TOKEN`) as GitHub Actions Secrets, and `SINDUK_SYNC_SERVER` as a GitHub Actions Variable.
+3. Use [`imShakil/sinduk-action`](https://github.com/imShakil/sinduk-action) in your workflow:
+   ```yaml
+   - uses: imShakil/sinduk-action@v1
+     with:
+       identity: ${{ secrets.SINDUK_IDENTITY }}
+       server: ${{ vars.SINDUK_SYNC_SERVER }}
+       token: ${{ secrets.SINDUK_SYNC_TOKEN }}
+       project: app
+       env: prod
+       command: pytest
+   ```
+   Secrets are fetched from the Relay API, decrypted **in memory**, and injected into the child process with zero `.env` files written to disk.
