@@ -73,22 +73,24 @@ def test_s3_transport_conditional_writes_and_retry():
     etag1 = transport.write(vault_id, _v2_blob(1), if_none_match="*")
     assert transport.read(vault_id) == (_v2_blob(1), etag1)
 
+    blob2 = _v2_blob(2)
     with pytest.raises(TransportConflictError):
-        transport.write(vault_id, _v2_blob(2), if_none_match="*")
+        transport.write(vault_id, blob2, if_none_match="*")
     with pytest.raises(TransportConflictError):
-        transport.write(vault_id, _v2_blob(2), if_match="wrong-etag")
+        transport.write(vault_id, blob2, if_match="wrong-etag")
 
-    etag, attempts = push_with_retry(transport, vault_id, lambda _: _v2_blob(2))
+    etag, attempts = push_with_retry(transport, vault_id, lambda _: blob2)
     assert attempts == 1
     assert etag != etag1
 
+    blob3 = _v2_blob(3)
     forbidden = S3Transport(bucket="forbidden-bucket", client=client)
     with pytest.raises(TransportForbiddenError):
-        forbidden.write(vault_id, _v2_blob(3))
+        forbidden.write(vault_id, blob3)
 
     missing = S3Transport(bucket="missing-bucket", client=client)
     with pytest.raises(TransportNotFoundError):
-        missing.write(vault_id, _v2_blob(3))
+        missing.write(vault_id, blob3)
 
 
 def test_pyproject_extras_and_base_cli_without_flask_or_boto3():
