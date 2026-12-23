@@ -381,4 +381,7 @@ def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
     app.config["MAX_CONTENT_LENGTH"] = _max_upload_bytes()
     require_token = _build_require_token(db)
     _register_sync_server_routes(app, db, require_token)
+    from .server_v2 import register_v2_routes
+
+    register_v2_routes(app, db)
     return app

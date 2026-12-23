@@ -324,3 +324,92 @@ def auto_pull_vault(vault_name: str, store_fernet, overwrite: bool = False) -> d
     except Exception as e:
         logger.warning(f"Auto-pull failed for vault '{vault_name}': {e}")
         return {"synced": False, "reason": "error", "error": str(e)}
+
+
+class RelayTransport:
+    """HTTP Relay v2 Transport backed by `/api/v2/vaults/<vault_id>/bundle`."""
+
+    def __init__(self, server_url: str, token: str, timeout: int = 15) -> None:
+        base_url, err = _normalize_and_validate_server_url(server_url)
+        if err or not base_url:
+            raise ValueError(err or "Invalid server URL")
+        if not token:
+            raise ValueError("Bearer token is required")
+        self.base_url = base_url
+        self.token = token
+        self.timeout = timeout
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def read(self, vault_id: str) -> tuple[bytes, str] | None:
+        from .core.transport import (
+            TransportError,
+            TransportForbiddenError,
+            validate_vault_id,
+        )
+
+        safe_id = validate_vault_id(vault_id)
+        url = f"{self.base_url}/api/v2/vaults/{urllib.parse.quote(safe_id, safe='')}/bundle"
+        try:
+            resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
+        except requests.exceptions.RequestException as e:
+            raise TransportError(f"Relay read failed for {safe_id}: {e}") from e
+
+        if resp.status_code == 404:
+            return None
+        if resp.status_code == 403:
+            raise TransportForbiddenError(f"Access denied reading vault {safe_id}")
+        if resp.status_code != 200:
+            raise TransportError(f"Relay read failed ({resp.status_code}): {resp.text}")
+
+        etag = (resp.headers.get("ETag") or "").strip('"')
+        return resp.content, etag
+
+    def write(
+        self,
+        vault_id: str,
+        blob: bytes,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+    ) -> str:
+        from .core.transport import (
+            TransportConflictError,
+            TransportError,
+            TransportForbiddenError,
+            TransportNotFoundError,
+            validate_vault_id,
+        )
+
+        safe_id = validate_vault_id(vault_id)
+        url = f"{self.base_url}/api/v2/vaults/{urllib.parse.quote(safe_id, safe='')}/bundle"
+        extra: dict[str, str] = {"Content-Type": "application/octet-stream"}
+        if if_match is not None:
+            extra["If-Match"] = f'"{if_match.strip(chr(34))}"'
+        if if_none_match is not None:
+            extra["If-None-Match"] = if_none_match
+
+        try:
+            resp = requests.put(url, data=blob, headers=self._headers(extra), timeout=self.timeout)
+        except requests.exceptions.RequestException as e:
+            raise TransportError(f"Relay write failed for {safe_id}: {e}") from e
+
+        if resp.status_code in (409, 412):
+            raise TransportConflictError(f"Relay write conflict for {safe_id}: {resp.text}")
+        if resp.status_code == 403:
+            raise TransportForbiddenError(f"Access denied writing vault {safe_id}")
+        if resp.status_code == 404:
+            raise TransportNotFoundError(f"Vault {safe_id} not found on relay")
+        if resp.status_code not in (200, 201):
+            raise TransportError(f"Relay write failed ({resp.status_code}): {resp.text}")
+
+        etag = (resp.headers.get("ETag") or "").strip('"')
+        if not etag:
+            try:
+                etag = str(resp.json().get("etag", ""))
+            except Exception:
+                etag = ""
+        return etag

@@ -11,6 +11,7 @@ from .commands.web import web
 from .commands.team import team
 from .commands.sync import sync
 from .commands.server import server
+from .commands.org import org
 
 
 from . import __version__
@@ -88,3 +89,6 @@ cli.add_command(sync)
 
 # Server (Option B - Self-hosted sync relay)
 cli.add_command(server)
+
+# Organization & ACLs (Relay v2)
+cli.add_command(org)

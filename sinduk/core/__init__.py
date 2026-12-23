@@ -60,6 +60,15 @@ from .membership import (
     replay_membership_log,
     materialize_members_db,
 )
+from .transport import (
+    TransportError,
+    TransportConflictError,
+    TransportNotFoundError,
+    TransportForbiddenError,
+    Transport,
+    FolderTransport,
+    validate_vault_id,
+)
 
 __all__ = [
     "PBKDF2_ITERATIONS",
@@ -108,4 +117,11 @@ __all__ = [
     "create_signed_op",
     "replay_membership_log",
     "materialize_members_db",
+    "TransportError",
+    "TransportConflictError",
+    "TransportNotFoundError",
+    "TransportForbiddenError",
+    "Transport",
+    "FolderTransport",
+    "validate_vault_id",
 ]
