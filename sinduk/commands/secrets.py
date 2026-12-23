@@ -5,7 +5,13 @@ from ..store import SecretStore
 from ..vault import VaultManager
 from ..log import get_logger
 from ..decorators import master_password_required
-from ..helpers import choice_one, copy_to_clipboard, parse_secret_payload, serialize_token_secret
+from ..helpers import (
+    DEFAULT_CLIP_CLEAR_SECONDS,
+    choice_one,
+    copy_to_clipboard,
+    parse_secret_payload,
+    serialize_token_secret,
+)
 from ..ssh_utils import suggest_ssh_hosts
 
 logger = get_logger("sinduk.commands.secrets")
@@ -165,23 +171,23 @@ def _print_secret(secret, prefix):
     click.echo(f"🔐 Secret: {secret['secret']}")
 
 
-def _copy_secret(secret):
+def _copy_secret(secret, clear_after: int = DEFAULT_CLIP_CLEAR_SECONDS):
     if secret["type"] == "ssh":
         parsed = parse_secret_payload(secret.get("secret", ""), "ssh")
         user = parsed.get("user", "")
         host = parsed.get("host", "")
         conn = f"{user}:{host}" if user and host else (secret.get("secret", "").split("|")[0])
-        copy_to_clipboard(conn)
+        copy_to_clipboard(conn, clear_after=clear_after)
         return
     if secret["type"] == "password":
         parsed = parse_secret_payload(secret.get("secret", ""), "password")
-        copy_to_clipboard(parsed.get("password", secret["secret"]))
+        copy_to_clipboard(parsed.get("password", secret["secret"]), clear_after=clear_after)
         return
     if secret["type"] == "token":
         parsed = parse_secret_payload(secret.get("secret", ""), "token")
-        copy_to_clipboard(parsed.get("token") or parsed.get("token_secret", secret["secret"]))
+        copy_to_clipboard(parsed.get("token") or parsed.get("token_secret", secret["secret"]), clear_after=clear_after)
         return
-    copy_to_clipboard(secret["secret"])
+    copy_to_clipboard(secret["secret"], clear_after=clear_after)
 
 
 def _prompt_updated_ssh_secret(current_ssh):
@@ -358,7 +364,7 @@ def _get_personal_secret(label, clip, store):
     _print_secret(selected, ssh_msg)
 
 
-def _get_vault_secret_by_id(vault_name, secret_id, clip, store):
+def _get_vault_secret_by_id(vault_name, secret_id, clip, store, clear_after: int = DEFAULT_CLIP_CLEAR_SECONDS):
     store.require_fernet()
     if store.fernet is None:
         click.echo(NO_MASTER_KEY_MSG)
@@ -374,7 +380,7 @@ def _get_vault_secret_by_id(vault_name, secret_id, clip, store):
         click.echo(f"❌ No secret found with ID: {secret_id}")
         return
     if clip:
-        _copy_secret(secret)
+        _copy_secret(secret, clear_after=clear_after)
         return
     if secret["type"] == "ssh":
         click.echo(_get_ssh_display(secret, f"🔐 SSH for ID {secret_id}: "))
@@ -382,14 +388,14 @@ def _get_vault_secret_by_id(vault_name, secret_id, clip, store):
         click.echo(f"🔐 Secret for ID {secret_id}: {secret['secret']}")
 
 
-def _get_personal_secret_by_id(secret_id, clip, store):
+def _get_personal_secret_by_id(secret_id, clip, store, clear_after: int = DEFAULT_CLIP_CLEAR_SECONDS):
     try:
         secret = store.get_secret_by_id(secret_id)
         if not secret:
             click.echo(f"❌ No secret found with ID: {secret_id}")
             return
         if clip:
-            _copy_secret(secret)
+            _copy_secret(secret, clear_after=clear_after)
             return
         if secret["type"] == "ssh":
             click.echo(_get_ssh_display(secret, f"🔐 SSH for ID {secret_id}: "))
@@ -400,7 +406,7 @@ def _get_personal_secret_by_id(secret_id, clip, store):
         click.echo("❌ An error occurred while retrieving the secret.")
 
 
-def _get_vault_target(vault_name, target, clip, store):
+def _get_vault_target(vault_name, target, clip, store, clear_after: int = DEFAULT_CLIP_CLEAR_SECONDS):
     store.require_fernet()
     if store.fernet is None:
         click.echo(NO_MASTER_KEY_MSG)
@@ -417,7 +423,7 @@ def _get_vault_target(vault_name, target, clip, store):
         if not selected:
             return
         if clip:
-            _copy_secret(selected)
+            _copy_secret(selected, clear_after=clear_after)
             return
         _print_secret(selected, ssh_msg)
         return
@@ -427,7 +433,7 @@ def _get_vault_target(vault_name, target, clip, store):
         vault_secret = vm.get_secret_by_id(vault_name, target, store.fernet)
         if vault_secret:
             if clip:
-                _copy_secret(vault_secret)
+                _copy_secret(vault_secret, clear_after=clear_after)
                 return
             if vault_secret["type"] == "ssh":
                 click.echo(_get_ssh_display(vault_secret, f"🔐 SSH for ID {target}: "))
@@ -439,7 +445,7 @@ def _get_vault_target(vault_name, target, clip, store):
     click.echo(NO_SECRET_MSG)
 
 
-def _get_personal_target(target, clip, store):
+def _get_personal_target(target, clip, store, clear_after: int = DEFAULT_CLIP_CLEAR_SECONDS):
     matches = store.get_secrets_by_label(target)
     if matches:
         selected = _select_secret(target, matches)
@@ -447,7 +453,7 @@ def _get_personal_target(target, clip, store):
             return
         logger.info(f"Secret retrieved for label: {target}, id: {selected['id']}")
         if clip:
-            _copy_secret(selected)
+            _copy_secret(selected, clear_after=clear_after)
             return
         _print_secret(selected, ssh_msg)
         return
@@ -458,7 +464,7 @@ def _get_personal_target(target, clip, store):
         if secret:
             logger.info(f"Secret retrieved by ID: {target}")
             if clip:
-                _copy_secret(secret)
+                _copy_secret(secret, clear_after=clear_after)
                 return
             if secret["type"] == "ssh":
                 click.echo(_get_ssh_display(secret, f"🔐 SSH for ID {target}: "))
@@ -474,9 +480,16 @@ def _get_personal_target(target, clip, store):
 @click.argument("target", required=False)
 @click.option("--id", "-i", "by_id", default=None, help="Retrieve secret by ID.")
 @click.option("--clip", is_flag=True, help="Copy the secret to clipboard instead of printing.")
+@click.option(
+    "--clear-after",
+    default=DEFAULT_CLIP_CLEAR_SECONDS,
+    show_default=True,
+    type=int,
+    help="Seconds before auto-clearing clipboard when using --clip (0 to disable).",
+)
 @click.option("--vault", "-v", "vault_name", default=None, help="Retrieve from a team vault.")
 @master_password_required
-def get(target, by_id, clip, vault_name):
+def get(target, by_id, clip, clear_after, vault_name):
     """Retrieve secrets by LABEL or ID. Use --clip to copy to clipboard."""
     if not target and not by_id:
         click.echo(MISSING_TARGET_OR_ID_MSG)
@@ -485,15 +498,15 @@ def get(target, by_id, clip, vault_name):
     store = SecretStore()
     if by_id:
         if vault_name:
-            _get_vault_secret_by_id(vault_name, by_id, clip, store)
+            _get_vault_secret_by_id(vault_name, by_id, clip, store, clear_after=clear_after)
         else:
-            _get_personal_secret_by_id(by_id, clip, store)
+            _get_personal_secret_by_id(by_id, clip, store, clear_after=clear_after)
         return
 
     if vault_name:
-        _get_vault_target(vault_name, target, clip, store)
+        _get_vault_target(vault_name, target, clip, store, clear_after=clear_after)
     else:
-        _get_personal_target(target, clip, store)
+        _get_personal_target(target, clip, store, clear_after=clear_after)
 
 
 @click.command(hidden=True)

@@ -70,7 +70,7 @@ def test_secrets_copy_and_print_paths(monkeypatch, capsys):
     from sinduk.commands import secrets
 
     copied = {"value": None}
-    monkeypatch.setattr(secrets, "copy_to_clipboard", lambda s: copied.__setitem__("value", s))
+    monkeypatch.setattr(secrets, "copy_to_clipboard", lambda s, **kwargs: copied.__setitem__("value", s))
 
     ssh_secret = {"secret": "root:1.2.3.4|port:22", "type": "ssh"}
     token_secret = {"secret": "abc", "type": "token"}
@@ -81,3 +81,30 @@ def test_secrets_copy_and_print_paths(monkeypatch, capsys):
     secrets._print_secret(token_secret, "prefix")
     out = capsys.readouterr().out
     assert "Secret: abc" in out
+
+
+def test_clipboard_auto_clear_schedules_and_respects_changes(monkeypatch, capsys):
+    import hashlib
+    from sinduk import helpers
+
+    clip_state = {"text": ""}
+    scheduled = []
+
+    monkeypatch.setattr(helpers.pyperclip, "copy", lambda text: clip_state.__setitem__("text", text))
+    monkeypatch.setattr(helpers.pyperclip, "paste", lambda: clip_state["text"])
+    monkeypatch.setattr(helpers, "_schedule_clipboard_clear", lambda secret, delay: scheduled.append((secret, delay)))
+
+    helpers.copy_to_clipboard("my-secret", clear_after=30)
+    assert clip_state["text"] == "my-secret"
+    assert scheduled == [("my-secret", 30)]
+    assert "auto-clearing in 30s" in capsys.readouterr().out
+
+    # If clipboard still holds secret, clear_clipboard_if_unchanged clears it
+    secret_hash = hashlib.sha256(b"my-secret").hexdigest()
+    assert helpers.clear_clipboard_if_unchanged(secret_hash) is True
+    assert clip_state["text"] == ""
+
+    # If user copied something else in the meantime, do NOT overwrite it
+    clip_state["text"] = "other-user-text"
+    assert helpers.clear_clipboard_if_unchanged(secret_hash) is False
+    assert clip_state["text"] == "other-user-text"

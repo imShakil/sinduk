@@ -1,10 +1,17 @@
 import click
 import datetime
+import hashlib
+import hmac
 import json
+import os
 import secrets
 import string
+import subprocess  # nosec B404
+import sys
 import pyperclip
 from .log import get_logger
+
+DEFAULT_CLIP_CLEAR_SECONDS = 30
 
 logger = get_logger("sinduk.helpers")
 
@@ -31,11 +38,51 @@ def choice_one(label, matches):
     return selected
 
 
-def copy_to_clipboard(secret):
-    """Copy text to clipboard."""
+def clear_clipboard_if_unchanged(expected_hash: str) -> bool:
+    """Clear the clipboard only if its current content matches expected_hash."""
+    try:
+        current = pyperclip.paste()
+        current_hash = hashlib.sha256(current.encode()).hexdigest()
+        if hmac.compare_digest(current_hash, expected_hash):
+            pyperclip.copy("")
+            return True
+    except Exception as e:
+        logger.debug(f"Clipboard auto-clear skipped: {e}")
+    return False
+
+
+def _schedule_clipboard_clear(secret: str, delay_seconds: int) -> None:
+    """Spawn a detached helper process to clear the clipboard after delay_seconds."""
+    expected_hash = hashlib.sha256(secret.encode()).hexdigest()
+    env = os.environ.copy()
+    env["SINDUK_CLIP_HASH"] = expected_hash
+    env["SINDUK_CLIP_DELAY"] = str(int(delay_seconds))
+    script = (
+        "import os, time; "
+        "from sinduk.helpers import clear_clipboard_if_unchanged; "
+        "time.sleep(int(os.environ['SINDUK_CLIP_DELAY'])); "
+        "clear_clipboard_if_unchanged(os.environ['SINDUK_CLIP_HASH'])"
+    )
+    subprocess.Popen(  # nosec B603
+        [sys.executable, "-c", script],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+
+
+def copy_to_clipboard(secret, clear_after: int | None = None):
+    """Copy text to clipboard, optionally scheduling auto-clear after clear_after seconds."""
     try:
         pyperclip.copy(secret)
-        click.echo("📋 Secret copied to clipboard.")
+        if clear_after is not None and clear_after > 0:
+            _schedule_clipboard_clear(secret, clear_after)
+            click.echo(f"📋 Secret copied to clipboard (auto-clearing in {clear_after}s).")
+        else:
+            click.echo("📋 Secret copied to clipboard.")
     except ImportError:
         click.echo("❌ pyperclip is not installed. Run 'pip install pyperclip' to enable clipboard support.")
     except Exception as e:
