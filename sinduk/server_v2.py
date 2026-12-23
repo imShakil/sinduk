@@ -21,6 +21,11 @@ PRINCIPAL_KINDS = ("person", "machine")
 ORG_ROLES = ("owner", "org_admin", "member", "auditor", "machine")
 ACL_PERMS = ("read", "write", "owner")
 
+_ERR_INVALID_VAULT_ID = "Invalid vault_id"
+_ERR_VAULT_NOT_FOUND = "Vault not found"
+_ERR_FORBIDDEN = "Forbidden"
+_ERR_OWNER_ONLY_ROLE = "Only org owner can assign owner or org_admin"
+
 
 class ConflictError(Exception):
     """Raised on ETag / If-None-Match conditional write conflict."""
@@ -503,217 +508,246 @@ def _can_manage_vault_acl(store: SyncServerV2Store, vault_id: str, identity: Aut
     return store.get_vault_acl_perm(vault_id, identity.principal_id) == "owner"
 
 
+def _validate_vault_or_error(vault_id: str) -> tuple[str | None, tuple | None]:
+    try:
+        return validate_vault_id(vault_id), None
+    except TransportError:
+        return None, (jsonify({"error": _ERR_INVALID_VAULT_ID}), 400)
+
+
+def _handle_get_bundle_v2(store: SyncServerV2Store, vault_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    identity: AuthIdentity = g.v2_identity
+    perm = store.get_vault_acl_perm(safe_vault, identity.principal_id)
+    if perm is None:
+        store.log_audit("bundle.read.not_found", safe_vault, identity.token_label, identity.principal_id)
+        return jsonify({"error": _ERR_VAULT_NOT_FOUND}), 404
+
+    bundle = store.read_bundle_v2(safe_vault)
+    if bundle is None:
+        return jsonify({"error": "Vault bundle not found"}), 404
+
+    blob, etag, version = bundle
+    store.log_audit("bundle.read", safe_vault, identity.token_label, identity.principal_id, f"v{version}")
+    return Response(
+        blob,
+        status=200,
+        mimetype="application/octet-stream",
+        headers={"ETag": f'"{etag}"', "X-Sinduk-Version": str(version)},
+    )
+
+
+def _handle_put_bundle_v2(store: SyncServerV2Store, vault_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    identity: AuthIdentity = g.v2_identity
+    perm = store.get_vault_acl_perm(safe_vault, identity.principal_id)
+    if perm is None:
+        store.log_audit("bundle.write.not_found", safe_vault, identity.token_label, identity.principal_id)
+        return jsonify({"error": _ERR_VAULT_NOT_FOUND}), 404
+
+    if identity.org_role == "auditor" or perm not in ("write", "owner"):
+        store.log_audit("bundle.write.forbidden", safe_vault, identity.token_label, identity.principal_id)
+        return jsonify({"error": "Write permission denied"}), 403
+
+    blob = request.get_data()
+    if not blob:
+        return jsonify({"error": "Empty bundle payload"}), 400
+
+    try:
+        etag, version = store.write_bundle_v2(
+            safe_vault,
+            blob,
+            updated_by=identity.principal_id or identity.token_label,
+            if_match=request.headers.get("If-Match"),
+            if_none_match=request.headers.get("If-None-Match"),
+        )
+    except ConflictError as e:
+        store.log_audit("bundle.write.conflict", safe_vault, identity.token_label, identity.principal_id, str(e))
+        return jsonify({"error": str(e)}), 409
+
+    store.log_audit("bundle.write", safe_vault, identity.token_label, identity.principal_id, f"v{version}")
+    resp = jsonify({"status": "ok", "vault_id": safe_vault, "version": version, "etag": etag})
+    resp.headers["ETag"] = f'"{etag}"'
+    return resp, 200
+
+
 def _register_bundle_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
     @app.route("/api/v2/vaults/<vault_id>/bundle", methods=["GET"])
     @require_auth
     def get_bundle_v2(vault_id: str):
-        try:
-            safe_vault = validate_vault_id(vault_id)
-        except TransportError:
-            return jsonify({"error": "Invalid vault_id"}), 400
-
-        identity: AuthIdentity = g.v2_identity
-        perm = store.get_vault_acl_perm(safe_vault, identity.principal_id)
-        if perm is None:
-            store.log_audit("bundle.read.not_found", safe_vault, identity.token_label, identity.principal_id)
-            return jsonify({"error": "Vault not found"}), 404
-
-        bundle = store.read_bundle_v2(safe_vault)
-        if bundle is None:
-            return jsonify({"error": "Vault bundle not found"}), 404
-
-        blob, etag, version = bundle
-        store.log_audit("bundle.read", safe_vault, identity.token_label, identity.principal_id, f"v{version}")
-        return Response(
-            blob,
-            status=200,
-            mimetype="application/octet-stream",
-            headers={"ETag": f'"{etag}"', "X-Sinduk-Version": str(version)},
-        )
+        return _handle_get_bundle_v2(store, vault_id)
 
     @app.route("/api/v2/vaults/<vault_id>/bundle", methods=["PUT"])
     @require_auth
     def put_bundle_v2(vault_id: str):
-        try:
-            safe_vault = validate_vault_id(vault_id)
-        except TransportError:
-            return jsonify({"error": "Invalid vault_id"}), 400
+        return _handle_put_bundle_v2(store, vault_id)
 
-        identity: AuthIdentity = g.v2_identity
-        perm = store.get_vault_acl_perm(safe_vault, identity.principal_id)
-        if perm is None:
-            store.log_audit("bundle.write.not_found", safe_vault, identity.token_label, identity.principal_id)
-            return jsonify({"error": "Vault not found"}), 404
 
-        if identity.org_role == "auditor" or perm not in ("write", "owner"):
-            store.log_audit("bundle.write.forbidden", safe_vault, identity.token_label, identity.principal_id)
-            return jsonify({"error": "Write permission denied"}), 403
+def _handle_list_vault_acl(store: SyncServerV2Store, vault_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
 
-        blob = request.get_data()
-        if not blob:
-            return jsonify({"error": "Empty bundle payload"}), 400
+    identity: AuthIdentity = g.v2_identity
+    perm = store.get_vault_acl_perm(safe_vault, identity.principal_id)
+    if not _can_read_org_metadata(identity) and perm is None:
+        return jsonify({"error": _ERR_VAULT_NOT_FOUND}), 404
+    if not _can_read_org_metadata(identity) and perm != "owner":
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"vault_id": safe_vault, "acl": store.list_vault_acl(safe_vault)})
 
-        if_match = request.headers.get("If-Match")
-        if_none_match = request.headers.get("If-None-Match")
-        try:
-            etag, version = store.write_bundle_v2(
-                safe_vault,
-                blob,
-                updated_by=identity.principal_id or identity.token_label,
-                if_match=if_match,
-                if_none_match=if_none_match,
-            )
-        except ConflictError as e:
-            store.log_audit("bundle.write.conflict", safe_vault, identity.token_label, identity.principal_id, str(e))
-            return jsonify({"error": str(e)}), 409
 
-        store.log_audit("bundle.write", safe_vault, identity.token_label, identity.principal_id, f"v{version}")
-        resp = jsonify({"status": "ok", "vault_id": safe_vault, "version": version, "etag": etag})
-        resp.headers["ETag"] = f'"{etag}"'
-        return resp, 200
+def _handle_grant_vault_acl(store: SyncServerV2Store, vault_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_vault_acl(store, safe_vault, identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    data = request.get_json(silent=True) or {}
+    principal_id = str(data.get("principal_id", "")).strip()
+    perm = str(data.get("perm", "")).strip()
+    try:
+        entry = store.grant_vault_acl(safe_vault, principal_id, perm)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+
+    store.log_audit("acl.grant", safe_vault, identity.token_label, identity.principal_id, f"{principal_id}:{perm}")
+    return jsonify(entry), 200
+
+
+def _handle_revoke_vault_acl(store: SyncServerV2Store, vault_id: str, principal_id: str):
+    safe_vault, err = _validate_vault_or_error(vault_id)
+    if err is not None or safe_vault is None:
+        return err
+
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_vault_acl(store, safe_vault, identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    if not store.revoke_vault_acl(safe_vault, principal_id):
+        return jsonify({"error": "ACL entry not found"}), 404
+    store.log_audit("acl.revoke", safe_vault, identity.token_label, identity.principal_id, principal_id)
+    return jsonify({"status": "revoked", "vault_id": safe_vault, "principal_id": principal_id})
 
 
 def _register_acl_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
     @app.route("/api/v2/vaults/<vault_id>/acl", methods=["GET"])
     @require_auth
     def list_vault_acl_route(vault_id: str):
-        try:
-            safe_vault = validate_vault_id(vault_id)
-        except TransportError:
-            return jsonify({"error": "Invalid vault_id"}), 400
-
-        identity: AuthIdentity = g.v2_identity
-        perm = store.get_vault_acl_perm(safe_vault, identity.principal_id)
-        if not _can_read_org_metadata(identity) and perm is None:
-            return jsonify({"error": "Vault not found"}), 404
-        if not _can_read_org_metadata(identity) and perm != "owner":
-            return jsonify({"error": "Forbidden"}), 403
-        return jsonify({"vault_id": safe_vault, "acl": store.list_vault_acl(safe_vault)})
+        return _handle_list_vault_acl(store, vault_id)
 
     @app.route("/api/v2/vaults/<vault_id>/acl", methods=["POST"])
     @require_auth
     def grant_vault_acl_route(vault_id: str):
-        try:
-            safe_vault = validate_vault_id(vault_id)
-        except TransportError:
-            return jsonify({"error": "Invalid vault_id"}), 400
-
-        identity: AuthIdentity = g.v2_identity
-        if not _can_manage_vault_acl(store, safe_vault, identity):
-            return jsonify({"error": "Forbidden"}), 403
-
-        data = request.get_json(silent=True) or {}
-        principal_id = str(data.get("principal_id", "")).strip()
-        perm = str(data.get("perm", "")).strip()
-        try:
-            entry = store.grant_vault_acl(safe_vault, principal_id, perm)
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-        except LookupError as e:
-            return jsonify({"error": str(e)}), 404
-
-        store.log_audit(
-            "acl.grant",
-            safe_vault,
-            identity.token_label,
-            identity.principal_id,
-            f"{principal_id}:{perm}",
-        )
-        return jsonify(entry), 200
+        return _handle_grant_vault_acl(store, vault_id)
 
     @app.route("/api/v2/vaults/<vault_id>/acl/<principal_id>", methods=["DELETE"])
     @require_auth
     def revoke_vault_acl_route(vault_id: str, principal_id: str):
-        try:
-            safe_vault = validate_vault_id(vault_id)
-        except TransportError:
-            return jsonify({"error": "Invalid vault_id"}), 400
+        return _handle_revoke_vault_acl(store, vault_id, principal_id)
 
-        identity: AuthIdentity = g.v2_identity
-        if not _can_manage_vault_acl(store, safe_vault, identity):
-            return jsonify({"error": "Forbidden"}), 403
 
-        revoked = store.revoke_vault_acl(safe_vault, principal_id)
-        if not revoked:
-            return jsonify({"error": "ACL entry not found"}), 404
-        store.log_audit("acl.revoke", safe_vault, identity.token_label, identity.principal_id, principal_id)
-        return jsonify({"status": "revoked", "vault_id": safe_vault, "principal_id": principal_id})
+def _handle_list_principals(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_read_org_metadata(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"principals": store.list_principals()})
+
+
+def _handle_create_principal(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    data = request.get_json(silent=True) or {}
+    kind = str(data.get("kind", "person")).strip()
+    name = str(data.get("name", "")).strip()
+    org_role = str(data.get("org_role", "member")).strip()
+    if org_role in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": _ERR_OWNER_ONLY_ROLE}), 403
+
+    try:
+        created = store.create_principal(kind=kind, name=name, org_role=org_role, issue_token=True)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    store.log_audit(
+        "org.principal.create",
+        "_org",
+        identity.token_label,
+        identity.principal_id,
+        f"{created['principal']['id']}:{org_role}",
+    )
+    return jsonify(created), 201
+
+
+def _handle_update_principal_role(store: SyncServerV2Store, principal_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    data = request.get_json(silent=True) or {}
+    org_role = str(data.get("org_role", "")).strip()
+    if org_role in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": _ERR_OWNER_ONLY_ROLE}), 403
+
+    try:
+        updated = store.set_org_role(principal_id, org_role)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+
+    store.log_audit(
+        "org.principal.role",
+        "_org",
+        identity.token_label,
+        identity.principal_id,
+        f"{principal_id}:{org_role}",
+    )
+    return jsonify({"principal": updated}), 200
+
+
+def _handle_list_audit(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_read_org_metadata(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    raw_limit = request.args.get("limit", "100")
+    limit = int(raw_limit) if raw_limit.isdigit() else 100
+    return jsonify({"audit": store.list_audit(limit=limit)})
 
 
 def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
     @app.route("/api/v2/org/principals", methods=["GET"])
     @require_auth
     def list_principals_route():
-        identity: AuthIdentity = g.v2_identity
-        if not _can_read_org_metadata(identity):
-            return jsonify({"error": "Forbidden"}), 403
-        return jsonify({"principals": store.list_principals()})
+        return _handle_list_principals(store)
 
     @app.route("/api/v2/org/principals", methods=["POST"])
     @require_auth
     def create_principal_route():
-        identity: AuthIdentity = g.v2_identity
-        if not _can_manage_org_principals(identity):
-            return jsonify({"error": "Forbidden"}), 403
-
-        data = request.get_json(silent=True) or {}
-        kind = str(data.get("kind", "person")).strip()
-        name = str(data.get("name", "")).strip()
-        org_role = str(data.get("org_role", "member")).strip()
-        if org_role in ("owner", "org_admin") and identity.org_role != "owner":
-            return jsonify({"error": "Only org owner can assign owner or org_admin"}), 403
-
-        try:
-            created = store.create_principal(kind=kind, name=name, org_role=org_role, issue_token=True)
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-
-        store.log_audit(
-            "org.principal.create",
-            "_org",
-            identity.token_label,
-            identity.principal_id,
-            f"{created['principal']['id']}:{org_role}",
-        )
-        return jsonify(created), 201
+        return _handle_create_principal(store)
 
     @app.route("/api/v2/org/principals/<principal_id>", methods=["PATCH"])
     @require_auth
     def update_principal_role_route(principal_id: str):
-        identity: AuthIdentity = g.v2_identity
-        if not _can_manage_org_principals(identity):
-            return jsonify({"error": "Forbidden"}), 403
-
-        data = request.get_json(silent=True) or {}
-        org_role = str(data.get("org_role", "")).strip()
-        if org_role in ("owner", "org_admin") and identity.org_role != "owner":
-            return jsonify({"error": "Only org owner can assign owner or org_admin"}), 403
-
-        try:
-            updated = store.set_org_role(principal_id, org_role)
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-        except LookupError as e:
-            return jsonify({"error": str(e)}), 404
-
-        store.log_audit(
-            "org.principal.role",
-            "_org",
-            identity.token_label,
-            identity.principal_id,
-            f"{principal_id}:{org_role}",
-        )
-        return jsonify({"principal": updated}), 200
+        return _handle_update_principal_role(store, principal_id)
 
     @app.route("/api/v2/org/audit", methods=["GET"])
     @require_auth
     def list_audit_route():
-        identity: AuthIdentity = g.v2_identity
-        if not _can_read_org_metadata(identity):
-            return jsonify({"error": "Forbidden"}), 403
-        raw_limit = request.args.get("limit", "100")
-        limit = int(raw_limit) if raw_limit.isdigit() else 100
-        return jsonify({"audit": store.list_audit(limit=limit)})
+        return _handle_list_audit(store)
 
 
 def register_v2_routes(
