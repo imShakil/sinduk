@@ -20,11 +20,14 @@ import threading
 from enum import Enum
 import hashlib
 from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.backends import default_backend
+from .core.crypto import (
+    X25519_WRAP_PREFIX,
+    wrap_vault_key_for_public_key,
+    unwrap_vault_key_with_private_key,
+)
+from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
 from .log import get_logger
 
 logger = get_logger("sinduk.vault")
@@ -37,10 +40,7 @@ VAULTS_DIR = os.path.join(SINDUK_DIR, VAULTS_KEY)
 REGISTRY_PATH = os.path.join(VAULTS_DIR, "vault_registry.json")
 USER_IDENTITY_PATH = os.path.join(SINDUK_DIR, "user_identity.json")
 
-BUNDLE_MAGIC = b"SINDUK1"
-BUNDLE_SALT_SIZE = 16
 INVITE_TOKEN_PREFIX = "sinduk-inv-"
-X25519_WRAP_PREFIX = b"X25519:"
 SQL_ADD_PUBLIC_KEY_COLUMN = "ALTER TABLE members ADD COLUMN public_key TEXT"
 PERMISSION_ERROR_MSG = "No user identity configured. Run 'sinduk team init' first."
 
@@ -74,52 +74,8 @@ ROLE_PERMISSIONS = {
 
 
 # ----------------------------------------------------------------------
-# Asymmetric Key Wrapping (X25519 ECDH + HKDF + Fernet)
+# Asymmetric Key Wrapping (re-exported from sinduk.core.crypto)
 # ----------------------------------------------------------------------
-
-
-def wrap_vault_key_for_public_key(raw_vault_key: bytes, recipient_pub: x25519.X25519PublicKey) -> bytes:
-    """
-    Wrap a 32-byte symmetric vault key for a recipient's X25519 public key.
-
-    Uses ephemeral ECDH key agreement, derives an encryption key with HKDF-SHA256,
-    and encrypts the vault key with Fernet.
-    """
-    eph_priv = x25519.X25519PrivateKey.generate()
-    eph_pub_bytes = eph_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    shared = eph_priv.exchange(recipient_pub)
-    derived = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=None,
-        info=b"sinduk-vault-wrap",
-        backend=default_backend(),
-    ).derive(shared)
-    wrap_fernet = Fernet(base64.urlsafe_b64encode(derived))
-    ciphertext = wrap_fernet.encrypt(raw_vault_key)
-    return X25519_WRAP_PREFIX + eph_pub_bytes + ciphertext
-
-
-def unwrap_vault_key_with_private_key(wrapped_blob: bytes, recipient_priv: x25519.X25519PrivateKey) -> bytes:
-    """
-    Unwrap a symmetric vault key using the recipient's X25519 private key.
-    """
-    if not wrapped_blob.startswith(X25519_WRAP_PREFIX):
-        raise ValueError("Invalid asymmetric wrapped key format")
-    prefix_len = len(X25519_WRAP_PREFIX)
-    eph_pub_bytes = wrapped_blob[prefix_len : prefix_len + 32]
-    ciphertext = wrapped_blob[prefix_len + 32 :]
-    eph_pub = x25519.X25519PublicKey.from_public_bytes(eph_pub_bytes)
-    shared = recipient_priv.exchange(eph_pub)
-    derived = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=None,
-        info=b"sinduk-vault-wrap",
-        backend=default_backend(),
-    ).derive(shared)
-    wrap_fernet = Fernet(base64.urlsafe_b64encode(derived))
-    return wrap_fernet.decrypt(ciphertext)
 
 
 # ----------------------------------------------------------------------
@@ -1132,17 +1088,6 @@ class VaultManager:
         self._check_permission(vault_name, "get_secret")
         vault_fernet = self.unlock_vault(vault_name, master_fernet)
 
-        salt = os.urandom(BUNDLE_SALT_SIZE)
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=390000,
-            backend=default_backend(),
-        )
-        backup_key = base64.urlsafe_b64encode(kdf.derive(backup_password.encode()))
-        backup_fernet = Fernet(backup_key)
-
         conn = self._get_vault_conn(vault_name)
         records = []
         for row in conn.execute(
@@ -1176,8 +1121,7 @@ class VaultManager:
                 "secrets": records,
             }
         ).encode()
-        encrypted = backup_fernet.encrypt(payload)
-        return BUNDLE_MAGIC + salt + encrypted
+        return encode_bundle(payload, backup_password)
 
     def import_vault_backup(
         self,
@@ -1205,28 +1149,7 @@ class VaultManager:
         """
         from .store import get_salt
 
-        if blob.startswith(BUNDLE_MAGIC) and len(blob) > len(BUNDLE_MAGIC) + BUNDLE_SALT_SIZE:
-            salt = blob[len(BUNDLE_MAGIC) : len(BUNDLE_MAGIC) + BUNDLE_SALT_SIZE]
-            ciphertext = blob[len(BUNDLE_MAGIC) + BUNDLE_SALT_SIZE :]
-        else:
-            salt = get_salt()
-            ciphertext = blob
-
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=390000,
-            backend=default_backend(),
-        )
-        backup_key = base64.urlsafe_b64encode(kdf.derive(backup_password.encode()))
-        backup_fernet = Fernet(backup_key)
-
-        try:
-            payload = backup_fernet.decrypt(ciphertext)
-        except Exception:
-            raise ValueError("Wrong backup password or corrupted file.")
-
+        payload = decode_bundle(blob, backup_password, fallback_salt=get_salt())
         data = json.loads(payload.decode())
         records = data.get("secrets", [])
 

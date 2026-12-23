@@ -330,6 +330,12 @@ def invite_cmd(vault_name, role, expires_hours):
     vm = VaultManager()
     try:
         token = vm.create_vault_invite(vault_name, role, fernet, expires_in_hours=expires_hours)
+        click.echo(
+            "\n⚠️  WARNING (D7): This v1 invite token embeds the vault encryption key.\n"
+            "   Send it ONLY over a private, end-to-end encrypted channel.\n"
+            "   Legacy invite tokens will be removed in v3.0 (replaced by join-request invites).",
+            err=True,
+        )
         click.echo(f"\n📨 Invite token created for vault '{vault_name}' (Role: {role}, Expires in {expires_hours}h):")
         click.echo(f"\n{token}\n")
         click.echo("💡 Share this token with your teammate via Slack, email, or chat.")
