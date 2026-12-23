@@ -236,6 +236,14 @@ def set_user_identity(user_name: str, master_fernet: Fernet | None = None) -> di
     return identity
 
 
+def _normalize_server_url(server_url: str | None) -> str | None:
+    """Normalize a sync server URL for consistent registry matching."""
+    if not server_url:
+        return None
+    cleaned = server_url.strip().rstrip("/")
+    return cleaned or None
+
+
 class VaultManager:
     """
     Manages vault lifecycle, membership, and encryption.
@@ -421,6 +429,12 @@ class VaultManager:
         if project and env:
             vault_meta["project"] = project
             vault_meta["env"] = env
+        from .sync_client import resolve_server_params
+
+        active_server, _ = resolve_server_params()
+        norm_server = _normalize_server_url(active_server)
+        if norm_server:
+            vault_meta["server_url"] = norm_server
         self._registry[VAULTS_KEY][name] = vault_meta
         self._save_registry()
 
@@ -430,9 +444,14 @@ class VaultManager:
         logger.info("Vault created by %s", user_id)
         return vault_meta
 
-    def list_vaults(self) -> list[dict]:
+    def list_vaults(self, server_url: str | None = None, include_all: bool = False) -> list[dict]:
         """
         List all vaults the current user has access to.
+
+        Args:
+            server_url: When provided (and ``include_all`` is False), return only
+                local-only vaults (no ``server_url``) and vaults matching this server.
+            include_all: When True, return accessible vaults across all servers.
 
         Returns:
             List of vault metadata dicts with the user's role
@@ -442,9 +461,14 @@ class VaultManager:
             return []
 
         user_id = identity["user_id"]
+        norm_filter = None if include_all else _normalize_server_url(server_url)
         result = []
 
         for name, meta in self._registry[VAULTS_KEY].items():
+            vault_server = _normalize_server_url(meta.get("server_url"))
+            if norm_filter is not None and vault_server is not None and vault_server != norm_filter:
+                continue
+
             vault_dir = self._get_vault_dir(name)
             db_path = os.path.join(vault_dir, VAULT_DB_NAME)
             if not os.path.exists(db_path):
@@ -487,10 +511,10 @@ class VaultManager:
             created.append(meta)
         return created
 
-    def list_projects(self) -> dict[str, list[dict]]:
+    def list_projects(self, server_url: str | None = None, include_all: bool = False) -> dict[str, list[dict]]:
         """Group accessible vaults by project name."""
         projects: dict[str, list[dict]] = {}
-        for v in self.list_vaults():
+        for v in self.list_vaults(server_url=server_url, include_all=include_all):
             project = v.get("project")
             env = v.get("env")
             if not project or not env:
@@ -2067,6 +2091,18 @@ class VaultManager:
     # Vault Sync Status Tracking
     # ------------------------------------------------------------------
 
+    def set_vault_server_url(self, vault_name: str, server_url: str | None) -> None:
+        """Associate (or clear) the sync server URL for a vault in the local registry."""
+        if vault_name not in self._registry[VAULTS_KEY]:
+            return
+        meta = self._registry[VAULTS_KEY][vault_name]
+        norm = _normalize_server_url(server_url)
+        if norm:
+            meta["server_url"] = norm
+        else:
+            meta.pop("server_url", None)
+        self._save_registry()
+
     def update_sync_status(
         self,
         vault_name: str,
@@ -2076,11 +2112,15 @@ class VaultManager:
         last_pull_at: int | None = None,
         last_pull_version: int | None = None,
         last_pull_checksum: str | None = None,
+        server_url: str | None = None,
     ):
         """Update sync status tracking metadata for a vault."""
         if vault_name not in self._registry[VAULTS_KEY]:
             return
         meta = self._registry[VAULTS_KEY][vault_name]
+        norm_server = _normalize_server_url(server_url)
+        if norm_server:
+            meta["server_url"] = norm_server
         sync_status = meta.get("sync_status", {})
 
         if last_push_at is not None:

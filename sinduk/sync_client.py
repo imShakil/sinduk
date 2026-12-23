@@ -272,6 +272,7 @@ def auto_push_vault(vault_name: str, store_fernet) -> dict:
             last_push_at=int(time.time()),
             last_push_version=res.get("version"),
             last_push_checksum=res.get("checksum"),
+            server_url=server_url,
         )
         return {
             "synced": True,
@@ -314,6 +315,7 @@ def auto_pull_vault(vault_name: str, store_fernet, overwrite: bool = False) -> d
             last_pull_at=int(time.time()),
             last_pull_version=meta.get("version"),
             last_pull_checksum=meta.get("checksum"),
+            server_url=server_url,
         )
         return {
             "synced": True,

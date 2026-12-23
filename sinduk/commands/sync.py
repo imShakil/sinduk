@@ -117,6 +117,7 @@ def _pull_from_server_handler(vault_name: str, server_url: str, token: str, stor
             last_pull_at=int(time.time()),
             last_pull_version=meta.get("version"),
             last_pull_checksum=meta.get("checksum"),
+            server_url=server_url,
         )
 
         v_str = f"v{meta['version']}" if meta.get("version") else ""
@@ -271,6 +272,7 @@ def _push_to_server_handler(vault_name: str, server_url: str, token: str, store_
             last_push_at=int(time.time()),
             last_push_version=res.get("version"),
             last_push_checksum=res.get("checksum"),
+            server_url=server_url,
         )
         if res.get("updated"):
             click.echo(f"✅ Pushed vault '{vault_name}' (version {res['version']}) to server successfully!")

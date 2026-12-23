@@ -58,14 +58,18 @@ def project_create(name, envs, description):
 
 
 @project.command("list")
-def project_list():
+@click.option("--all", "include_all", is_flag=True, help="Show project vaults from all sync servers.")
+def project_list(include_all: bool):
     """List projects and their environment vaults."""
     if not get_user_identity():
         click.echo(NO_IDENTITY_MSG)
         return
 
+    from ..sync_client import resolve_server_params
+
+    active_server, _ = resolve_server_params()
     vm = VaultManager()
-    projects = vm.list_projects()
+    projects = vm.list_projects(server_url=active_server, include_all=include_all)
     if not projects:
         click.echo("(No project environment vaults found)")
         return
@@ -83,14 +87,18 @@ def env():
 
 @env.command("list")
 @click.argument("project_name")
-def env_list(project_name):
+@click.option("--all", "include_all", is_flag=True, help="Show environment vaults from all sync servers.")
+def env_list(project_name, include_all: bool):
     """List environments for PROJECT_NAME."""
     if not get_user_identity():
         click.echo(NO_IDENTITY_MSG)
         return
 
+    from ..sync_client import resolve_server_params
+
+    active_server, _ = resolve_server_params()
     vm = VaultManager()
-    envs = vm.list_projects().get(project_name.strip().lower(), [])
+    envs = vm.list_projects(server_url=active_server, include_all=include_all).get(project_name.strip().lower(), [])
     if not envs:
         click.echo(f"(No environments found for project '{project_name}')")
         return
