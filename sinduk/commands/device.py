@@ -1,0 +1,237 @@
+"""CLI commands for multi-device linking/revocation (#113) and offline recovery keys (#114)."""
+
+import json
+import socket
+import click
+import requests  # type: ignore
+
+from ..core.identity import (
+    create_device_pairing_code,
+    create_recovery_identity,
+    decode_device_pairing_code,
+)
+from ..decorators import master_password_required
+from ..helpers import resolve_vault_target
+from ..log import get_logger
+from ..store import SecretStore
+from ..sync_client import resolve_server_params
+from ..vault import VaultManager, VaultRole, get_user_identity
+
+logger = get_logger("sinduk.commands.device")
+
+
+@click.group()
+def device():
+    """💻 Manage linked devices and revoke lost devices."""
+
+
+@device.command("link")
+@click.option("--name", "device_name", default="", help="Friendly name for the new device (defaults to hostname).")
+@click.option("--pair", "pairing_code", default=None, help="Pairing code from a new device to authorize it.")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault to link the device to.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option("--all", "all_vaults", is_flag=True, default=False, help="Link device to all accessible vaults.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output pairing details as JSON.")
+def device_link(device_name, pairing_code, vault_name, project, env_name, all_vaults, as_json):
+    """Generate a pairing code on a new device, or authorize one with --pair."""
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+
+    if pairing_code is None:
+        identity = get_user_identity()
+        user_id = identity.get("user_id", "")
+        name = device_name.strip() or socket.gethostname() or "new-device"
+        try:
+            pairing = create_device_pairing_code(name, user_id=user_id)
+        except ValueError as e:
+            raise click.ClickException(str(e))
+
+        if as_json:
+            click.echo(json.dumps(pairing, indent=2))
+            return
+
+        click.echo(f"💻 Device pairing code for '{name}' ({pairing['device_id']}):")
+        click.echo(f"   Safety code:  {pairing['safety_code']}")
+        click.echo(f"\n   Pairing code: {pairing['pairing_code']}")
+        click.echo("\nRun on an existing authorized device:")
+        click.echo(f"   sinduk device link --pair {pairing['pairing_code']} --all")
+        return
+
+    # Authorizing a pairing code from an existing device
+    if not get_user_identity():
+        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+    store = SecretStore()
+    if not store.is_master_set():
+        raise click.ClickException("Master password not set. Run 'sinduk init' first.")
+    fernet = store.require_fernet()
+
+    try:
+        decoded = decode_device_pairing_code(pairing_code)
+    except ValueError as e:
+        raise click.ClickException(str(e))
+
+    vm = VaultManager()
+    target_user_id = decoded.get("user_id") or get_user_identity()["user_id"]
+    vaults_to_link = [target_vault] if target_vault else [v["name"] for v in vm.list_vaults()]
+    if not vaults_to_link and not all_vaults:
+        raise click.ClickException("Specify --vault / --project+--env or create a vault first.")
+
+    results = []
+    for vname in vaults_to_link:
+        res = vm.link_device(
+            vname,
+            target_user_id=target_user_id,
+            device_id=decoded["device_id"],
+            device_name=decoded["device_name"],
+            ed25519_pk=decoded["ed25519_pk"],
+            x25519_pk=decoded["x25519_pk"],
+            master_fernet=fernet,
+        )
+        results.append(res)
+
+    if as_json:
+        click.echo(json.dumps({"device_id": decoded["device_id"], "linked": results}, indent=2))
+        return
+
+    click.echo(f"✅ Linked device '{decoded['device_name']}' ({decoded['device_id']}) " f"in {len(results)} vault(s).")
+
+
+@device.command("revoke")
+@click.argument("device_id")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault to revoke the device from.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option("--all", "all_vaults", is_flag=True, default=False, help="Revoke from all accessible vaults.")
+@click.option("--server", "server_url", default=None, help="Relay server URL to cut off relay access immediately.")
+@click.option("--token", "api_token", default=None, help="Relay admin bearer token.")
+@master_password_required
+def device_revoke(device_id, vault_name, project, env_name, all_vaults, server_url, api_token):
+    """Revoke DEVICE_ID, rotate affected vault keys, and optionally cut off relay access."""
+    if not get_user_identity():
+        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    store = SecretStore()
+    fernet = store.require_fernet()
+    vm = VaultManager()
+
+    if target_vault:
+        vault_names = [target_vault]
+    else:
+        vault_names = [v["name"] for v in vm.list_vaults()]
+        if not vault_names and not all_vaults:
+            raise click.ClickException("No vaults found to revoke device from.")
+
+    revoked_in = []
+    for vname in vault_names:
+        try:
+            res = vm.revoke_device(vname, device_id, fernet)
+            revoked_in.append(res)
+        except ValueError:
+            if target_vault:
+                raise click.ClickException(f"Device '{device_id}' not found in vault '{vname}'.")
+
+    resolved_server, resolved_token = resolve_server_params(server_url, api_token)
+    relay_cut = False
+    if resolved_server and resolved_token and (server_url or api_token):
+        try:
+            resp = requests.post(
+                f"{resolved_server}/api/v2/org/devices/{device_id}/revoke",
+                headers={"Authorization": f"Bearer {resolved_token}"},
+                timeout=10,
+            )
+            relay_cut = resp.status_code == 200
+        except requests.exceptions.RequestException as e:
+            logger.warning("Relay device revoke failed: %s", e)
+
+    click.echo(f"🔒 Revoked device '{device_id}' and rotated keys in {len(revoked_in)} vault(s).")
+    if relay_cut:
+        click.echo("☁️ Relay access cut off immediately.")
+
+
+@device.command("list")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault name.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output devices as JSON.")
+def device_list(vault_name, project, env_name, as_json):
+    """List linked and revoked devices in a vault."""
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    if not target_vault:
+        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+    if not get_user_identity():
+        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+
+    vm = VaultManager()
+    try:
+        devices = vm.list_devices(target_vault)
+    except (ValueError, PermissionError) as e:
+        raise click.ClickException(str(e))
+
+    if as_json:
+        click.echo(json.dumps(devices, indent=2))
+        return
+
+    if not devices:
+        click.echo(f"(No linked devices in vault '{target_vault}')")
+        return
+
+    click.echo(f"💻 Devices in '{target_vault}':")
+    for d in devices:
+        click.echo(f"   • {d['device_id']}  {d['device_name']:18}  user={d['user_id']}  status={d['status']}")
+
+
+@click.group()
+def recovery():
+    """🛟 Manage offline recovery admin keys for vaults."""
+
+
+@recovery.command("create")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault to add the recovery admin to.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output recovery key as JSON.")
+@master_password_required
+def recovery_create(vault_name, project, env_name, as_json):
+    """Generate a print-once offline recovery keypair and add it as an admin member ('recovery')."""
+    if not get_user_identity():
+        raise click.ClickException("No identity set. Run 'sinduk team init' first.")
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    if not target_vault:
+        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+
+    store = SecretStore()
+    fernet = store.require_fernet()
+    rec = create_recovery_identity()
+
+    vm = VaultManager()
+    try:
+        vm.add_member(
+            target_vault,
+            rec["user_id"],
+            "recovery",
+            role=VaultRole.ADMIN.value,
+            master_fernet=fernet,
+            target_public_key=rec["public_key"],
+        )
+    except (ValueError, PermissionError, RuntimeError) as e:
+        raise click.ClickException(str(e))
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "vault": target_vault,
+                    "user_id": rec["user_id"],
+                    "user_name": "recovery",
+                    "role": "admin",
+                    "SINDUK_RECOVERY_KEY": rec["token"],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    click.echo(f"🛟 Offline recovery admin 'recovery' ({rec['user_id']}) added to '{target_vault}'.")
+    click.echo("⚠️  Store this recovery key offline — it is printed ONCE and grants admin access:")
+    click.echo(f"\nSINDUK_RECOVERY_KEY={rec['token']}\n")

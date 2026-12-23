@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sinduk Relay Admin Console</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --danger: #f87171;
+      --ok: #4ade80;
+      --border: #334155;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: #0b1120;
+    }
+
+    header h1 {
+      margin: 0;
+      font-size: 18px;
+    }
+
+    .auth-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    input,
+    select,
+    button {
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      font-weight: 600;
+      border: none;
+      cursor: pointer;
+    }
+
+    button.danger {
+      background: var(--danger);
+      color: #0f172a;
+    }
+
+    button.secondary {
+      background: #334155;
+      color: var(--text);
+    }
+
+    main {
+      max-width: 1100px;
+      margin: 24px auto;
+      padding: 0 16px;
+      display: grid;
+      gap: 20px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 15px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    caption {
+      text-align: left;
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 8px;
+    }
+
+    th,
+    td {
+      text-align: left;
+      padding: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .badge.active,
+    .badge.completed {
+      background: #052e16;
+      color: #86efac;
+    }
+
+    .badge.pending {
+      background: #422006;
+      color: #fde047;
+    }
+
+    .badge.revoked,
+    .badge.inactive {
+      background: #450a0a;
+      color: #fca5a5;
+    }
+
+    #status {
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <h1>🔐 Sinduk Relay Admin Console</h1>
+    <div class="auth-bar">
+      <span id="status">Enter org admin token</span>
+      <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="Bearer token (sinduk_tok_...)" />
+      <button id="connectBtn" type="button">Connect</button>
+    </div>
+  </header>
+  <main>
+    <section class="card">
+      <h2>People &amp; Offboarding <button id="refreshBtn" type="button" class="secondary">Refresh</button></h2>
+      <div class="row">
+        <input id="pName" aria-label="Principal name" placeholder="Name (e.g. alice)" />
+        <select id="pKind" aria-label="Principal kind">
+          <option value="person">person</option>
+          <option value="machine">machine</option>
+        </select>
+        <select id="pRole" aria-label="Organization role">
+          <option value="member">member</option>
+          <option value="org_admin">org_admin</option>
+          <option value="auditor">auditor</option>
+          <option value="machine">machine</option>
+        </select>
+        <button id="addPrincipalBtn" type="button">Add Principal</button>
+      </div>
+      <table>
+        <caption>Organization principals and active status</caption>
+        <thead>
+          <tr>
+            <th scope="col">ID</th>
+            <th scope="col">Name</th>
+            <th scope="col">Kind</th>
+            <th scope="col">Org Role</th>
+            <th scope="col">Status</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="principalsBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Offboarding Status</h2>
+      <table>
+        <caption>Pending and completed principal offboardings</caption>
+        <thead>
+          <tr>
+            <th scope="col">Principal</th>
+            <th scope="col">Name</th>
+            <th scope="col">Status</th>
+            <th scope="col">Requested</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="offboardingBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Devices</h2>
+      <div class="row">
+        <input id="dId" aria-label="Device ID" placeholder="Device ID (dev_...)" />
+        <input id="dPrincipal" aria-label="Device principal ID" placeholder="Principal ID (prn_...)" />
+        <input id="dFp" aria-label="Device fingerprint" placeholder="Fingerprint" />
+        <button id="registerDeviceBtn" type="button">Register Device</button>
+      </div>
+      <table>
+        <caption>Registered devices and revocation state</caption>
+        <thead>
+          <tr>
+            <th scope="col">Device ID</th>
+            <th scope="col">Principal</th>
+            <th scope="col">Fingerprint</th>
+            <th scope="col">Status</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="devicesBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Vault ACLs</h2>
+      <div class="row">
+        <input id="aVault" aria-label="Vault ID" placeholder="Vault ID (e.g. app/prod)" />
+        <input id="aPrincipal" aria-label="ACL principal ID" placeholder="Principal ID" />
+        <select id="aPerm" aria-label="ACL permission">
+          <option value="read">read</option>
+          <option value="write">write</option>
+          <option value="admin">admin</option>
+        </select>
+        <button id="grantAclBtn" type="button">Grant ACL</button>
+      </div>
+      <table>
+        <caption>Vault access control list entries</caption>
+        <thead>
+          <tr>
+            <th scope="col">Vault</th>
+            <th scope="col">Principal</th>
+            <th scope="col">Permission</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="aclBody"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Server Audit Log</h2>
+      <table>
+        <caption>Recent server audit events</caption>
+        <thead>
+          <tr>
+            <th scope="col">Time</th>
+            <th scope="col">Action</th>
+            <th scope="col">Vault</th>
+            <th scope="col">Principal</th>
+            <th scope="col">Detail</th>
+          </tr>
+        </thead>
+        <tbody id="auditBody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    let adminToken = "";
+
+    function textCell(value) {
+      const td = document.createElement("td");
+      td.textContent = String(value ?? "");
+      return td;
+    }
+
+    function badgeCell(cls, label) {
+      const td = document.createElement("td");
+      const span = document.createElement("span");
+      span.className = "badge " + cls;
+      span.textContent = label;
+      td.appendChild(span);
+      return td;
+    }
+
+    function actionCell(label, cls, onClick) {
+      const td = document.createElement("td");
+      if (label) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = cls;
+        btn.textContent = label;
+        btn.addEventListener("click", onClick);
+        td.appendChild(btn);
+      }
+      return td;
+    }
+
+    function makeRow(cells) {
+      const tr = document.createElement("tr");
+      for (const cell of cells) {
+        tr.appendChild(cell);
+      }
+      return tr;
+    }
+
+    async function api(path, opts = {}) {
+      const headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + adminToken,
+        ...(opts.headers || ""),
+      };
+      const res = await fetch(path, { ...opts, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || ("HTTP " + res.status));
+      }
+      return data;
+    }
+
+    async function refreshAll() {
+      if (!adminToken) return;
+      try {
+        const [p, o, d, a, au] = await Promise.all([
+          api("/api/v2/org/principals"),
+          api("/api/v2/org/offboarding"),
+          api("/api/v2/org/devices"),
+          api("/api/v2/org/acl"),
+          api("/api/v2/org/audit?limit=50"),
+        ]);
+        document.getElementById("status").textContent = "Connected";
+
+        document.getElementById("principalsBody").replaceChildren(
+          ...(p.principals || []).map((x) =>
+            makeRow([
+              textCell(x.id),
+              textCell(x.name),
+              textCell(x.kind),
+              textCell(x.org_role),
+              badgeCell(x.active ? "active" : "inactive", x.active ? "active" : "inactive"),
+              x.active ? actionCell("Offboard", "danger", () => offboard(x.id)) : textCell(""),
+            ])
+          )
+        );
+
+        document.getElementById("offboardingBody").replaceChildren(
+          ...(o.offboarding || []).map((x) =>
+            makeRow([
+              textCell(x.principal_id),
+              textCell(x.name),
+              badgeCell(x.status, x.status === "pending" ? "offboarding pending" : x.status),
+              textCell(new Date((x.requested_at || 0) * 1000).toISOString()),
+              x.status === "pending"
+                ? actionCell("Mark Completed", "secondary", () => completeOffboard(x.principal_id))
+                : textCell(""),
+            ])
+          )
+        );
+
+        document.getElementById("devicesBody").replaceChildren(
+          ...(d.devices || []).map((x) =>
+            makeRow([
+              textCell(x.id),
+              textCell(x.principal_name || x.principal_id),
+              textCell(x.fingerprint),
+              badgeCell(x.status, x.status),
+              x.status === "active" ? actionCell("Revoke", "danger", () => revokeDevice(x.id)) : textCell(""),
+            ])
+          )
+        );
+
+        document.getElementById("aclBody").replaceChildren(
+          ...(a.acl || []).map((x) =>
+            makeRow([
+              textCell(x.vault_id),
+              textCell(x.principal_name || x.principal_id),
+              textCell(x.perm),
+              actionCell("Revoke", "danger", () => revokeAcl(x.vault_id, x.principal_id)),
+            ])
+          )
+        );
+
+        document.getElementById("auditBody").replaceChildren(
+          ...(au.audit || []).map((x) =>
+            makeRow([
+              textCell(new Date((x.timestamp || 0) * 1000).toISOString()),
+              textCell(x.action),
+              textCell(x.vault_name),
+              textCell(x.principal_id || x.token_label),
+              textCell(x.detail),
+            ])
+          )
+        );
+      } catch (err) {
+        document.getElementById("status").textContent = "Error: " + err.message;
+      }
+    }
+
+    async function offboard(id) {
+      await api("/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard", { method: "POST" });
+      refreshAll();
+    }
+    async function completeOffboard(id) {
+      await api("/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard/complete", { method: "POST" });
+      refreshAll();
+    }
+    async function revokeDevice(id) {
+      await api("/api/v2/org/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
+      refreshAll();
+    }
+    async function revokeAcl(v, p) {
+      await api("/api/v2/vaults/" + encodeURIComponent(v) + "/acl/" + encodeURIComponent(p), { method: "DELETE" });
+      refreshAll();
+    }
+
+    document.getElementById("connectBtn").addEventListener("click", () => {
+      adminToken = document.getElementById("tokenInput").value.trim();
+      refreshAll();
+    });
+    document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+    document.getElementById("addPrincipalBtn").addEventListener("click", async () => {
+      await api("/api/v2/org/principals", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("pName").value,
+          kind: document.getElementById("pKind").value,
+          org_role: document.getElementById("pRole").value,
+        }),
+      });
+      refreshAll();
+    });
+    document.getElementById("registerDeviceBtn").addEventListener("click", async () => {
+      await api("/api/v2/org/devices", {
+        method: "POST",
+        body: JSON.stringify({
+          device_id: document.getElementById("dId").value,
+          principal_id: document.getElementById("dPrincipal").value,
+          fingerprint: document.getElementById("dFp").value,
+        }),
+      });
+      refreshAll();
+    });
+    document.getElementById("grantAclBtn").addEventListener("click", async () => {
+      const vault = document.getElementById("aVault").value;
+      await api("/api/v2/vaults/" + encodeURIComponent(vault) + "/acl", {
+        method: "POST",
+        body: JSON.stringify({
+          principal_id: document.getElementById("aPrincipal").value,
+          perm: document.getElementById("aPerm").value,
+        }),
+      });
+      refreshAll();
+    });
+  </script>
+</body>
+
+</html>

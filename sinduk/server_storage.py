@@ -177,6 +177,34 @@ class MetaStore(Protocol):
         """List recent audit log entries."""
         ...
 
+    def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict[str, Any]:
+        """Register or reactivate a device for a principal."""
+        ...
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        """List all registered devices."""
+        ...
+
+    def revoke_device(self, device_id: str) -> dict[str, Any]:
+        """Revoke a device by ID."""
+        ...
+
+    def list_all_vault_acl(self) -> list[dict[str, Any]]:
+        """List all vault ACL entries across the org."""
+        ...
+
+    def offboard_principal(self, principal_id: str) -> dict[str, Any]:
+        """Deactivate a principal, revoke its tokens, and mark offboarding pending."""
+        ...
+
+    def complete_offboarding(self, principal_id: str) -> dict[str, Any]:
+        """Mark a principal's offboarding as completed."""
+        ...
+
+    def list_offboarding(self) -> list[dict[str, Any]]:
+        """List offboarding statuses."""
+        ...
+
 
 class _SQLiteConnMixin:
     def __init__(self, db) -> None:
@@ -344,6 +372,14 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                     resolved_by TEXT,
                     created_at INTEGER NOT NULL,
                     resolved_at INTEGER
+                )
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS offboarding_requests (
+                    principal_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    requested_at INTEGER NOT NULL,
+                    completed_at INTEGER
                 )
                 """)
             conn.commit()
@@ -725,4 +761,106 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 """,
                 (max(1, min(limit, 500)),),
             ).fetchall()
+            return [dict(r) for r in rows]
+
+    def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict[str, Any]:
+        now = int(time.time())
+        with self._conn() as conn:
+            p = conn.execute("SELECT id FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if p is None:
+                raise LookupError(f"Principal not found: {principal_id}")
+            conn.execute(
+                """
+                INSERT INTO devices (id, principal_id, fingerprint, status, created_at)
+                VALUES (?, ?, ?, 'active', ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    principal_id = excluded.principal_id,
+                    fingerprint = excluded.fingerprint,
+                    status = 'active'
+                """,
+                (device_id, principal_id, fingerprint, now),
+            )
+            conn.commit()
+        return {
+            "id": device_id,
+            "principal_id": principal_id,
+            "fingerprint": fingerprint,
+            "status": "active",
+            "created_at": now,
+        }
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT d.id, d.principal_id, p.name AS principal_name, d.fingerprint, d.status, d.created_at
+                FROM devices d
+                LEFT JOIN principals p ON p.id = d.principal_id
+                ORDER BY d.created_at DESC
+                """).fetchall()
+            return [dict(r) for r in rows]
+
+    def revoke_device(self, device_id: str) -> dict[str, Any]:
+        with self._conn() as conn:
+            cur = conn.execute("UPDATE devices SET status = 'revoked' WHERE id = ?", (device_id,))
+            conn.commit()
+            if cur.rowcount == 0:
+                raise LookupError(f"Device not found: {device_id}")
+            row = conn.execute(
+                "SELECT id, principal_id, fingerprint, status, created_at FROM devices WHERE id = ?",
+                (device_id,),
+            ).fetchone()
+            return dict(row)
+
+    def list_all_vault_acl(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT a.vault_id, a.principal_id, p.name AS principal_name, a.perm, a.granted_at
+                FROM vault_acl a
+                LEFT JOIN principals p ON p.id = a.principal_id
+                ORDER BY a.vault_id ASC, a.granted_at ASC
+                """).fetchall()
+            return [dict(r) for r in rows]
+
+    def offboard_principal(self, principal_id: str) -> dict[str, Any]:
+        now = int(time.time())
+        with self._conn() as conn:
+            p = conn.execute("SELECT id, name FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if p is None:
+                raise LookupError(f"Principal not found: {principal_id}")
+            conn.execute("UPDATE principals SET active = 0 WHERE id = ?", (principal_id,))
+            conn.execute("UPDATE tokens SET active = 0 WHERE principal_id = ?", (principal_id,))
+            conn.execute(
+                """
+                INSERT INTO offboarding_requests (principal_id, status, requested_at, completed_at)
+                VALUES (?, 'pending', ?, NULL)
+                ON CONFLICT(principal_id) DO UPDATE SET
+                    status = 'pending',
+                    requested_at = excluded.requested_at,
+                    completed_at = NULL
+                """,
+                (principal_id, now),
+            )
+            conn.commit()
+            return {"principal_id": principal_id, "name": p["name"], "status": "pending", "requested_at": now}
+
+    def complete_offboarding(self, principal_id: str) -> dict[str, Any]:
+        now = int(time.time())
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE offboarding_requests SET status = 'completed', completed_at = ? WHERE principal_id = ?",
+                (now, principal_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                raise LookupError(f"Offboarding request not found for: {principal_id}")
+            return {"principal_id": principal_id, "status": "completed", "completed_at": now}
+
+    def list_offboarding(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT o.principal_id, p.name, p.org_role, o.status, o.requested_at, o.completed_at
+                FROM offboarding_requests o
+                LEFT JOIN principals p ON p.id = o.principal_id
+                ORDER BY o.requested_at DESC
+                """).fetchall()
             return [dict(r) for r in rows]
