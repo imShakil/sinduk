@@ -1,4 +1,5 @@
 import os
+import json
 import uuid
 import time
 import hmac
@@ -8,7 +9,11 @@ import hashlib
 from typing import Optional
 from cryptography.fernet import Fernet
 from getpass import getpass
-from .core.crypto import derive_fernet
+from .core.crypto import (
+    PBKDF2_ITERATIONS,
+    default_argon2id_params,
+    derive_fernet_from_kdf,
+)
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
 from .log import get_logger
 
@@ -72,6 +77,31 @@ def _get_master_check_path() -> str:
     return os.path.join(os.path.dirname(SALT_PATH), "master_check.bin")
 
 
+def _get_kdf_path() -> str:
+    return os.path.join(os.path.dirname(SALT_PATH), "kdf.json")
+
+
+def get_kdf_params() -> dict:
+    """Read stored KDF parameters next to salt.bin, defaulting to PBKDF2 for legacy stores."""
+    kdf_path = _get_kdf_path()
+    if os.path.exists(kdf_path):
+        with open(kdf_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    if os.path.exists(SALT_PATH + ".set"):
+        return {"kdf": "pbkdf2", "iterations": PBKDF2_ITERATIONS}
+    return default_argon2id_params()
+
+
+def save_kdf_params(params: dict) -> None:
+    """Atomically persist KDF parameters next to salt.bin."""
+    kdf_path = _get_kdf_path()
+    os.makedirs(os.path.dirname(kdf_path), exist_ok=True)
+    tmp_path = kdf_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(params, f, indent=2)
+    os.replace(tmp_path, kdf_path)
+
+
 def get_salt():
     if not os.path.exists(SALT_PATH):
         os.makedirs(os.path.dirname(SALT_PATH), exist_ok=True)
@@ -129,8 +159,10 @@ class SecretStore:
         check_path = _get_master_check_path()
         os.makedirs(os.path.dirname(check_path), exist_ok=True)
         token = fernet.encrypt(MASTER_CHECK_PLAINTEXT)
-        with open(check_path, "wb") as f:
+        tmp_path = check_path + ".tmp"
+        with open(tmp_path, "wb") as f:
             f.write(token)
+        os.replace(tmp_path, check_path)
         self._remove_legacy_password_hash()
 
     def _verify_check_value(self, fernet: Fernet) -> bool:
@@ -144,11 +176,13 @@ class SecretStore:
         return hmac.compare_digest(decrypted, MASTER_CHECK_PLAINTEXT)
 
     def initialize_master_password(self, password: str) -> Fernet:
-        """Set or reset the master password using an encrypted check value (no fast hash)."""
+        """Set or reset the master password using Argon2id and an encrypted check value."""
         salt = get_salt()
+        params = default_argon2id_params()
+        save_kdf_params(params)
         with open(SALT_PATH + ".set", "w") as f:
             f.write("set")
-        self.fernet = self._derive_fernet(password, salt)
+        self.fernet = derive_fernet_from_kdf(password, salt, params)
         self._write_master_check(self.fernet)
         return self.fernet
 
@@ -188,7 +222,40 @@ class SecretStore:
         logger.info("Master password updated.")
 
     def _derive_fernet(self, password, salt):
-        return derive_fernet(password, salt)
+        return derive_fernet_from_kdf(password, salt, get_kdf_params())
+
+    def _migrate_kdf_to_argon2id(self, password: str, old_fernet: Fernet) -> Fernet:
+        """
+        Re-encrypt all secrets from PBKDF2 to Argon2id in one atomic transaction.
+        If interrupted before commit, rolls back so the store remains readable with old password.
+        """
+        params = get_kdf_params()
+        if params.get("kdf") == "argon2id":
+            return old_fernet
+
+        salt = get_salt()
+        new_params = default_argon2id_params()
+        new_fernet = derive_fernet_from_kdf(password, salt, new_params)
+
+        rows = self.conn.execute("SELECT id, value_encrypted FROM secrets").fetchall()
+        reencrypted: list[tuple[str, str]] = []
+        for sid, old_enc in rows:
+            plain = old_fernet.decrypt(old_enc.encode()).decode()
+            reencrypted.append((new_fernet.encrypt(plain.encode()).decode(), sid))
+
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            for new_enc, sid in reencrypted:
+                self.conn.execute("UPDATE secrets SET value_encrypted = ? WHERE id = ?", (new_enc, sid))
+            self._write_master_check(new_fernet)
+            save_kdf_params(new_params)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+        logger.info("Migrated master key derivation from PBKDF2 to Argon2id.")
+        return new_fernet
 
     def _migrate_legacy_password_hash(self, password: str, fernet: Fernet) -> bool:
         """Migrate legacy password_hash.bin to master_check.bin when password matches."""
@@ -227,7 +294,17 @@ class SecretStore:
         self.fernet = self._derive_fernet(password, salt)
         if self.fernet is None:
             raise RuntimeError("Master key is not loaded")
-        self._migrate_legacy_password_hash(password, self.fernet)
+        migrated_legacy = self._migrate_legacy_password_hash(password, self.fernet)
+        if get_kdf_params().get("kdf") != "argon2id":
+            check_path = _get_master_check_path()
+            can_migrate = migrated_legacy or (os.path.exists(check_path) and self._verify_check_value(self.fernet))
+            if not can_migrate and not os.path.exists(check_path):
+                row = self.conn.execute("SELECT value_encrypted FROM secrets LIMIT 1").fetchone()
+                if row:
+                    self.fernet.decrypt(row[0].encode())
+                    can_migrate = True
+            if can_migrate:
+                self.fernet = self._migrate_kdf_to_argon2id(password, self.fernet)
         return self.fernet
 
     def save_secret(self, label, secret, secret_type):

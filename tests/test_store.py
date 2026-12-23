@@ -346,4 +346,77 @@ def test_legacy_password_hash_migrates_and_deletes_on_unlock(monkeypatch, tmp_pa
     assert store.verify_master_password("legacy-pass") is True
     assert not os.path.exists(store_module.PASSWORD_HASH_PATH)
     assert os.path.exists(store_module._get_master_check_path())
-    assert store.verify_master_password("legacy-pass") is True
+
+
+def test_argon2id_new_store_stores_kdf_params(monkeypatch, tmp_path):
+    store_module = _configure_store_paths(monkeypatch, tmp_path)
+    store = store_module.SecretStore(db_path=str(tmp_path / "argon2.db"))
+    store.initialize_master_password("argon-pass")
+
+    params = store_module.get_kdf_params()
+    assert params["kdf"] == "argon2id"
+    assert params["iterations"] >= 3
+    assert params["memory_cost"] >= 65536
+    assert store.verify_master_password("argon-pass") is True
+    assert store.verify_master_password("wrong") is False
+
+
+def test_pbkdf2_v21_store_auto_migrates_to_argon2id_on_unlock(monkeypatch, tmp_path):
+    import hashlib
+    from sinduk.core.crypto import derive_fernet
+
+    store_module = _configure_store_paths(monkeypatch, tmp_path)
+    _mark_master_set(store_module)
+    salt = store_module.get_salt()
+
+    # Simulate legacy v2.1 PBKDF2 store with password_hash.bin and no kdf.json
+    with open(store_module.PASSWORD_HASH_PATH, "w", encoding="utf-8") as f:
+        f.write(hashlib.sha256(b"v21-pass").hexdigest())
+
+    legacy_store = store_module.SecretStore(db_path=str(tmp_path / "v21.db"))
+    legacy_store.fernet = derive_fernet("v21-pass", salt)
+    legacy_store.save_secret("db", "super-secret-value", "password")
+
+    # Unlock fresh SecretStore with password -> triggers automatic migration to Argon2id
+    upgraded = store_module.SecretStore(db_path=str(tmp_path / "v21.db"))
+    upgraded.require_fernet(password="v21-pass", interactive=False)
+
+    assert store_module.get_kdf_params()["kdf"] == "argon2id"
+    assert not os.path.exists(store_module.PASSWORD_HASH_PATH)
+    assert os.path.exists(store_module._get_master_check_path())
+
+    # Re-open fresh SecretStore to verify Argon2id decrypts migrated secret cleanly
+    reopened = store_module.SecretStore(db_path=str(tmp_path / "v21.db"))
+    reopened.require_fernet(password="v21-pass", interactive=False)
+    assert reopened.get_secret("db") == ("super-secret-value", "password")
+
+
+def test_interrupted_argon2id_migration_leaves_store_readable(monkeypatch, tmp_path):
+    import pytest
+    from sinduk.core.crypto import derive_fernet
+
+    store_module = _configure_store_paths(monkeypatch, tmp_path)
+    _mark_master_set(store_module)
+    salt = store_module.get_salt()
+
+    legacy_store = store_module.SecretStore(db_path=str(tmp_path / "interrupted.db"))
+    legacy_store.fernet = derive_fernet("old-pass", salt)
+    legacy_store.save_secret("api", "val-123", "token")
+    legacy_store._write_master_check(legacy_store.fernet)
+
+    # Simulate crash/error right before commit during migration
+    failing_store = store_module.SecretStore(db_path=str(tmp_path / "interrupted.db"))
+    monkeypatch.setattr(
+        failing_store,
+        "_write_master_check",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("disk full")),
+    )
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        failing_store.require_fernet(password="old-pass", interactive=False)
+
+    # KDF must still be PBKDF2 and secret must still be readable with old password
+    assert store_module.get_kdf_params()["kdf"] == "pbkdf2"
+    recovered = store_module.SecretStore(db_path=str(tmp_path / "interrupted.db"))
+    recovered.fernet = derive_fernet("old-pass", salt)
+    assert recovered.get_secret("api") == ("val-123", "token")
