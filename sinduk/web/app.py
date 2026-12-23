@@ -833,7 +833,7 @@ def _register_create_vault_route(app, store, vault_manager, require_auth):
 
 
 def _register_get_vault_route(app, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>", methods=["GET"])
+    @app.route("/api/vaults/<path:vault_name>", methods=["GET"])
     @require_auth
     def get_vault(vault_name):
         try:
@@ -847,7 +847,7 @@ def _register_get_vault_route(app, vault_manager, require_auth):
 
 
 def _register_delete_vault_route(app, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>", methods=["DELETE"])
+    @app.route("/api/vaults/<path:vault_name>", methods=["DELETE"])
     @require_auth
     def delete_vault(vault_name):
         try:
@@ -880,7 +880,7 @@ def _register_vault_secrets_routes(app, store, vault_manager, require_auth):
 
 
 def _register_list_vault_secrets_route(app, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/secrets", methods=["GET"])
+    @app.route("/api/vaults/<path:vault_name>/secrets", methods=["GET"])
     @require_auth
     def list_vault_secrets(vault_name):
         try:
@@ -894,7 +894,7 @@ def _register_list_vault_secrets_route(app, vault_manager, require_auth):
 
 
 def _register_create_vault_secret_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/secrets", methods=["POST"])
+    @app.route("/api/vaults/<path:vault_name>/secrets", methods=["POST"])
     @require_auth
     def create_vault_secret(vault_name):
         try:
@@ -919,7 +919,7 @@ def _register_create_vault_secret_route(app, store, vault_manager, require_auth)
 
 
 def _register_reveal_vault_secret_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/secrets/<secret_id>/reveal", methods=["GET"])
+    @app.route("/api/vaults/<path:vault_name>/secrets/<secret_id>/reveal", methods=["GET"])
     @require_auth
     def reveal_vault_secret(vault_name, secret_id):
         try:
@@ -941,7 +941,7 @@ def _register_reveal_vault_secret_route(app, store, vault_manager, require_auth)
 
 
 def _register_update_vault_secret_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/secrets/<secret_id>", methods=["PUT"])
+    @app.route("/api/vaults/<path:vault_name>/secrets/<secret_id>", methods=["PUT"])
     @require_auth
     def update_vault_secret(vault_name, secret_id):
         try:
@@ -962,7 +962,7 @@ def _register_update_vault_secret_route(app, store, vault_manager, require_auth)
 
 
 def _register_delete_vault_secret_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/secrets/<secret_id>", methods=["DELETE"])
+    @app.route("/api/vaults/<path:vault_name>/secrets/<secret_id>", methods=["DELETE"])
     @require_auth
     def delete_vault_secret(vault_name, secret_id):
         try:
@@ -989,7 +989,7 @@ def _register_vault_members_routes(app, store, vault_manager, require_auth):
 
 
 def _register_list_vault_members_route(app, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/members", methods=["GET"])
+    @app.route("/api/vaults/<path:vault_name>/members", methods=["GET"])
     @require_auth
     def list_vault_members(vault_name):
         try:
@@ -1004,7 +1004,7 @@ def _register_list_vault_members_route(app, vault_manager, require_auth):
 
 
 def _register_add_vault_member_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/members", methods=["POST"])
+    @app.route("/api/vaults/<path:vault_name>/members", methods=["POST"])
     @require_auth
     def add_vault_member(vault_name):
         try:
@@ -1038,7 +1038,7 @@ def _register_add_vault_member_route(app, store, vault_manager, require_auth):
 
 
 def _register_remove_vault_member_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/members/<user_id>", methods=["DELETE"])
+    @app.route("/api/vaults/<path:vault_name>/members/<user_id>", methods=["DELETE"])
     @require_auth
     def remove_vault_member(vault_name, user_id):
         try:
@@ -1057,7 +1057,7 @@ def _register_remove_vault_member_route(app, store, vault_manager, require_auth)
 
 
 def _register_set_vault_member_role_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/members/<user_id>/role", methods=["PUT"])
+    @app.route("/api/vaults/<path:vault_name>/members/<user_id>/role", methods=["PUT"])
     @require_auth
     def set_vault_member_role(vault_name, user_id):
         try:
@@ -1078,7 +1078,7 @@ def _register_set_vault_member_role_route(app, store, vault_manager, require_aut
 
 
 def _register_rotate_vault_key_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/rotate-key", methods=["POST"])
+    @app.route("/api/vaults/<path:vault_name>/rotate-key", methods=["POST"])
     @require_auth
     def rotate_vault_key_route(vault_name):
         try:
@@ -1095,7 +1095,7 @@ def _register_rotate_vault_key_route(app, store, vault_manager, require_auth):
 
 
 def _register_create_vault_invite_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/invite", methods=["POST"])
+    @app.route("/api/vaults/<path:vault_name>/invite", methods=["POST"])
     @require_auth
     def create_vault_invite_route(vault_name):
         return jsonify({"error": "Legacy v1 invite tokens have been removed; use direct sinduk_id onboarding."}), 410
@@ -1165,7 +1165,7 @@ def _register_vault_inbox_routes(app, store, vault_manager, require_auth):
 
 
 def _register_vault_audit_log_route(app, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/audit", methods=["GET"])
+    @app.route("/api/vaults/<path:vault_name>/audit", methods=["GET"])
     @require_auth
     def vault_audit_log(vault_name):
         try:
@@ -1184,7 +1184,7 @@ def _register_vault_audit_log_route(app, vault_manager, require_auth):
 
 
 def _register_vault_identity_route(app, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/identity", methods=["GET"])
+    @app.route("/api/vaults/<path:vault_name>/identity", methods=["GET"])
     @require_auth
     def vault_identity(vault_name):
         """Return the current user's identity and role in this vault."""
@@ -1266,7 +1266,7 @@ def _register_set_sync_config_route(app, require_auth):
 
 
 def _register_sync_push_route(app, store, require_auth):
-    @app.route("/api/vaults/<vault_name>/sync/push", methods=["POST"])
+    @app.route("/api/vaults/<path:vault_name>/sync/push", methods=["POST"])
     @require_auth
     def sync_push_route(vault_name):
         from ..sync_client import auto_push_vault
@@ -1283,7 +1283,7 @@ def _register_sync_push_route(app, store, require_auth):
 
 
 def _register_sync_pull_route(app, store, require_auth):
-    @app.route("/api/vaults/<vault_name>/sync/pull", methods=["POST"])
+    @app.route("/api/vaults/<path:vault_name>/sync/pull", methods=["POST"])
     @require_auth
     def sync_pull_route(vault_name):
         from ..sync_client import auto_pull_vault
@@ -1302,7 +1302,7 @@ def _register_sync_pull_route(app, store, require_auth):
 
 
 def _register_sync_status_route(app, vault_manager, require_auth):
-    @app.route("/api/vaults/<vault_name>/sync/status", methods=["GET"])
+    @app.route("/api/vaults/<path:vault_name>/sync/status", methods=["GET"])
     @require_auth
     def sync_status_route(vault_name):
         from ..sync_client import resolve_server_params, get_server_status
