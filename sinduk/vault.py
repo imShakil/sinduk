@@ -764,28 +764,31 @@ class VaultManager:
         new_raw_vault_key = Fernet.generate_key()
         new_vault_fernet = Fernet(new_raw_vault_key)
 
-        # Re-encrypt all secrets
-        rows = conn.execute("SELECT id, value_encrypted FROM secrets").fetchall()
-        for sid, old_val_enc in rows:
-            try:
-                plain = old_fernet.decrypt(old_val_enc.encode()).decode()
-            except Exception as e:
-                logger.error(f"Failed to decrypt secret {sid} during key rotation: {e}")
-                continue
-            new_val_enc = new_vault_fernet.encrypt(plain.encode()).decode()
-            conn.execute("UPDATE secrets SET value_encrypted = ? WHERE id = ?", (new_val_enc, sid))
+        try:
+            # 1. Decrypt and re-encrypt all secrets in memory first; abort on any failure
+            rows = conn.execute("SELECT id, value_encrypted FROM secrets").fetchall()
+            reencrypted_secrets: list[tuple[str, str]] = []
+            failed_secrets: list[str] = []
+            for sid, old_val_enc in rows:
+                try:
+                    plain = old_fernet.decrypt(old_val_enc.encode()).decode()
+                    new_val_enc = new_vault_fernet.encrypt(plain.encode()).decode()
+                    reencrypted_secrets.append((new_val_enc, sid))
+                except Exception as e:
+                    logger.error(f"Failed to decrypt secret {sid} during key rotation: {e}")
+                    failed_secrets.append(sid)
 
-        # Re-wrap for caller
-        caller_wrapped = master_fernet.encrypt(new_raw_vault_key)
-        conn.execute("UPDATE members SET wrapped_key = ? WHERE user_id = ?", (caller_wrapped, user_id))
-
-        # Re-wrap for remaining active members
-        other_members = conn.execute(
-            "SELECT user_id, public_key FROM members WHERE user_id != ?", (user_id,)
-        ).fetchall()
-        rewrapped_count = 1
-        for m_uid, m_pub in other_members:
-            if m_pub:
+            # 2. Wrap new key for all remaining members; block if any lack a valid public key
+            other_members = conn.execute(
+                "SELECT user_id, public_key FROM members WHERE user_id != ?", (user_id,)
+            ).fetchall()
+            rewrapped_members: list[tuple[bytes, str]] = []
+            missing_pubkeys: list[str] = []
+            failed_members: list[str] = []
+            for m_uid, m_pub in other_members:
+                if not m_pub or not m_pub.strip():
+                    missing_pubkeys.append(m_uid)
+                    continue
                 clean_pub = m_pub.strip()
                 if clean_pub.startswith("x25519_pk_"):
                     clean_pub = clean_pub[len("x25519_pk_") :]
@@ -793,13 +796,37 @@ class VaultManager:
                     pub_bytes = base64.urlsafe_b64decode(clean_pub.encode())
                     rec_pub = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
                     m_wrapped = wrap_vault_key_for_public_key(new_raw_vault_key, rec_pub)
-                    conn.execute("UPDATE members SET wrapped_key = ? WHERE user_id = ?", (m_wrapped, m_uid))
-                    rewrapped_count += 1
+                    rewrapped_members.append((m_wrapped, m_uid))
                 except Exception as e:
                     logger.warning(f"Could not re-wrap key for member {m_uid}: {e}")
+                    failed_members.append(m_uid)
 
-        conn.commit()
-        conn.close()
+            if failed_secrets or missing_pubkeys or failed_members:
+                reasons = []
+                if failed_secrets:
+                    reasons.append(f"failed to decrypt secrets: {', '.join(failed_secrets)}")
+                if missing_pubkeys:
+                    reasons.append(f"members missing public_key: {', '.join(missing_pubkeys)}")
+                if failed_members:
+                    reasons.append(f"invalid public_key for members: {', '.join(failed_members)}")
+                raise ValueError(f"Atomic key rotation aborted ({'; '.join(reasons)})")
+
+            # 3. Apply all updates in a single atomic transaction
+            caller_wrapped = master_fernet.encrypt(new_raw_vault_key)
+            conn.execute("BEGIN IMMEDIATE")
+            for new_val_enc, sid in reencrypted_secrets:
+                conn.execute("UPDATE secrets SET value_encrypted = ? WHERE id = ?", (new_val_enc, sid))
+            conn.execute("UPDATE members SET wrapped_key = ? WHERE user_id = ?", (caller_wrapped, user_id))
+            for m_wrapped, m_uid in rewrapped_members:
+                conn.execute("UPDATE members SET wrapped_key = ? WHERE user_id = ?", (m_wrapped, m_uid))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        rewrapped_count = 1 + len(rewrapped_members)
 
         # Update cached fernet
         self._vault_fernets[vault_name] = new_vault_fernet
