@@ -1,4 +1,5 @@
 import click
+import ipaddress
 import webbrowser
 import os
 import json
@@ -17,7 +18,33 @@ WEB_LOG_PATH = os.path.join(WEB_STATE_DIR, "webui.log")
 WEB_DEFAULT_PORT = 58371
 
 
-def _run_server(host, port, no_browser):
+def _is_loopback_host(host: str) -> bool:
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip()).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_bind_host(host: str, i_know_this_is_exposed: bool) -> None:
+    if _is_loopback_host(host):
+        return
+    if not i_know_this_is_exposed:
+        raise click.ClickException(
+            f"Refusing to bind Web UI to non-loopback address '{host}'. "
+            "Pass --i-know-this-is-exposed to override (NOT recommended)."
+        )
+    click.echo(
+        f"⚠️  WARNING: Binding Web UI to non-loopback address '{host}' exposes your unlocked session over the network!",
+        err=True,
+    )
+
+
+def _run_server(host, port, no_browser, i_know_this_is_exposed=False):
+    _validate_bind_host(host, i_know_this_is_exposed)
+    os.environ["SINDUK_WEB_HOST"] = host
+    os.environ["SINDUK_WEB_PORT"] = str(port)
     app, socketio = create_app()
 
     os.environ["FLASK_ENV"] = "production"
@@ -127,11 +154,23 @@ def _save_state(pid, host, port, log_file):
     is_flag=True,
     help="Don't open browser automatically",
 )
+@click.option(
+    "--i-know-this-is-exposed",
+    is_flag=True,
+    default=False,
+    help="Allow binding to a non-loopback address (exposes unlocked Web UI over the network).",
+)
 @click.pass_context
-def web(ctx, host, port, no_browser):
+def web(ctx, host, port, no_browser, i_know_this_is_exposed):
     """Launch and manage the Web UI for sinduk."""
     if ctx.invoked_subcommand is None:
-        ctx.invoke(serve, host=host, port=port, no_browser=no_browser)
+        ctx.invoke(
+            serve,
+            host=host,
+            port=port,
+            no_browser=no_browser,
+            i_know_this_is_exposed=i_know_this_is_exposed,
+        )
 
 
 @web.command("serve")
@@ -151,10 +190,18 @@ def web(ctx, host, port, no_browser):
     is_flag=True,
     help="Don't open browser automatically",
 )
-def serve(host, port, no_browser):
+@click.option(
+    "--i-know-this-is-exposed",
+    is_flag=True,
+    default=False,
+    help="Allow binding to a non-loopback address (exposes unlocked Web UI over the network).",
+)
+def serve(host, port, no_browser, i_know_this_is_exposed=False):
     """Run Web UI in the current terminal (foreground)."""
     try:
-        _run_server(host, port, no_browser)
+        _run_server(host, port, no_browser, i_know_this_is_exposed=i_know_this_is_exposed)
+    except click.ClickException:
+        raise
     except Exception as e:
         logger.error(f"Failed to start web UI: {e}")
         click.echo(f"Error: {e}", err=True)
@@ -178,8 +225,15 @@ def serve(host, port, no_browser):
     is_flag=True,
     help="Don't open browser automatically",
 )
-def start(host, port, no_browser):
+@click.option(
+    "--i-know-this-is-exposed",
+    is_flag=True,
+    default=False,
+    help="Allow binding to a non-loopback address (exposes unlocked Web UI over the network).",
+)
+def start(host, port, no_browser, i_know_this_is_exposed=False):
     """Run Web UI in the background."""
+    _validate_bind_host(host, i_know_this_is_exposed)
     try:
         if os.path.exists(WEB_PID_PATH):
             with open(WEB_PID_PATH, "r") as f:
@@ -195,7 +249,8 @@ def start(host, port, no_browser):
         os.makedirs(WEB_STATE_DIR, exist_ok=True)
         log_file = WEB_LOG_PATH
         runner = (
-            "from sinduk.commands.web import _run_server; " f"_run_server({host!r}, {int(port)}, {bool(no_browser)})"
+            "from sinduk.commands.web import _run_server; "
+            f"_run_server({host!r}, {int(port)}, {bool(no_browser)}, {bool(i_know_this_is_exposed)})"
         )
         with open(log_file, "a") as lf:
             # Inputs are local CLI args and this runs under the same user account.

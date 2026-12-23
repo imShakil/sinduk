@@ -159,3 +159,24 @@ def test_run_server_no_browser(monkeypatch, capsys):
     web_cmd._run_server("127.0.0.1", 58371, True)
     out = capsys.readouterr().out
     assert "starting" in out.lower()
+
+
+def test_non_loopback_bind_refused_without_flag_and_warns_with_flag(monkeypatch, capsys):
+    import click
+    import pytest
+    from sinduk.commands import web as web_cmd
+
+    with pytest.raises(click.ClickException, match="non-loopback"):
+        web_cmd._run_server("0.0.0.0", 58371, True, i_know_this_is_exposed=False)
+
+    with pytest.raises(click.ClickException, match="non-loopback"):
+        web_cmd.start.callback(host="192.168.1.50", port=58371, no_browser=True, i_know_this_is_exposed=False)
+
+    class FakeSocket:
+        def run(self, app, host, port, debug, allow_unsafe_werkzeug):
+            assert host == "0.0.0.0"
+
+    monkeypatch.setattr(web_cmd, "create_app", lambda: (object(), FakeSocket()))
+    web_cmd._run_server("0.0.0.0", 58371, True, i_know_this_is_exposed=True)
+    err = capsys.readouterr().err
+    assert "warning" in err.lower()
