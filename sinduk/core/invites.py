@@ -58,7 +58,7 @@ def encode_invite_token(
         "invite_id": invite_id,
         "secret": secret,
         "fp": inviter_fingerprint,
-        "exp": int(exp),
+        "exp": exp,
     }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return INVITE_PREFIX + _b64u_encode(raw)

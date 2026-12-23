@@ -161,15 +161,19 @@ def create_vault(name, description):
 
 
 @team.command("list-vaults")
-def list_vaults():
+@click.option("--all", "include_all", is_flag=True, help="Show vaults from all sync servers.")
+def list_vaults(include_all: bool):
     """List all vaults you have access to."""
     identity = get_user_identity()
     if not identity:
         click.echo(NO_IDENTITY_MSG)
         return
 
+    from ..sync_client import resolve_server_params
+
+    active_server, _ = resolve_server_params()
     vm = VaultManager()
-    vaults = vm.list_vaults()
+    vaults = vm.list_vaults(server_url=active_server, include_all=include_all)
 
     if not vaults:
         click.echo("📭 No vaults found. Create one with 'sinduk team create-vault <name>'.")

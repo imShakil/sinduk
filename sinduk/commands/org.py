@@ -59,6 +59,29 @@ def org_bootstrap(name: str, db_path: str, label: str):
     click.echo(f"Bearer token (save securely, shown once): {res['token']}")
 
 
+@org.command("recover-owner")
+@click.option("--db", "db_path", default=_DEFAULT_SERVER_DB, show_default=True, help="Path to sync server SQLite DB.")
+@click.option("--label", default="recovered-owner", show_default=True, help="Bearer token label.")
+def org_recover_owner(db_path: str, label: str):
+    """Issue a new bearer token for the existing active org owner without losing org data."""
+    try:
+        from ..server import SyncServerDB
+        from ..server_v2 import SyncServerV2Store
+    except ImportError as exc:
+        raise click.ClickException("Server DB access requires [server] extra: pip install 'sinduk[server]'") from exc
+
+    db = SyncServerDB(db_path=db_path)
+    store = SyncServerV2Store(db)
+    try:
+        res = store.recover_owner_token(token_label=label)
+    except LookupError as e:
+        raise click.ClickException(str(e)) from e
+
+    p = res["principal"]
+    click.echo(f"Recovered token for org owner: {p['name']} ({p['id']})")
+    click.echo(f"New bearer token (save securely, shown once): {res['token']}")
+
+
 @org.command("add-principal")
 @click.option("--name", required=True, help="Principal display name.")
 @click.option("--kind", type=click.Choice(PRINCIPAL_KINDS), default="person", show_default=True)

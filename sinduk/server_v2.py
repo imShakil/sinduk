@@ -153,6 +153,9 @@ class SyncServerV2Store:
     def bootstrap_owner(self, name: str, token_label: str | None = None) -> dict:
         return self.meta.bootstrap_owner(name=name, token_label=token_label)
 
+    def recover_owner_token(self, token_label: str | None = None) -> dict:
+        return self.meta.recover_owner_token(token_label=token_label)
+
     def create_principal(
         self,
         kind: str,
