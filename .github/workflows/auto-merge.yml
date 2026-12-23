@@ -3,7 +3,6 @@ name: Auto Merge PR
 on:
   pull_request:
     types:
-      - labeled
       - synchronize
       - opened
       - reopened
@@ -13,10 +12,11 @@ permissions:
   contents: write
   pull-requests: write
   checks: read
+  statuses: read
 
 jobs:
   automerge:
-    if: github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'auto-merge')
+    if: github.event.pull_request.draft == false && github.event.pull_request.user.login == 'imShakil'
     runs-on: ubuntu-latest
     steps:
       - name: Wait for status checks
@@ -24,35 +24,49 @@ jobs:
         id: wait-for-checks
         with:
           script: |
-            const MAX_RETRIES = 10;
-            const INTERVAL_MS = 30000; // 30 seconds
+            const MAX_RETRIES = 15;
+            const INTERVAL_MS = 20000; // 20 seconds
 
             for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+              const ref = context.payload.pull_request.head.sha;
               const { data: checks } = await github.rest.checks.listForRef({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                ref: context.payload.pull_request.head.sha,
+                ref,
+              });
+              const { data: combined } = await github.rest.repos.getCombinedStatusForRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref,
               });
 
               const relevant = checks.check_runs.filter(
                 c => c.name !== context.job && c.name !== context.workflow
               );
-              const allDone = relevant.every(c => c.status === 'completed');
-              const allPassed = relevant.every(c => c.conclusion === 'success' || c.conclusion === 'skipped' || c.conclusion === 'neutral');
+              const checksDone = relevant.every(c => c.status === 'completed');
+              const checksPassed = relevant.every(
+                c => c.conclusion === 'success' || c.conclusion === 'skipped' || c.conclusion === 'neutral'
+              );
+              const statusesDone = combined.statuses.length === 0 || combined.state !== 'pending';
+              const statusesPassed = combined.statuses.length === 0 || combined.state === 'success';
 
-              console.log(`Attempt ${attempt}/${MAX_RETRIES} — checks done: ${allDone}, passed: ${allPassed}`);
+              console.log(
+                `Attempt ${attempt}/${MAX_RETRIES} — checks(done=${checksDone}, pass=${checksPassed}), statuses(done=${statusesDone}, pass=${statusesPassed})`
+              );
 
-              if (allDone && allPassed) {
-                console.log('All checks passed.');
+              if (checksDone && checksPassed && statusesDone && statusesPassed) {
+                console.log('All checks and statuses passed.');
                 return;
               }
 
-              if (allDone && !allPassed) {
-                const failed = relevant
+              if ((checksDone && !checksPassed) || (statusesDone && !statusesPassed)) {
+                const failedChecks = relevant
                   .filter(c => c.conclusion !== 'success' && c.conclusion !== 'skipped' && c.conclusion !== 'neutral')
-                  .map(c => `${c.name} (${c.conclusion})`)
-                  .join(', ');
-                core.setFailed(`Some checks failed: ${failed}`);
+                  .map(c => `${c.name} (${c.conclusion})`);
+                const failedStatuses = combined.statuses
+                  .filter(s => s.state !== 'success')
+                  .map(s => `${s.context} (${s.state})`);
+                core.setFailed(`Some checks failed: ${[...failedChecks, ...failedStatuses].join(', ')}`);
                 return;
               }
 
@@ -63,25 +77,7 @@ jobs:
 
             core.setFailed('Timed out waiting for status checks to complete.');
 
-      - name: Verify required label
-        uses: actions/github-script@v7.1.0
-        id: verify-label
-        with:
-          script: |
-            const REQUIRED_LABEL = 'auto-merge';
-
-            const labels = context.payload.pull_request.labels.map(l => l.name);
-            console.log('PR labels:', labels);
-
-            if (!labels.includes(REQUIRED_LABEL)) {
-              console.log(`Label "${REQUIRED_LABEL}" not present — skipping auto-merge.`);
-              core.setOutput('should_merge', 'false');
-            } else {
-              core.setOutput('should_merge', 'true');
-            }
-
       - name: Merge PR
-        if: steps.verify-label.outputs.should_merge == 'true'
         uses: actions/github-script@v7.1.0
         with:
           script: |
@@ -92,7 +88,7 @@ jobs:
             });
 
             if (pr.data.mergeable_state !== 'clean') {
-              core.setFailed(`PR is no longer mergeable (state: ${pr.data.mergeable_state}). Aborting.`);
+              core.setFailed(`PR is not mergeable (state: ${pr.data.mergeable_state}). Aborting.`);
               return;
             }
 
