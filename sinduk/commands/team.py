@@ -390,6 +390,18 @@ def delete_vault_cmd(name):
         click.echo(f"❌ {e}")
 
 
+def _resolve_team_relay(server_url: str | None, token: str | None) -> tuple[str, str]:
+    from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
+
+    res_url, res_token = resolve_server_params(server_url, token)
+    if not res_url or not res_token:
+        raise click.ClickException("Relay server URL and token are required.")
+    clean_url, err = _normalize_and_validate_server_url(res_url)
+    if err or not clean_url:
+        raise click.ClickException(err or "Invalid relay server URL.")
+    return clean_url, res_token
+
+
 @team.command("invite")
 @click.argument("vault_name")
 @click.option("--server", "server_url", default=None, help="Relay v2 server URL.")
@@ -402,16 +414,13 @@ def team_invite(vault_name: str, server_url: str | None, token: str | None, ttl_
     import urllib.parse
     import requests  # type: ignore
     from ..core.invites import encode_invite_token, generate_invite_secret
-    from ..sync_client import resolve_server_params
 
     identity = get_user_identity()
     if not identity:
         click.echo(NO_IDENTITY_MSG)
         return
 
-    res_url, res_token = resolve_server_params(server_url, token)
-    if not res_url or not res_token:
-        raise click.ClickException("Relay server URL and token are required.")
+    res_url, res_token = _resolve_team_relay(server_url, token)
 
     vm = VaultManager()
     vault_data = vm.get_vault(vault_name)
@@ -423,7 +432,7 @@ def team_invite(vault_name: str, server_url: str | None, token: str | None, ttl_
     raw_secret, secret_hash = generate_invite_secret()
     expires_at = int(time.time()) + max(1, ttl_hours) * 3600
 
-    resp = requests.post(
+    resp = requests.post(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
         f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/invites",
         json={"invite_id": invite_id, "secret_hash": secret_hash, "expires_at": expires_at},
         headers={"Authorization": f"Bearer {res_token}"},
@@ -490,17 +499,14 @@ def team_requests(vault_name: str, server_url: str | None, token: str | None):
     """List pending join requests for a vault on the Relay v2 server."""
     import urllib.parse
     import requests  # type: ignore
-    from ..sync_client import resolve_server_params
 
-    res_url, res_token = resolve_server_params(server_url, token)
-    if not res_url or not res_token:
-        raise click.ClickException("Relay server URL and token are required.")
+    res_url, res_token = _resolve_team_relay(server_url, token)
 
     vm = VaultManager()
     vault_data = vm.get_vault(vault_name)
     vault_id = (vault_data.get("vault_id") if vault_data else None) or vault_name
 
-    resp = requests.get(
+    resp = requests.get(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
         f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/join-requests",
         params={"status": "pending"},
         headers={"Authorization": f"Bearer {res_token}"},
@@ -533,11 +539,8 @@ def team_approve(vault_name: str, request_id: str, role: str, server_url: str | 
     import urllib.parse
     import requests  # type: ignore
     from ..core.identity import decode_sinduk_id
-    from ..sync_client import resolve_server_params
 
-    res_url, res_token = resolve_server_params(server_url, token)
-    if not res_url or not res_token:
-        raise click.ClickException("Relay server URL and token are required.")
+    res_url, res_token = _resolve_team_relay(server_url, token)
 
     store = SecretStore()
     fernet = store.require_fernet()
@@ -545,7 +548,7 @@ def team_approve(vault_name: str, request_id: str, role: str, server_url: str | 
     vault_data = vm.get_vault(vault_name)
     vault_id = (vault_data.get("vault_id") if vault_data else None) or vault_name
 
-    resp = requests.get(
+    resp = requests.get(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
         f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/join-requests",
         params={"status": "pending"},
         headers={"Authorization": f"Bearer {res_token}"},
@@ -564,7 +567,7 @@ def team_approve(vault_name: str, request_id: str, role: str, server_url: str | 
 
     v_q = urllib.parse.quote(vault_id, safe="")
     r_q = urllib.parse.quote(request_id, safe="")
-    res_resolve = requests.post(
+    res_resolve = requests.post(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
         f"{res_url}/api/v2/vaults/{v_q}/join-requests/{r_q}/resolve",
         json={"status": "approved"},
         headers={"Authorization": f"Bearer {res_token}"},
