@@ -216,3 +216,54 @@ def test_relay_admin_console_and_lifecycle_endpoints(tmp_path):
     comp_res = client.post(f"/api/v2/org/principals/{bob['id']}/offboard/complete", headers=headers)
     assert comp_res.status_code == 200
     assert comp_res.get_json()["offboarding"]["status"] == "completed"
+
+
+def test_org_recover_owner_cli_and_store(tmp_path):
+    """sinduk org recover-owner issues a new token for the active owner and fails if none exists."""
+    db_path = str(tmp_path / "server.db")
+    runner = CliRunner()
+
+    missing = runner.invoke(cli, ["org", "recover-owner", "--db", db_path])
+    assert missing.exit_code != 0
+    assert "No active org owner found" in missing.output
+
+    boot = runner.invoke(cli, ["org", "bootstrap", "--name", "Owner", "--db", db_path])
+    assert boot.exit_code == 0, boot.output
+
+    rec = runner.invoke(cli, ["org", "recover-owner", "--db", db_path, "--label", "backup-owner"])
+    assert rec.exit_code == 0, rec.output
+    assert "Recovered token for org owner: Owner" in rec.output
+    assert "sinduk_tok_" in rec.output
+
+    token_line = [ln for ln in rec.output.splitlines() if "sinduk_tok_" in ln][0]
+    new_token = token_line.split(": ", 1)[1].strip()
+
+    db = SyncServerDB(db_path=db_path)
+    app = create_sync_server_app(db=db)
+    client = app.test_client()
+    res = client.get("/api/v2/org/principals", headers={"Authorization": f"Bearer {new_token}"})
+    assert res.status_code == 200
+
+
+def test_v1_sync_project_env_path_routes(tmp_path):
+    """v1 sync push/status/pull routes support project/env vault names with slashes."""
+    db = SyncServerDB(db_path=str(tmp_path / "server.db"))
+    app = create_sync_server_app(db=db)
+    _, token = db.create_token("admin", role="admin")
+    headers = {"Authorization": f"Bearer {token}"}
+    client = app.test_client()
+
+    push_res = client.post(
+        "/api/v1/sync/push/myapp/prod",
+        headers=headers,
+        data=b"encrypted-bundle",
+    )
+    assert push_res.status_code == 200
+
+    status_res = client.get("/api/v1/sync/status/myapp/prod", headers=headers)
+    assert status_res.status_code == 200
+    assert status_res.get_json()["status"] == "found"
+
+    pull_res = client.get("/api/v1/sync/pull/myapp/prod", headers=headers)
+    assert pull_res.status_code == 200
+    assert pull_res.data == b"encrypted-bundle"
