@@ -794,6 +794,7 @@ def _register_vault_routes(app, store, vault_manager, require_auth):
     _register_vault_crud_routes(app, store, vault_manager, require_auth)
     _register_vault_secrets_routes(app, store, vault_manager, require_auth)
     _register_vault_members_routes(app, store, vault_manager, require_auth)
+    _register_vault_inbox_routes(app, store, vault_manager, require_auth)
     _register_vault_audit_routes(app, vault_manager, require_auth)
 
 
@@ -1111,6 +1112,56 @@ def _register_vault_crypto_routes(app, store, vault_manager, require_auth):
     _register_rotate_vault_key_route(app, store, vault_manager, require_auth)
     _register_create_vault_invite_route(app, store, vault_manager, require_auth)
     _register_accept_vault_invite_route(app, store, vault_manager, require_auth)
+
+
+def _register_vault_inbox_routes(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/inbox", methods=["GET"])
+    @require_auth
+    def list_vault_inbox(vault_name):
+        status = request.args.get("status", "pending")
+        try:
+            reqs = vault_manager.list_vault_requests(vault_name, status=status or None)
+            return jsonify({"requests": reqs})
+        except (ValueError, PermissionError) as e:
+            return jsonify({"error": str(e)}), 400
+
+    @app.route("/api/vaults/<path:vault_name>/inbox", methods=["POST"])
+    @require_auth
+    def create_vault_inbox_request(vault_name):
+        data = request.get_json(silent=True) or {}
+        try:
+            req = vault_manager.create_vault_request(
+                vault_name,
+                action=str(data.get("action", "")).strip(),
+                subject_user_id=str(data.get("subject_user_id", "")).strip(),
+                subject_name=str(data.get("subject_name", "")).strip(),
+                role=str(data.get("role", "viewer")).strip() or "viewer",
+                sinduk_id=str(data.get("sinduk_id", "")).strip(),
+                safety_code=str(data.get("safety_code", "")).strip(),
+                requested_by=str(data.get("requested_by", "org")).strip() or "org",
+            )
+            return jsonify({"request": req}), 201
+        except (ValueError, PermissionError) as e:
+            return jsonify({"error": str(e)}), 400
+
+    @app.route("/api/vaults/<path:vault_name>/inbox/<request_id>/approve", methods=["POST"])
+    @require_auth
+    def approve_vault_inbox_request(vault_name, request_id):
+        try:
+            fernet = store.require_fernet()
+            res = vault_manager.approve_vault_request(vault_name, request_id, fernet)
+            return jsonify({"request": res}), 200
+        except (ValueError, PermissionError, RuntimeError) as e:
+            return jsonify({"error": str(e)}), 400
+
+    @app.route("/api/vaults/<path:vault_name>/inbox/<request_id>/reject", methods=["POST"])
+    @require_auth
+    def reject_vault_inbox_request(vault_name, request_id):
+        try:
+            res = vault_manager.reject_vault_request(vault_name, request_id)
+            return jsonify({"request": res}), 200
+        except (ValueError, PermissionError) as e:
+            return jsonify({"error": str(e)}), 400
 
 
 def _register_vault_audit_log_route(app, vault_manager, require_auth):

@@ -270,14 +270,42 @@ class SyncServerV2Store:
     def list_all_vault_acl(self) -> list[dict]:
         return self.meta.list_all_vault_acl()
 
-    def offboard_principal(self, principal_id: str) -> dict:
-        return self.meta.offboard_principal(principal_id)
+    def offboard_principal(self, principal_id: str, vault_ids: list[str] | None = None) -> dict:
+        return self.meta.offboard_principal(principal_id, vault_ids=vault_ids)
 
     def complete_offboarding(self, principal_id: str) -> dict:
         return self.meta.complete_offboarding(principal_id)
 
     def list_offboarding(self) -> list[dict]:
         return self.meta.list_offboarding()
+
+    def create_vault_request(
+        self,
+        vault_id: str,
+        action: str,
+        subject_user_id: str,
+        subject_name: str,
+        requested_by: str,
+        role: str = "viewer",
+        sinduk_id: str = "",
+        safety_code: str = "",
+    ) -> dict:
+        return self.meta.create_vault_request(
+            vault_id=vault_id,
+            action=action,
+            subject_user_id=subject_user_id,
+            subject_name=subject_name,
+            requested_by=requested_by,
+            role=role,
+            sinduk_id=sinduk_id,
+            safety_code=safety_code,
+        )
+
+    def list_vault_requests(self, vault_id: str, status: str | None = None) -> list[dict]:
+        return self.meta.list_vault_requests(vault_id, status=status)
+
+    def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict:
+        return self.meta.resolve_vault_request(vault_id, request_id, status, resolved_by)
 
 
 def _extract_bearer_token() -> str:
@@ -739,10 +767,14 @@ def _handle_offboard_principal(store: SyncServerV2Store, principal_id: str):
     identity: AuthIdentity = g.v2_identity
     if not _can_manage_org_principals(identity):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
+    vault_ids = body.get("vault_ids")
     try:
-        res = store.offboard_principal(principal_id)
+        res = store.offboard_principal(principal_id, vault_ids=vault_ids)
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     store.log_audit(
         "offboard_start",
         "__org__",
@@ -751,6 +783,60 @@ def _handle_offboard_principal(store: SyncServerV2Store, principal_id: str):
         detail=principal_id,
     )
     return jsonify({"offboarding": res}), 200
+
+
+def _handle_create_vault_request(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
+    vault_id = str(body.get("vault_id", "")).strip()
+    action = str(body.get("action", "")).strip()
+    subject_user_id = str(body.get("subject_user_id", "")).strip()
+    subject_name = str(body.get("subject_name", "")).strip()
+    if not vault_id or not action or not subject_user_id or not subject_name:
+        return jsonify({"error": "vault_id, action, subject_user_id, and subject_name are required"}), 400
+    try:
+        req = store.create_vault_request(
+            vault_id=vault_id,
+            action=action,
+            subject_user_id=subject_user_id,
+            subject_name=subject_name,
+            requested_by=identity.principal_id or identity.token_label,
+            role=str(body.get("role", "viewer")).strip() or "viewer",
+            sinduk_id=str(body.get("sinduk_id", "")).strip(),
+            safety_code=str(body.get("safety_code", "")).strip(),
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    store.log_audit("vault_request_create", vault_id, identity.token_label, detail=f"{action}:{subject_user_id}")
+    return jsonify({"request": req}), 201
+
+
+def _handle_list_vault_requests(store: SyncServerV2Store, vault_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not (_can_read_org_metadata(identity) or _can_manage_vault_acl(store, vault_id, identity)):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    status = request.args.get("status")
+    return jsonify({"requests": store.list_vault_requests(vault_id, status=status)})
+
+
+def _handle_resolve_vault_request(store: SyncServerV2Store, vault_id: str, request_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_vault_acl(store, vault_id, identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
+    status = str(body.get("status", "approved")).strip()
+    try:
+        req = store.resolve_vault_request(
+            vault_id, request_id, status=status, resolved_by=identity.principal_id or identity.token_label
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit("vault_request_resolve", vault_id, identity.token_label, detail=f"{request_id}:{status}")
+    return jsonify({"request": req}), 200
 
 
 def _handle_complete_offboarding(store: SyncServerV2Store, principal_id: str):
@@ -826,6 +912,21 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @require_auth
     def complete_offboarding_route(principal_id: str):
         return _handle_complete_offboarding(store, principal_id)
+
+    @app.route("/api/v2/org/requests", methods=["POST"])
+    @require_auth
+    def create_vault_request_route():
+        return _handle_create_vault_request(store)
+
+    @app.route("/api/v2/vaults/<path:vault_id>/requests", methods=["GET"])
+    @require_auth
+    def list_vault_requests_route(vault_id: str):
+        return _handle_list_vault_requests(store, vault_id)
+
+    @app.route("/api/v2/vaults/<path:vault_id>/requests/<request_id>/resolve", methods=["POST"])
+    @require_auth
+    def resolve_vault_request_route(vault_id: str, request_id: str):
+        return _handle_resolve_vault_request(store, vault_id, request_id)
 
     @app.route("/admin", methods=["GET"])
     @app.route("/admin/", methods=["GET"])
