@@ -1927,6 +1927,7 @@ async function saveSyncSettings() {
   if (res?.success) {
     showToast('✅ Sync server settings saved!');
     await loadSyncSettings();
+    await loadVaults();
     setTimeout(closeSyncModal, 800);
   } else {
     showMsg('sync-settings-msg', 'error', res?.error || 'Failed to save settings.');

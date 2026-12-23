@@ -803,7 +803,11 @@ def _register_list_vaults_route(app, vault_manager, require_auth):
     @require_auth
     def list_vaults():
         try:
-            vaults = vault_manager.list_vaults()
+            from ..sync_client import resolve_server_params
+
+            active_server, _ = resolve_server_params()
+            include_all = request.args.get("all") == "1"
+            vaults = vault_manager.list_vaults(server_url=active_server, include_all=include_all)
             return jsonify({"vaults": vaults})
         except Exception as e:
             logger.error(f"Error listing vaults: {e}")
