@@ -16,23 +16,9 @@ permissions:
 
 jobs:
   automerge:
-    if: github.event.pull_request.draft == false
+    if: github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'auto-merge')
     runs-on: ubuntu-latest
     steps:
-      - name: Check PR status
-        uses: actions/github-script@v7.1.0
-        id: checks
-        with:
-          script: |
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.payload.pull_request.number
-            });
-            if (pr.data.mergeable_state !== 'clean') {
-              core.setFailed('PR not mergeable');
-            }
-
       - name: Wait for status checks
         uses: actions/github-script@v7.1.0
         id: wait-for-checks
@@ -48,7 +34,9 @@ jobs:
                 ref: context.payload.pull_request.head.sha,
               });
 
-              const relevant = checks.check_runs.filter(c => c.name !== context.workflow);
+              const relevant = checks.check_runs.filter(
+                c => c.name !== context.job && c.name !== context.workflow
+              );
               const allDone = relevant.every(c => c.status === 'completed');
               const allPassed = relevant.every(c => c.conclusion === 'success' || c.conclusion === 'skipped' || c.conclusion === 'neutral');
 
