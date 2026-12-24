@@ -3,10 +3,12 @@ Tests for Web UI vault and team API endpoints (Phase 3).
 """
 
 import os
+import re
 import pytest
 from flask import Flask
 from cryptography.fernet import Fernet
 
+import sinduk.vault as vault_mod
 import sinduk.web.app as web_app
 from sinduk.core.identity import generate_device_identity
 from sinduk.vault import VaultManager, set_user_identity
@@ -245,3 +247,84 @@ class TestVaultWebApi:
         res_st = client.get("/api/vaults/sync-web-vault/sync/status", base_url=self.BASE_URL)
         assert res_st.status_code == 200
         assert "local" in res_st.get_json()
+
+    def test_sync_reports_why_it_failed_and_syncs_both_ways(self, app_client, master_fernet, monkeypatch, tmp_path):
+        from sinduk import sync_client
+        from sinduk.core.transport import FolderTransport
+
+        client, vm, store = app_client
+        vm.create_vault("both", master_fernet=master_fernet)
+
+        def sync():
+            return client.post("/api/vaults/both/sync", headers=self.HEADERS, base_url=self.BASE_URL)
+
+        res = sync()
+        assert res.status_code == 400 and res.get_json()["reason"] == "no_config"
+        assert "No sync server" in res.get_json()["error"]
+
+        shared = FolderTransport(str(tmp_path / "relay"))
+        monkeypatch.setattr(sync_client, "resolve_server_params", lambda *a, **k: ("http://relay.test", "tok"))
+        monkeypatch.setattr(sync_client, "RelayTransport", lambda *a, **k: shared)
+        pull = client.post("/api/vaults/both/sync/pull", headers=self.HEADERS, base_url=self.BASE_URL).get_json()
+        assert pull["reason"] == "not_found" and "isn't on the sync server yet" in pull["error"]
+
+        assert sync().get_json()["result"] == {"pulled": False, "pushed": True}
+        assert sync().get_json()["result"] == {"pulled": False, "pushed": False}
+
+        # A viewer pulls but never tries to push
+        monkeypatch.setattr(VaultManager, "can_write", lambda *a: False)
+        monkeypatch.setattr(sync_client, "auto_push_vault", lambda *a: pytest.fail("viewer must not push"))
+        assert sync().get_json()["success"] is True
+
+    def test_identity_is_created_once_and_exposes_only_public_fields(self, app_client):
+        client, _, _ = app_client
+        os.remove(vault_mod.USER_IDENTITY_PATH)
+        kwargs = {"headers": self.HEADERS, "base_url": self.BASE_URL}
+        assert client.get("/api/identity", base_url=self.BASE_URL).get_json()["sinduk_id"] == ""
+        blocked = client.post("/api/vaults", json={"name": "x"}, **kwargs)
+        assert blocked.status_code == 400 and blocked.get_json()["reason"] == "no_identity"
+
+        assert client.post("/api/identity", json={"user_name": " "}, **kwargs).status_code == 400
+        created = client.post("/api/identity", json={"user_name": "Dana"}, **kwargs)
+        assert created.status_code == 201
+        assert set(created.get_json()) == {"user_id", "user_name", "sinduk_id", "safety_code"}
+        assert created.get_json()["sinduk_id"].startswith("sinduk_id_")
+        assert client.post("/api/identity", json={"user_name": "Eve"}, **kwargs).status_code == 409
+
+
+STATIC = os.path.join(os.path.dirname(web_app.__file__), "static")
+TEMPLATES = os.path.join(os.path.dirname(web_app.__file__), "templates")
+
+
+def test_pages_allow_only_their_own_scripts(tmp_path):
+    from sinduk.server import SyncServerDB, create_sync_server_app
+
+    app, _ = web_app.create_app()
+    relay = create_sync_server_app(SyncServerDB(str(tmp_path / "relay.db"))).test_client()
+    for res in (app.test_client().get("/", base_url="http://127.0.0.1:58371"), relay.get("/admin")):
+        assert res.status_code == 200
+        policy = res.headers["Content-Security-Policy"]
+        assert "script-src 'self';" in policy and "default-src 'none'" in policy
+
+
+def test_markup_has_no_inline_scripts_or_outside_resources():
+    """Both would be blocked by the policy, so the feature would silently break."""
+    names = [os.path.join(TEMPLATES, n) for n in os.listdir(TEMPLATES)]
+    names += [os.path.join(STATIC, n) for n in os.listdir(STATIC) if n.endswith((".js", ".css"))]
+    for name in names:
+        with open(name, encoding="utf-8") as f:
+            text = f.read()
+        assert not re.search(r"""\son(click|change|input|keydown|submit|load|error)=["']""", text), name
+        assert not re.search(r"<script(?![^>]*\ssrc=)", text), name
+        assert not re.search(r"""(src|href)=["']https?://|@import|url\(["']?https?://""", text), name
+
+
+def test_relay_serves_only_the_admin_console_assets(tmp_path):
+    from sinduk.server import SyncServerDB, create_sync_server_app
+    from sinduk.server_console import ADMIN_ASSETS
+
+    client = create_sync_server_app(SyncServerDB(str(tmp_path / "relay.db"))).test_client()
+    for name in ADMIN_ASSETS:
+        assert client.get(f"/admin/assets/{name}").status_code == 200, name
+    for name in ("app.js", "../templates/index.html", "../../store.py"):
+        assert client.get(f"/admin/assets/{name}").status_code == 404

@@ -6,10 +6,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sinduk — Secrets Manager</title>
   <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}" />
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-  <style>
-    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&display=swap');
-  </style>
+  <link rel="stylesheet" href="{{ url_for('static', filename='ui.css') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 
 <body>
@@ -27,10 +25,10 @@
       </div>
       <div class="field"><label for="setup-pw2">Confirm password</label>
         <input type="password" id="setup-pw2" placeholder="Repeat your password"
-          onkeydown="if(event.key==='Enter')doSetup()" />
+          data-enter="doSetup()" />
       </div>
       <div class="auth-actions">
-        <button class="btn btn-primary btn-block" onclick="doSetup()">Get Started →</button>
+        <button class="btn btn-primary btn-block" data-click="doSetup()">Get Started →</button>
       </div>
       <div id="setup-error" class="alert alert-error hidden"></div>
     </div>
@@ -46,10 +44,10 @@
       </div>
       <div class="field"><label for="login-pw">Master password</label>
         <input type="password" id="login-pw" placeholder="Master password"
-          onkeydown="if(event.key==='Enter')doLogin()" />
+          data-enter="doLogin()" />
       </div>
       <div class="auth-actions">
-        <button class="btn btn-primary btn-block" onclick="doLogin()">Unlock →</button>
+        <button class="btn btn-primary btn-block" data-click="doLogin()">Unlock →</button>
       </div>
       <div id="login-error" class="alert alert-error hidden"></div>
     </div>
@@ -62,7 +60,7 @@
       <div class="topbar-actions">
         <span class="topbar-count" id="total-count"></span>
         <!-- Theme pill toggle -->
-        <button id="theme-toggle-btn" class="theme-toggle-pill" onclick="toggleTheme()" title="Toggle theme" aria-label="Toggle theme">
+        <button id="theme-toggle-btn" class="theme-toggle-pill" data-click="toggleTheme()" title="Toggle theme" aria-label="Toggle theme">
           <span class="theme-pill-track">
             <span class="theme-pill-thumb">
               <!-- Sun icon -->
@@ -76,15 +74,16 @@
           </span>
         </button>
 
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" onclick="openEnvModal()" title="Import .env file">📥 .env</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" onclick="openBackupModal()">☁️ Backup</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" onclick="openSyncModal()" title="Configure sync server">🔄 Sync</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" onclick="openSSHModal()">⌨️ SSH</button>
-        <button class="btn btn-primary btn-sm" onclick="openAddModal()">+ Add</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" onclick="doLogout()">Sign out</button>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openEnvModal()" title="Import .env file">📥 .env</button>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openBackupModal()">☁️ Backup</button>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSyncModal()" title="Configure sync server">🔄 Sync</button>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSSHModal()">⌨️ SSH</button>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openIdentityModal()" title="Your Sinduk ID, for joining team vaults">👤 My ID</button>
+        <button class="btn btn-primary btn-sm" data-click="openAddModal()">+ Add</button>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="doLogout()">Sign out</button>
 
         <!-- Mobile hamburger -->
-        <button class="btn btn-ghost btn-sm mobile-menu-btn" id="mobile-menu-btn" onclick="toggleMobileMenu()" aria-label="Menu">
+        <button class="btn btn-ghost btn-sm mobile-menu-btn" id="mobile-menu-btn" data-click="toggleMobileMenu()" aria-label="Menu">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
       </div>
@@ -96,29 +95,29 @@
         <div class="sidebar-vault-box">
           <label for="vault-select" class="sidebar-section-title">Vault</label>
           <div class="vault-select-row">
-            <select id="vault-select" class="vault-select" aria-label="Select Vault" onchange="onVaultChange(this.value)">
+            <select id="vault-select" class="vault-select" aria-label="Select Vault" data-change="onVaultChange(this.value)">
               <option value="">🔒 Personal Store</option>
             </select>
-            <button class="btn btn-ghost btn-sm" onclick="openNewVaultModal()" title="Create new team vault">+</button>
+            <button class="btn btn-ghost btn-sm" data-click="openNewVaultModal()" title="Create new team vault">+</button>
           </div>
           <div id="vault-badge-row" class="vault-badge-row hidden">
             <span id="vault-role-badge" class="badge badge-vault">Admin</span>
-            <button class="btn btn-ghost btn-xs" onclick="triggerVaultSync()" title="Sync Vault with Server">🔄 Sync</button>
-            <button class="btn btn-ghost btn-xs" onclick="openTeamModal()" title="Manage Team Members">👥 Team</button>
-            <button class="btn btn-ghost btn-xs" onclick="openAuditModal()" title="View Audit Log">📋 Log</button>
+            <button class="btn btn-ghost btn-xs" data-click="triggerVaultSync()" title="Sync Vault with Server">🔄 Sync</button>
+            <button class="btn btn-ghost btn-xs" data-click="openTeamModal()" title="Manage Team Members">👥 Team</button>
+            <button class="btn btn-ghost btn-xs" data-click="openAuditModal()" title="View Audit Log">📋 Log</button>
           </div>
         </div>
 
         <div>
           <div class="sidebar-section-title">Filter</div>
           <div class="filter-list">
-            <button class="filter-item active" onclick="setFilter('all',this)">All <span class="filter-count"
+            <button class="filter-item active" data-click="setFilter('all',this)">All <span class="filter-count"
                 id="cnt-all">0</span></button>
-            <button class="filter-item" onclick="setFilter('password',this)">🔑 Password <span class="filter-count"
+            <button class="filter-item" data-click="setFilter('password',this)">🔑 Password <span class="filter-count"
                 id="cnt-password">0</span></button>
-            <button class="filter-item" onclick="setFilter('token',this)">🪙 Token <span class="filter-count"
+            <button class="filter-item" data-click="setFilter('token',this)">🪙 Token <span class="filter-count"
                 id="cnt-token">0</span></button>
-            <button class="filter-item" onclick="setFilter('ssh',this)">🖥️ SSH <span class="filter-count"
+            <button class="filter-item" data-click="setFilter('ssh',this)">🖥️ SSH <span class="filter-count"
                 id="cnt-ssh">0</span></button>
           </div>
         </div>
@@ -126,7 +125,7 @@
           <label for="search-input" class="sidebar-section-title">Search <kbd class="kbd">⌘K</kbd></label>
           <div class="search-wrap">
             <span class="search-icon">🔍</span>
-            <input type="text" id="search-input" aria-label="Search secrets by label" placeholder="Search labels…" oninput="doSearch(this.value)" />
+            <input type="text" id="search-input" aria-label="Search secrets by label" placeholder="Search labels…" data-input="doSearch(this.value)" />
           </div>
         </div>
         <div class="sidebar-shortcuts">
@@ -139,16 +138,16 @@
       <main class="main">
         <div id="explorer-toolbar" class="explorer-toolbar">
           <div class="explorer-breadcrumb">
-            <button type="button" class="btn btn-ghost btn-sm" onclick="showVaultFolders()">📁 All Vaults</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-click="showVaultFolders()">📁 All Vaults</button>
             <span id="breadcrumb-sep" class="hidden">/</span>
             <span id="breadcrumb-current" class="breadcrumb-current hidden"></span>
           </div>
           <div id="explorer-actions" class="explorer-actions hidden">
             <div class="view-toggle" role="group" aria-label="Secrets view mode">
-              <button type="button" id="view-grid-btn" class="btn btn-ghost btn-sm active" onclick="setViewMode('grid')">⊞ Grid</button>
-              <button type="button" id="view-list-btn" class="btn btn-ghost btn-sm" onclick="setViewMode('list')">☰ List</button>
+              <button type="button" id="view-grid-btn" class="btn btn-ghost btn-sm active" data-click="setViewMode('grid')">⊞ Grid</button>
+              <button type="button" id="view-list-btn" class="btn btn-ghost btn-sm" data-click="setViewMode('list')">☰ List</button>
             </div>
-            <button type="button" id="open-inbox-btn" class="btn btn-ghost btn-sm hidden" onclick="openTeamModal()">
+            <button type="button" id="open-inbox-btn" class="btn btn-ghost btn-sm hidden" data-click="openTeamModal()">
               📥 Inbox <span id="inbox-count-badge" class="badge badge-vault hidden">0</span>
             </button>
           </div>
@@ -164,7 +163,7 @@
     <div class="modal">
       <div class="modal-header">
         <h3 id="edit-title">Add Secret</h3>
-        <button class="modal-close" onclick="closeEditModal()">✕</button>
+        <button class="modal-close" data-click="closeEditModal()">✕</button>
       </div>
       <div class="modal-body">
         <div class="field">
@@ -174,24 +173,24 @@
         <div class="field">
           <label for="edit-type">Type</label>
           <div class="type-selector" id="type-selector">
-            <button type="button" class="type-btn active" data-type="password" onclick="selectType('password', this)">
+            <button type="button" class="type-btn active" data-type="password" data-click="selectType('password', this)">
               <span class="type-icon">🔑</span>
               <span class="type-name">Password</span>
               <span class="type-desc">username + password</span>
             </button>
-            <button type="button" class="type-btn" data-type="token" onclick="selectType('token', this)">
+            <button type="button" class="type-btn" data-type="token" data-click="selectType('token', this)">
               <span class="type-icon">🪙</span>
               <span class="type-name">Token</span>
               <span class="type-desc">API key / token</span>
             </button>
-            <button type="button" class="type-btn" data-type="ssh" onclick="selectType('ssh', this)">
+            <button type="button" class="type-btn" data-type="ssh" data-click="selectType('ssh', this)">
               <span class="type-icon">🖥️</span>
               <span class="type-name">SSH</span>
               <span class="type-desc">server connection</span>
             </button>
           </div>
           <!-- Hidden select kept for backward compat with saveSecret() -->
-          <select id="edit-type" class="hidden" onchange="onEditTypeChange()">
+          <select id="edit-type" class="hidden" data-change="onEditTypeChange()">
             <option value="password">Password</option>
             <option value="token">Token</option>
             <option value="ssh">SSH</option>
@@ -204,8 +203,8 @@
         <div id="edit-error" class="alert alert-error hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" onclick="closeEditModal()">Cancel</button>
-        <button class="btn btn-primary" onclick="saveSecret()">Save Secret</button>
+        <button class="btn btn-ghost" data-click="closeEditModal()">Cancel</button>
+        <button class="btn btn-primary" data-click="saveSecret()">Save Secret</button>
       </div>
     </div>
   </div>
@@ -215,7 +214,7 @@
     <div class="modal">
       <div class="modal-header">
         <h3 id="view-title-text">Secret details</h3>
-        <button class="modal-close" onclick="closeViewModal()">✕</button>
+        <button class="modal-close" data-click="closeViewModal()">✕</button>
       </div>
       <div class="modal-body">
         <div class="view-row">
@@ -232,12 +231,12 @@
           <div class="reveal-text masked" id="reveal-text">••••••••••••••••</div>
         </div>
         <div class="reveal-btns-row">
-          <button class="btn btn-ghost btn-sm" id="reveal-toggle-btn" onclick="toggleReveal()">👁 Show</button>
-          <button class="btn btn-ghost btn-sm" onclick="copySecret()" id="copy-secret-btn" title="Copy password / token / command">📋 Copy</button>
-          <button class="btn btn-ghost btn-sm" onclick="copyUsername()" id="copy-username-btn" title="Copy username">👤 Username</button>
-          <button class="btn btn-ghost btn-sm" onclick="copyDomain()" id="copy-domain-btn" title="Copy domain or login URL" style="display:none">🌐 Domain</button>
-          <button class="btn btn-ghost btn-sm" onclick="copyTokenId()" id="copy-token-id-btn" title="Copy Key ID / Client ID" style="display:none">🏷️ Key ID</button>
-          <button class="btn btn-ghost btn-sm" onclick="copyFullSecret()" id="copy-full-btn" title="Copy full value">📄 Full</button>
+          <button class="btn btn-ghost btn-sm" id="reveal-toggle-btn" data-click="toggleReveal()">👁 Show</button>
+          <button class="btn btn-ghost btn-sm" data-click="copySecret()" id="copy-secret-btn" title="Copy password / token / command">📋 Copy</button>
+          <button class="btn btn-ghost btn-sm" data-click="copyUsername()" id="copy-username-btn" title="Copy username">👤 Username</button>
+          <button class="btn btn-ghost btn-sm" data-click="copyDomain()" id="copy-domain-btn" title="Copy domain or login URL" style="display:none">🌐 Domain</button>
+          <button class="btn btn-ghost btn-sm" data-click="copyTokenId()" id="copy-token-id-btn" title="Copy Key ID / Client ID" style="display:none">🏷️ Key ID</button>
+          <button class="btn btn-ghost btn-sm" data-click="copyFullSecret()" id="copy-full-btn" title="Copy full value">📄 Full</button>
         </div>
 
         <div class="view-row" id="view-created-by-row" style="margin-top:.75rem">
@@ -255,11 +254,11 @@
         <div id="view-msg" class="alert hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-danger btn-sm" onclick="deleteSecret()">🗑 Delete</button>
-        <button id="view-ssh-btn" class="btn btn-ghost btn-sm" onclick="openSSHFromView()" style="display:none">⌨️
+        <button class="btn btn-danger btn-sm" data-click="deleteSecret()">🗑 Delete</button>
+        <button id="view-ssh-btn" class="btn btn-ghost btn-sm" data-click="openSSHFromView()" style="display:none">⌨️
           Connect</button>
-        <button class="btn btn-ghost" onclick="closeViewModal()">Close</button>
-        <button class="btn btn-primary" onclick="openEditFromView()">✏️ Edit</button>
+        <button class="btn btn-ghost" data-click="closeViewModal()">Close</button>
+        <button class="btn btn-primary" data-click="openEditFromView()">✏️ Edit</button>
       </div>
     </div>
   </div>
@@ -274,13 +273,13 @@
 
           <!-- Font size + copy controls (shown once connected) -->
           <div id="ssh-font-controls" class="ssh-font-controls hidden">
-            <button class="ssh-ctrl-btn" onclick="adjustTerminalFont(-1)" title="Decrease font size" aria-label="Decrease font size">A−</button>
-            <button class="ssh-ctrl-btn" onclick="adjustTerminalFont(1)" title="Increase font size" aria-label="Increase font size">A+</button>
-            <button class="ssh-ctrl-btn" onclick="copySSHOutput()" title="Copy terminal output" aria-label="Copy terminal output">⎘</button>
+            <button class="ssh-ctrl-btn" data-click="adjustTerminalFont(-1)" title="Decrease font size" aria-label="Decrease font size">A−</button>
+            <button class="ssh-ctrl-btn" data-click="adjustTerminalFont(1)" title="Increase font size" aria-label="Increase font size">A+</button>
+            <button class="ssh-ctrl-btn" data-click="copySSHOutput()" title="Copy terminal output" aria-label="Copy terminal output">⎘</button>
           </div>
 
           <!-- Fullscreen toggle -->
-          <button id="ssh-fullscreen-btn" class="ssh-ctrl-btn ssh-fullscreen-btn" onclick="toggleSSHFullscreen()" title="Fullscreen (F11)" aria-label="Toggle fullscreen">
+          <button id="ssh-fullscreen-btn" class="ssh-ctrl-btn ssh-fullscreen-btn" data-click="toggleSSHFullscreen()" title="Fullscreen (F11)" aria-label="Toggle fullscreen">
             <svg id="ssh-fs-icon-expand" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
               <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
@@ -291,14 +290,14 @@
             </svg>
           </button>
 
-          <button class="modal-close" onclick="closeSSHModal()">✕</button>
+          <button class="modal-close" data-click="closeSSHModal()">✕</button>
         </div>
       </div>
       <div class="modal-body">
         <div id="ssh-connect-area">
           <div class="tabs">
-            <button class="tab-btn active" onclick="switchTab('ssh','manual',this)">Manual</button>
-            <button class="tab-btn" onclick="switchTab('ssh','stored',this)">Stored Servers</button>
+            <button class="tab-btn active" data-click="switchTab('ssh','manual',this)">Manual</button>
+            <button class="tab-btn" data-click="switchTab('ssh','stored',this)">Stored Servers</button>
           </div>
 
           <div id="ssh-panel-manual" class="tab-panel active">
@@ -310,7 +309,7 @@
               <div class="field"><label for="ssh-user">Username</label><input type="text" id="ssh-user"
                   placeholder="root" /></div>
               <div class="field"><label for="ssh-auth">Auth type</label>
-                <select id="ssh-auth" onchange="toggleSSHAuth()">
+                <select id="ssh-auth" data-change="toggleSSHAuth()">
                   <option value="password">Password</option>
                   <option value="key">SSH Key</option>
                 </select>
@@ -320,7 +319,7 @@
               <label for="ssh-password">Password</label>
               <div class="pw-input-wrap">
                 <input type="password" id="ssh-password" />
-                <button type="button" class="pw-toggle" onclick="togglePwVisibility('ssh-password', this)">👁</button>
+                <button type="button" class="pw-toggle" data-click="togglePwVisibility('ssh-password', this)">👁</button>
               </div>
             </div>
             <div id="ssh-key-fields" class="hidden">
@@ -333,7 +332,7 @@
                 <textarea id="ssh-key-paste" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
               </div>
             </div>
-            <button class="btn btn-primary btn-block" onclick="sshConnect('manual')">Connect →</button>
+            <button class="btn btn-primary btn-block" data-click="sshConnect('manual')">Connect →</button>
             <div id="ssh-manual-error" class="alert alert-error hidden"></div>
           </div>
 
@@ -346,7 +345,7 @@
                 <option value="">— Choose —</option>
               </select>
             </div>
-            <button class="btn btn-primary btn-block" onclick="sshConnect('stored')">Connect →</button>
+            <button class="btn btn-primary btn-block" data-click="sshConnect('stored')">Connect →</button>
             <div id="ssh-stored-error" class="alert alert-error hidden"></div>
           </div>
         </div>
@@ -359,14 +358,14 @@
               <span class="terminal-dot yellow"></span>
               <span class="terminal-dot green"></span>
               <span class="terminal-title" id="ssh-terminal-title">SSH Session</span>
-              <button class="terminal-clear-btn" onclick="clearSSHOutput()" title="Clear output">⌫ Clear</button>
+              <button class="terminal-clear-btn" data-click="clearSSHOutput()" title="Clear output">⌫ Clear</button>
             </div>
             <div id="ssh-output" class="ssh-output"></div>
             <div class="ssh-input-row">
               <span class="ssh-prompt">$&nbsp;</span>
               <input type="text" class="ssh-cmd" id="ssh-cmd" aria-label="SSH Command Input" placeholder="type command and press Enter…" disabled
-                onkeydown="sshKey(event)" autocomplete="off" spellcheck="false" />
-              <button class="btn btn-danger btn-sm ssh-disconnect-btn" onclick="sshDisconnect()">Disconnect</button>
+                data-keydown="sshKey(event)" autocomplete="off" spellcheck="false" />
+              <button class="btn btn-danger btn-sm ssh-disconnect-btn" data-click="sshDisconnect()">Disconnect</button>
             </div>
           </div>
         </div>
@@ -379,29 +378,26 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3>📥 Import from .env File</h3>
-        <button class="modal-close" onclick="closeEnvModal()">✕</button>
+        <button class="modal-close" data-click="closeEnvModal()">✕</button>
       </div>
       <div class="modal-body">
         <p class="help-text" style="margin-bottom:1rem">
           Each <code class="inline-code">KEY=VALUE</code> line will be imported as a <strong>token</strong> secret.
           Comments (<code class="inline-code">#</code>) are ignored.
         </p>
-        <button type="button" class="upload-zone" id="env-upload-zone"
-          ondragover="event.preventDefault();this.classList.add('drag-over')"
-          ondragleave="this.classList.remove('drag-over')"
-          ondrop="event.preventDefault();this.classList.remove('drag-over');S.envFile=event.dataTransfer.files[0];const r=new FileReader();r.onload=e=>previewEnvFile(e.target.result);r.readAsText(S.envFile)">
+        <button type="button" class="upload-zone" id="env-upload-zone">
           <p>📂 Click or drag &amp; drop a <code class="inline-code">.env</code> file</p>
         </button>
         <label for="env-file-input" class="hidden">Choose .env File</label>
         <input type="file" id="env-file-input" aria-label="Choose .env file" accept=".env,text/plain" class="hidden"
-          onchange="onEnvFileSelected(this)" />
+          data-change="onEnvFileSelected(this)" />
 
         <div id="env-preview" class="env-preview"></div>
         <div id="env-msg" class="alert hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" onclick="closeEnvModal()">Cancel</button>
-        <button id="env-import-btn" class="btn btn-primary hidden" onclick="doEnvImport()">Import Selected</button>
+        <button class="btn btn-ghost" data-click="closeEnvModal()">Cancel</button>
+        <button id="env-import-btn" class="btn btn-primary hidden" data-click="doEnvImport()">Import Selected</button>
       </div>
     </div>
   </div>
@@ -411,12 +407,12 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3>☁️ Encrypted Backup</h3>
-        <button class="modal-close" onclick="closeBackupModal()">✕</button>
+        <button class="modal-close" data-click="closeBackupModal()">✕</button>
       </div>
       <div class="modal-body">
         <div class="tabs">
-          <button class="tab-btn active" onclick="switchTab('backup','export',this)">Export</button>
-          <button class="tab-btn" onclick="switchTab('backup','import',this)">Import</button>
+          <button class="tab-btn active" data-click="switchTab('backup','export',this)">Export</button>
+          <button class="tab-btn" data-click="switchTab('backup','import',this)">Import</button>
         </div>
         <div id="backup-panel-export" class="tab-panel active">
           <div class="backup-box">
@@ -429,7 +425,7 @@
             <div class="field"><label for="backup-export-pw2">Confirm backup password</label>
               <input type="password" id="backup-export-pw2" placeholder="Repeat backup password" />
             </div>
-            <button class="btn btn-primary" onclick="doBackupExport()">⬇️ Download Backup</button>
+            <button class="btn btn-primary" data-click="doBackupExport()">⬇️ Download Backup</button>
           </div>
           <div id="backup-export-msg" class="alert hidden"></div>
         </div>
@@ -438,13 +434,11 @@
             <h4>Import from backup file</h4>
             <p>Restore secrets from a <code class="inline-code">.sinduk</code> or <code class="inline-code">.pacli</code> backup. Existing secrets are skipped by
               default.</p>
-            <button type="button" class="upload-zone" id="upload-zone"
-              ondragover="event.preventDefault();this.classList.add('drag-over')"
-              ondragleave="this.classList.remove('drag-over')" ondrop="handleFileDrop(event)">
+            <button type="button" class="upload-zone" id="upload-zone">
               <p id="upload-zone-label">📂 Click to choose a .sinduk / .pacli file, or drag & drop</p>
             </button>
             <label for="backup-file-input" class="hidden">Choose Backup File</label>
-            <input type="file" id="backup-file-input" aria-label="Choose backup file" accept=".sinduk,.pacli" class="hidden" onchange="onFileSelected(this)" />
+            <input type="file" id="backup-file-input" aria-label="Choose backup file" accept=".sinduk,.pacli" class="hidden" data-change="onFileSelected(this)" />
             <div class="field"><label for="backup-import-pw">Backup password</label>
               <input type="password" id="backup-import-pw" placeholder="Password used when backup was created" />
             </div>
@@ -452,7 +446,7 @@
               <input type="checkbox" id="import-overwrite" style="width:auto;margin:0" />
               <span style="font-size:.875rem">Overwrite existing secrets</span>
             </label>
-            <button class="btn btn-primary" onclick="doBackupImport()">⬆️ Import Secrets</button>
+            <button class="btn btn-primary" data-click="doBackupImport()">⬆️ Import Secrets</button>
           </div>
           <div id="backup-import-msg" class="alert hidden"></div>
         </div>
@@ -465,7 +459,7 @@
     <div class="modal">
       <div class="modal-header">
         <h3>Create Team Vault</h3>
-        <button class="modal-close" onclick="closeNewVaultModal()">✕</button>
+        <button class="modal-close" data-click="closeNewVaultModal()">✕</button>
       </div>
       <div class="modal-body">
         <div class="field">
@@ -480,8 +474,8 @@
         <div id="new-vault-error" class="alert alert-error hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" onclick="closeNewVaultModal()">Cancel</button>
-        <button class="btn btn-primary" onclick="doCreateVault()">Create Vault</button>
+        <button class="btn btn-ghost" data-click="closeNewVaultModal()">Cancel</button>
+        <button class="btn btn-primary" data-click="doCreateVault()">Create Vault</button>
       </div>
     </div>
   </div>
@@ -491,7 +485,7 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3 id="team-modal-title">👥 Team Members</h3>
-        <button class="modal-close" onclick="closeTeamModal()">✕</button>
+        <button class="modal-close" data-click="closeTeamModal()">✕</button>
       </div>
       <div class="modal-body">
         <div class="team-identity-banner" id="team-identity-banner">
@@ -501,7 +495,7 @@
 
         <div class="team-members-header">
           <h4>Members</h4>
-          <button id="add-member-toggle-btn" class="btn btn-primary btn-sm" onclick="toggleAddMemberForm()">+ Add Member</button>
+          <button id="add-member-toggle-btn" class="btn btn-primary btn-sm" data-click="toggleAddMemberForm()">+ Add Member</button>
         </div>
 
         <!-- Add member form -->
@@ -526,8 +520,8 @@
             </select>
           </div>
           <div style="display:flex;gap:.5rem;justify-content:flex-end">
-            <button class="btn btn-ghost btn-sm" onclick="toggleAddMemberForm()">Cancel</button>
-            <button class="btn btn-primary btn-sm" onclick="doAddMember()">Add Member</button>
+            <button class="btn btn-ghost btn-sm" data-click="toggleAddMemberForm()">Cancel</button>
+            <button class="btn btn-primary btn-sm" data-click="doAddMember()">Add Member</button>
           </div>
           <div id="add-member-error" class="alert alert-error hidden" style="margin-top:.5rem"></div>
         </div>
@@ -539,30 +533,30 @@
         <div id="team-inbox-section" style="margin-top:1.25rem;">
           <div class="team-members-header">
             <h4>📥 Request Inbox</h4>
-            <button class="btn btn-ghost btn-sm" onclick="loadVaultInbox()">↻ Refresh</button>
+            <button class="btn btn-ghost btn-sm" data-click="loadVaultInbox()">↻ Refresh</button>
           </div>
           <div id="team-inbox-list" class="team-members-list"></div>
         </div>
 
         <!-- Team Sync Section -->
-        <div class="team-sync-box" style="margin-top:1.25rem;padding:0.75rem 1rem;border-radius:var(--radius);background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
+        <div class="team-sync-box" style="margin-top:1.25rem;padding:0.75rem 1rem;border-radius:var(--radius);background:var(--surface2);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
           <div>
             <div style="font-weight:600;font-size:0.875rem;display:flex;align-items:center;gap:0.4rem;">
               <span>🔄</span> <span>Vault Cloud Sync</span>
             </div>
-            <div id="team-sync-status-text" style="font-size:0.75rem;color:var(--text-muted);margin-top:0.2rem;">Status: Checking…</div>
+            <div id="team-sync-status-text" style="font-size:0.75rem;color:var(--muted2);margin-top:0.2rem;">Status: Checking…</div>
           </div>
           <div style="display:flex;gap:0.5rem;">
-            <button class="btn btn-ghost btn-xs" onclick="doVaultPull()" title="Pull latest changes from server">⬇️ Pull</button>
-            <button class="btn btn-primary btn-xs" onclick="doVaultPush()" title="Push local changes to server">⬆️ Push</button>
+            <button class="btn btn-ghost btn-xs" data-click="doVaultPull()" title="Pull latest changes from server">⬇️ Pull</button>
+            <button class="btn btn-primary btn-xs" data-click="doVaultPush()" title="Push local changes to server">⬆️ Push</button>
           </div>
         </div>
 
         <div id="team-msg" class="alert hidden" style="margin-top:.75rem"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-danger btn-sm" id="delete-vault-btn" onclick="doDeleteCurrentVault()">🗑 Delete Vault</button>
-        <button class="btn btn-ghost" onclick="closeTeamModal()">Close</button>
+        <button class="btn btn-danger btn-sm" id="delete-vault-btn" data-click="doDeleteCurrentVault()">🗑 Delete Vault</button>
+        <button class="btn btn-ghost" data-click="closeTeamModal()">Close</button>
       </div>
     </div>
   </div>
@@ -572,7 +566,7 @@
     <div class="modal">
       <div class="modal-header">
         <h3>🔄 Sync Server Settings</h3>
-        <button class="modal-close" onclick="closeSyncModal()">✕</button>
+        <button class="modal-close" data-click="closeSyncModal()">✕</button>
       </div>
       <div class="modal-body">
         <div id="sync-server-status-banner" class="alert alert-info" style="margin-bottom:1rem;display:flex;align-items:center;gap:0.5rem;">
@@ -589,8 +583,47 @@
         <div id="sync-settings-msg" class="alert hidden" style="margin-top:.5rem"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" onclick="closeSyncModal()">Cancel</button>
-        <button class="btn btn-primary" onclick="saveSyncSettings()">Save & Test</button>
+        <button class="btn btn-ghost" data-click="closeSyncModal()">Cancel</button>
+        <button class="btn btn-primary" data-click="saveSyncSettings()">Save & Test</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- My identity modal -->
+  <div id="identity-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>👤 My ID</h3>
+        <button class="modal-close" data-click="closeIdentityModal()" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="identity-ready" class="hidden">
+          <p class="help-text">To join a team vault, send this ID to its admin. It holds only public keys, so it is safe to share.</p>
+          <div class="field">
+            <label for="identity-sinduk-id">Sinduk ID for <span id="identity-name"></span></label>
+            <div class="input-action-row">
+              <input type="text" id="identity-sinduk-id" readonly />
+              <button class="btn btn-primary btn-sm" data-click="copySindukId()">Copy</button>
+            </div>
+          </div>
+          <div class="view-row">
+            <div class="view-row-label">Safety code</div>
+            <code class="view-row-value" id="identity-safety-code"></code>
+          </div>
+          <p class="help-text">Read this code to the admin over a call. If theirs matches, nobody swapped your ID on the way.</p>
+        </div>
+        <div id="identity-create" class="hidden">
+          <p class="help-text">Your identity signs your changes in team vaults and lets others share vaults with you.</p>
+          <div class="field">
+            <label for="identity-new-name">Your name</label>
+            <input type="text" id="identity-new-name" placeholder="e.g. Alice" autocomplete="name" data-enter="createIdentity()" />
+          </div>
+        </div>
+        <div id="identity-msg" class="alert hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-click="closeIdentityModal()">Close</button>
+        <button id="identity-create-btn" class="btn btn-primary hidden" data-click="createIdentity()">Create identity</button>
       </div>
     </div>
   </div>
@@ -600,7 +633,7 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3 id="audit-modal-title">📋 Vault Audit Log</h3>
-        <button class="modal-close" onclick="closeAuditModal()">✕</button>
+        <button class="modal-close" data-click="closeAuditModal()">✕</button>
       </div>
       <div class="modal-body">
         <div id="audit-log-container" class="audit-log-container">
@@ -608,73 +641,38 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" onclick="closeAuditModal()">Close</button>
+        <button class="btn btn-ghost" data-click="closeAuditModal()">Close</button>
       </div>
     </div>
   </div>
 
   <!-- Mobile menu drawer -->
-  <button id="mobile-drawer-overlay" class="mobile-drawer-overlay hidden" onclick="closeMobileMenu()" aria-label="Close menu" tabindex="0"></button>
+  <button id="mobile-drawer-overlay" class="mobile-drawer-overlay hidden" data-click="closeMobileMenu()" aria-label="Close menu" tabindex="0"></button>
   <div id="mobile-drawer" class="mobile-drawer hidden">
     <div class="mobile-drawer-header">
       <span class="topbar-brand"><span>🔐</span> Sinduk</span>
-      <button class="modal-close" onclick="closeMobileMenu()">✕</button>
+      <button class="modal-close" data-click="closeMobileMenu()">✕</button>
     </div>
     <div class="mobile-drawer-body">
-      <button class="btn btn-ghost mobile-drawer-item" onclick="closeMobileMenu();openEnvModal()">📥 Import .env</button>
-      <button class="btn btn-ghost mobile-drawer-item" onclick="closeMobileMenu();openBackupModal()">☁️ Backup</button>
-      <button class="btn btn-ghost mobile-drawer-item" onclick="closeMobileMenu();openSyncModal()">🔄 Sync Server</button>
-      <button class="btn btn-ghost mobile-drawer-item" onclick="closeMobileMenu();openSSHModal()">⌨️ SSH</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openEnvModal()">📥 Import .env</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openBackupModal()">☁️ Backup</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSyncModal()">🔄 Sync Server</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSSHModal()">⌨️ SSH</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openIdentityModal()">👤 My ID</button>
       <hr class="mobile-drawer-divider"/>
-      <button class="btn btn-ghost mobile-drawer-item" onclick="closeMobileMenu();doLogout()">Sign out</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();doLogout()">Sign out</button>
     </div>
   </div>
 
   <!-- Mobile sidebar/filter FAB -->
-  <button id="mobile-sidebar-btn" class="mobile-sidebar-fab hidden" onclick="toggleMobileSidebar()" aria-label="Filter and Search">
+  <button id="mobile-sidebar-btn" class="mobile-sidebar-fab hidden" data-click="toggleMobileSidebar()" aria-label="Filter and Search">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
   </button>
 
-  <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+  <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='ui.js') }}"></script>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
   <script src="{{ url_for('static', filename='ssh_terminal.js') }}"></script>
-
-  <script>
-    // Type selector UI helper (bridges visual buttons to hidden select)
-    function selectType(type, btn) {
-      document.querySelectorAll('.type-btn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const select = document.getElementById('edit-type');
-      select.value = type;
-      renderSecretTypeForm(type);
-    }
-
-    function bindBackdropClose(backdropId, closeFn) {
-      const backdrop = document.getElementById(backdropId);
-      if (!backdrop || typeof closeFn !== 'function') return;
-      backdrop.addEventListener('click', (event) => {
-        if (event.target === backdrop) closeFn();
-      });
-    }
-
-    function bindFilePicker(zoneId, inputId) {
-      const zone = document.getElementById(zoneId);
-      const fileInput = document.getElementById(inputId);
-      if (!zone || !fileInput) return;
-      zone.addEventListener('click', () => fileInput.click());
-    }
-
-    bindBackdropClose('edit-backdrop',      closeEditModal);
-    bindBackdropClose('view-backdrop',      closeViewModal);
-    bindBackdropClose('new-vault-backdrop', closeNewVaultModal);
-    bindBackdropClose('team-backdrop',      closeTeamModal);
-    bindBackdropClose('audit-backdrop',     closeAuditModal);
-    // NOTE: ssh-backdrop intentionally NOT closed on outside click when connected
-    bindBackdropClose('env-backdrop',       closeEnvModal);
-    bindBackdropClose('backup-backdrop',    closeBackupModal);
-    bindFilePicker('env-upload-zone', 'env-file-input');
-    bindFilePicker('upload-zone', 'backup-file-input');
-  </script>
 </body>
 
 </html>

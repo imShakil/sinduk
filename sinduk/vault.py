@@ -812,6 +812,14 @@ class VaultManager:
         if action not in ROLE_PERMISSIONS.get(role, set()):
             raise PermissionError(f"Role '{role.value}' does not have permission to '{action}'")
 
+    def can_write(self, vault_name: str) -> bool:
+        """Whether the current user may change (and so push) this vault."""
+        try:
+            self._check_permission(vault_name, "update_secret")
+        except PermissionError:
+            return False
+        return True
+
     def add_member(
         self,
         vault_name: str,

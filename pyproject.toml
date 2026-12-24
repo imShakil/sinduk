@@ -78,7 +78,7 @@ include = ["sinduk*"]
 exclude = ["ref*", "tests*", "docs*"]
 
 [tool.setuptools.package-data]
-sinduk = ["web/templates/*", "web/static/*"]
+sinduk = ["web/templates/*", "web/static/*", "web/static/vendor/*"]
 
 [tool.setuptools_scm]
 version_scheme = "post-release"

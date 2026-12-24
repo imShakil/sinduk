@@ -10,9 +10,10 @@ from datetime import datetime
 from urllib.parse import urlparse
 from ..core.identity import _b64u_encode, decode_sinduk_id
 from ..store import SecretStore
-from ..vault import VaultManager, get_user_identity
+from ..vault import VaultManager, get_user_identity, set_user_identity
 from ..helpers import parse_secret_payload, generate_secure_password
 from ..log import get_logger
+from .csp import CONTENT_SECURITY_POLICY
 from .ssh_handler import SSHConnectionManager
 
 logger = get_logger("sinduk.web")
@@ -81,6 +82,7 @@ def create_app():
 
     _register_host_allowlist(app, allowed_hosts)
     _register_csrf_same_origin_protection(app)
+    _register_security_headers(app)
     require_auth = _build_require_auth(store, app)
 
     _register_page_routes(app)
@@ -183,6 +185,17 @@ def _serialize_vault_secret_row(s):
         "creation_date": (datetime.fromtimestamp(s[4]).strftime("%Y-%m-%d %H:%M") if s[4] else ""),
         "update_date": (datetime.fromtimestamp(s[5]).strftime("%Y-%m-%d %H:%M") if s[5] else ""),
     }
+
+
+def _register_security_headers(app):
+    """Only this app's own scripts may run, so text from a synced vault can never execute."""
+
+    @app.after_request
+    def _security_headers(resp):
+        resp.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        return resp
 
 
 def _register_page_routes(app):
@@ -793,6 +806,7 @@ def _start_output_streaming(socketio, ssh_manager, connection_id):
 
 def _register_vault_routes(app, store, vault_manager, require_auth):
     """Register all vault/team API endpoints."""
+    _register_identity_routes(app, store, require_auth)
     _register_vault_crud_routes(app, store, vault_manager, require_auth)
     _register_vault_secrets_routes(app, store, vault_manager, require_auth)
     _register_vault_members_routes(app, store, vault_manager, require_auth)
@@ -826,6 +840,8 @@ def _register_create_vault_route(app, store, vault_manager, require_auth):
             description = data.get("description", "").strip()
             if not name:
                 return jsonify({"error": "Vault name is required"}), 400
+            if not get_user_identity():
+                return jsonify({"reason": "no_identity", "error": "Create your identity first."}), 400
             meta = vault_manager.create_vault(name, description=description, master_fernet=store.fernet)
             from ..sync_client import auto_push_vault
 
@@ -1196,6 +1212,27 @@ def _register_vault_identity_route(app, vault_manager, require_auth):
         )
 
 
+def _register_identity_routes(app, store, require_auth):
+    def _public(identity: dict) -> dict:
+        return {k: identity.get(k, "") for k in ("user_id", "user_name", "sinduk_id", "safety_code")}
+
+    @app.route("/api/identity", methods=["GET"])
+    @require_auth
+    def get_identity_route():
+        """The public identity to send to a vault admin (empty fields if not created yet)."""
+        return jsonify(_public(get_user_identity()))
+
+    @app.route("/api/identity", methods=["POST"])
+    @require_auth
+    def create_identity_route():
+        name = str((request.get_json(silent=True) or {}).get("user_name", "")).strip()
+        if not name:
+            return jsonify({"error": "Name is required"}), 400
+        if get_user_identity().get("sinduk_id"):
+            return jsonify({"error": "This computer already has an identity"}), 409
+        return jsonify(_public(set_user_identity(name, master_fernet=store.fernet))), 201
+
+
 def _register_vault_audit_routes(app, vault_manager, require_auth):
     """Register vault audit and identity endpoints."""
     _register_vault_audit_log_route(app, vault_manager, require_auth)
@@ -1255,6 +1292,47 @@ def _register_set_sync_config_route(app, require_auth):
         return jsonify({"success": True, "config": {"server_url": cfg.get("server_url", "")}})
 
 
+_SYNC_ERRORS = {
+    "no_config": "No sync server is set up yet.",
+    "not_found": (
+        "This vault isn't on the sync server yet, or your token has no access to it. "
+        "Push it first, or ask your org admin to grant you access to this vault."
+    ),
+}
+
+
+def _sync_failure(res: dict):
+    reason = res.get("reason", "error")
+    error = res.get("error") or _SYNC_ERRORS.get(reason, "The sync server did not respond.")
+    return jsonify({"success": False, "reason": reason, "error": error}), 400
+
+
+def _register_sync_both_route(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/sync", methods=["POST"])
+    @require_auth
+    def sync_both_route(vault_name):
+        """Pull the team's changes, then send ours if this member may write."""
+        from ..sync_client import auto_pull_vault, auto_push_vault
+
+        try:
+            pull = auto_pull_vault(vault_name, store.fernet)
+            if not pull.get("synced") and pull.get("reason") != "not_found":
+                return _sync_failure(pull)
+            pulled = bool(pull.get("synced")) and not pull.get("up_to_date")
+            pushed = False
+            if vault_manager.can_write(vault_name):
+                push = auto_push_vault(vault_name, store.fernet)
+                if not push.get("synced"):
+                    return _sync_failure(push)
+                pushed = bool(push.get("updated"))
+            elif not pull.get("synced"):
+                return _sync_failure(pull)
+            return jsonify({"success": True, "result": {"pulled": pulled, "pushed": pushed}})
+        except Exception as e:
+            logger.error(f"Sync failed for vault: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
 def _register_sync_push_route(app, store, require_auth):
     @app.route("/api/vaults/<path:vault_name>/sync/push", methods=["POST"])
     @require_auth
@@ -1265,9 +1343,7 @@ def _register_sync_push_route(app, store, require_auth):
             res = auto_push_vault(vault_name, store.fernet)
             if res.get("synced"):
                 return jsonify({"success": True, "result": res})
-            reason = res.get("reason", "error")
-            err = res.get("error", "Sync server not configured or unreachable")
-            return jsonify({"success": False, "reason": reason, "error": err}), 400
+            return _sync_failure(res)
         except Exception as e:
             return jsonify({"error": str(e)}), 500
 
@@ -1282,9 +1358,7 @@ def _register_sync_pull_route(app, store, require_auth):
             res = auto_pull_vault(vault_name, store.fernet)
             if res.get("synced"):
                 return jsonify({"success": True, "result": res})
-            reason = res.get("reason", "error")
-            err = res.get("error", "Sync server not configured or unreachable")
-            return jsonify({"success": False, "reason": reason, "error": err}), 400
+            return _sync_failure(res)
         except Exception as e:
             return jsonify({"error": str(e)}), 500
 
@@ -1313,6 +1387,7 @@ def _register_sync_routes(app, store, vault_manager, require_auth):
     """Register sync configuration and manual sync trigger endpoints."""
     _register_get_sync_config_route(app, require_auth)
     _register_set_sync_config_route(app, require_auth)
+    _register_sync_both_route(app, store, vault_manager, require_auth)
     _register_sync_push_route(app, store, require_auth)
     _register_sync_pull_route(app, store, require_auth)
     _register_sync_status_route(app, vault_manager, require_auth)

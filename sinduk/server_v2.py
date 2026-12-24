@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Protocol
 
-from flask import Flask, Response, g, jsonify, request
+from flask import Flask, Response, g, jsonify, request, send_from_directory
 
 from .core.offboarding import bundle_genesis_hash, removal_verified
 from .core.transport import TransportError, validate_vault_id
@@ -1011,8 +1011,18 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @app.route("/admin/", methods=["GET"])
     def relay_admin_console():
         from .server_console import ADMIN_CONSOLE_HTML
+        from .web.csp import CONTENT_SECURITY_POLICY
 
-        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype="text/html")
+        headers = {"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"}
+        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype="text/html", headers=headers)
+
+    @app.route("/admin/assets/<path:name>", methods=["GET"])
+    def relay_admin_asset(name: str):
+        from .server_console import ADMIN_ASSETS, ADMIN_ASSETS_DIR
+
+        if name not in ADMIN_ASSETS:
+            return jsonify({"error": "Not found"}), 404
+        return send_from_directory(ADMIN_ASSETS_DIR, name)
 
 
 def register_v2_routes(

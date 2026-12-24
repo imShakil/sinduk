@@ -3,8 +3,6 @@
    Effects: gradient buttons · focus glow · noise texture
    ============================================================ */
 
-@import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&display=swap');
-
 * {
     box-sizing: border-box;
     margin: 0;
@@ -27,6 +25,9 @@
     --accent-dim: #10b981;
     --accent-glow: rgba(52, 211, 153, 0.22);
     --accent-subtle: rgba(52, 211, 153, 0.08);
+
+    --on-accent: #021a10;
+    --danger-solid: #dc2626;
 
     /* ── Semantic colours ── */
     --green: #34d399;
@@ -61,6 +62,7 @@
     --accent-dim: #065f46;
     --accent-glow: rgba(4, 120, 87, 0.22);
     --accent-subtle: rgba(4, 120, 87, 0.08);
+    --on-accent: #ffffff;
 
     --green: #047857;
     --red: #dc2626;
@@ -2474,4 +2476,16 @@ label {
     align-items: center;
     gap: .35rem;
     white-space: nowrap;
+}
+
+.input-action-row {
+    display: flex;
+    gap: .5rem;
+}
+
+.input-action-row input {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: .82rem;
 }
