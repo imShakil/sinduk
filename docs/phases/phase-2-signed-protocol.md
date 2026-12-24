@@ -129,7 +129,7 @@ Each client keeps a `TrustState` per vault: `genesis_hash`, `membership_head`, `
 
 `sinduk team remove-member <vault> <user>`:
 
-1. Appends `remove_member` + `rotate_key` ops **in one atomic step**. Rotation is not optional.
+1. Appends `remove_member` + `rotate_key` ops **in one atomic step**. Rotation is not optional (`--no-rotate-key` is gone). The new key is wrapped for every remaining member and each of their linked devices.
 2. Re-encrypts **all** records under the new epoch. If any record fails, the whole operation aborts.
 3. Prints an **exposure report** listing every secret the removed user could read. Those records get a `needs_rotation` flag until someone updates them, because a new vault key doesn't protect secrets they already saw.
 4. Tells the admin to revoke the user's relay access ([Phase 3](phase-3-transports.md); automatic with offboarding in [Phase 5](phase-5-lifecycle-admin.md)).
@@ -147,6 +147,21 @@ The old invite token (D7) is removed. The relay-based invite flow comes in [Phas
 ### Folder sync on v2
 
 `--to` / `--from` use Bundle v2. Folder sync is **single writer, best effort**: there is no compare-and-swap, so concurrent writers are detected through forks in `prev_bundle_hash`, reported, and resolved with the merge rules.
+
+### Local storage of a migrated vault
+
+`v2_state.json` (signed log and records) is the source of truth. SQLite is a local view of it:
+
+- Every change appends a signed op or record under a per-vault file lock and saves the state atomically. Changes include add, update, delete and roll back a secret, import, add and remove a member, set a role, rotate the key, and link and revoke a device.
+- Then the `members`, `secrets` and `secret_revisions` tables are rebuilt from that state. `members` always equals the replayed log.
+- The view is encrypted with `HKDF(vault_key, "sinduk local view v1")` and records the digest of the state it was built from. A crash between the two steps is repaired on the next unlock. So is a pull, which also rebuilds the view.
+- After a rotation, local history is re-encrypted to the new view key.
+- A pull that shows this user was removed clears the local view.
+- A pull refuses a **membership fork**: membership changes here that aren't pushed yet, while the shared copy changed too. Record-only changes merge as usual.
+- Removing a member, or revoking a device, flags every secret they could read as `needs_rotation` (shown in `sinduk team vault-info`) until it is updated. A plain `rotate-key` flags nothing.
+- `team init` creates the v2 device identity (`sinduk_id`) right away. Migration keeps an earlier random `user_id` in `legacy_user_ids`, so vaults not migrated yet stay accessible.
+
+v1 vaults are migrated only by `sinduk migrate`, never automatically. Until then, the first unlock in each run prints a one-line reminder (set `SINDUK_NO_MIGRATE_HINT=1` to hide it).
 
 ### Migration from v2.x
 

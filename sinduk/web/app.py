@@ -971,7 +971,7 @@ def _register_delete_vault_secret_route(app, store, vault_manager, require_auth)
     @require_auth
     def delete_vault_secret(vault_name, secret_id):
         try:
-            vault_manager.delete_secret(vault_name, secret_id)
+            vault_manager.delete_secret(vault_name, secret_id, master_fernet=store.fernet)
             if store.fernet:
                 from ..sync_client import auto_push_vault
 
@@ -1047,9 +1047,7 @@ def _register_remove_vault_member_route(app, store, vault_manager, require_auth)
     @require_auth
     def remove_vault_member(vault_name, user_id):
         try:
-            data = request.get_json(silent=True) or {}
-            rotate_key = data.get("rotate_key", True)
-            vault_manager.remove_member(vault_name, user_id, master_fernet=store.fernet, rotate_key=rotate_key)
+            vault_manager.remove_member(vault_name, user_id, master_fernet=store.fernet)
             if store.fernet:
                 from ..sync_client import auto_push_vault
 
@@ -1070,7 +1068,7 @@ def _register_set_vault_member_role_route(app, store, vault_manager, require_aut
             role = data.get("role", "")
             if not role:
                 return jsonify({"error": "Role is required"}), 400
-            vault_manager.set_member_role(vault_name, user_id, role)
+            vault_manager.set_member_role(vault_name, user_id, role, master_fernet=store.fernet)
             if store.fernet:
                 from ..sync_client import auto_push_vault
 

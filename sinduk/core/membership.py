@@ -225,6 +225,8 @@ def _handle_add_device(state: MembershipState, op: dict[str, Any]) -> None:
         raise MembershipError(f"Unknown member '{subject}' for add_device.")
     ed_pk, x_pk, dev_id = _decode_member_keys(op.get("public_keys"))
     state.members[subject].devices[dev_id] = {"ed25519": ed_pk, "x25519": x_pk}
+    if isinstance(op.get("wraps"), dict):
+        state.wrapped_keys.update(op["wraps"])
 
 
 def _handle_revoke_device(state: MembershipState, op: dict[str, Any]) -> None:
@@ -232,6 +234,7 @@ def _handle_revoke_device(state: MembershipState, op: dict[str, Any]) -> None:
     if subject in state.members:
         dev_id = str((op.get("public_keys") or {}).get("name", ""))
         state.members[subject].devices.pop(dev_id, None)
+        state.wrapped_keys.pop(dev_id, None)
 
 
 _OP_HANDLERS = {

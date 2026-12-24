@@ -33,13 +33,21 @@ def team_init():
             return
 
     store = SecretStore()
-    fernet = store.fernet if store.is_master_set() and hasattr(store, "fernet") else None
+    # The master key encrypts the identity's private keys and is needed to create the
+    # signing identity (sinduk_id) used by migrated vaults.
+    fernet = store.require_fernet() if store.is_master_set() else None
 
     user_name = click.prompt("Enter your display name (e.g., 'John Doe')")
     identity = set_user_identity(user_name, master_fernet=fernet)
     click.echo("\n✅ Identity set!")
     click.echo(f"   User ID:     {identity['user_id']}")
     click.echo(f"   Name:        {identity['user_name']}")
+    if identity.get("sinduk_id"):
+        click.echo(f"   Sinduk ID:   {identity['sinduk_id']}")
+    else:
+        click.echo(
+            "   ⚠️  No master password set: run 'sinduk init', then 'sinduk team init' again to get a sinduk_id."
+        )
     if identity.get("public_key"):
         click.echo(f"   Public Key:  x25519_pk_{identity['public_key']}")
         click.echo(f"   Fingerprint: {identity.get('fingerprint', '—')}")
@@ -241,19 +249,27 @@ def vault_info(name):
 
 
 def _display_trust(vm: VaultManager, name: str) -> None:
-    """Show the pinned genesis hash of a v2 vault (pin it in CI with SINDUK_TRUST_GENESIS)."""
-    import json
-    import os
-    from ..trust_store import trust_from_local_state
+    """Show a v2 vault's genesis hash (pin it in CI with SINDUK_TRUST_GENESIS), epoch and pending work."""
+    from ..core.membership import op_hash
+    from ..v2_vault import V2Vault, is_v2
 
-    state_path = os.path.join(vm._get_vault_dir(name), "v2_state.json")
-    if not os.path.exists(state_path):
+    vault_dir = vm._get_vault_dir(name)
+    if not is_v2(vault_dir):
+        click.echo("   Format:       v1 (run 'sinduk migrate' to use signed v2 changes)")
         return
-    with open(state_path, "r", encoding="utf-8") as f:
-        trust = trust_from_local_state(json.load(f))
-    if trust is not None:
-        click.echo(f"   Genesis:      {trust.genesis_hash}")
-        click.echo(f"   Key epoch:    {trust.key_epoch}  (membership ops: {trust.membership_len})")
+    v2 = V2Vault(vault_dir)
+    ms = v2.membership()
+    click.echo("   Format:       v2 (signed)")
+    click.echo(f"   Genesis:      {op_hash(v2.log[0])}")
+    click.echo(f"   Key epoch:    {ms.key_epoch}  (membership ops: {len(v2.log)})")
+    flagged = v2.state.get("needs_rotation", [])
+    if flagged:
+        click.echo(
+            f"   ⚠️  {len(flagged)} secret(s) were readable by a removed member; update them: {', '.join(flagged)}"
+        )
+    pending = v2.state.get("pending_rekey", [])
+    if pending:
+        click.echo(f"   ⚠️  Not carried into v2 (need a sinduk_id to re-add): {', '.join(pending)}")
 
 
 @team.command("add-member")
@@ -314,10 +330,13 @@ def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
 @team.command("remove-member")
 @click.argument("vault_name")
 @click.argument("user_id")
-@click.option("--rotate-key/--no-rotate-key", default=True, help="Rotate vault key upon removal.")
 @master_password_required
-def remove_member(vault_name, user_id, rotate_key):
-    """Remove a member from a vault and optionally rotate the vault key."""
+def remove_member(vault_name, user_id):
+    """Remove a member from a vault and rotate the vault key.
+
+    Rotation is mandatory: the removed member can't read anything written afterwards.
+    The secrets they could already read are listed, so you can change them at their source.
+    """
     store = SecretStore()
     fernet = store.require_fernet()
 
@@ -326,14 +345,22 @@ def remove_member(vault_name, user_id, rotate_key):
         if not click.confirm(f"Remove user '{user_id}' from vault '{vault_name}'?"):
             click.echo("Cancelled.")
             return
-        vm.remove_member(vault_name, user_id, master_fernet=fernet, rotate_key=rotate_key)
+        res = vm.remove_member(vault_name, user_id, master_fernet=fernet)
         click.echo(f"✅ Removed {user_id} from vault '{vault_name}'.")
-        if rotate_key:
-            click.echo("🔄 Vault encryption key was automatically rotated to revoke removed member's access.")
+        click.echo("🔄 Vault key rotated: they can't read anything written from now on.")
+        _print_exposure(res.get("exposed", []))
         _try_auto_push(vault_name, fernet)
         _warn_if_low_admins(vm, vault_name)
     except (ValueError, PermissionError) as e:
         click.echo(f"❌ {e}")
+
+
+def _print_exposure(labels: list[str]) -> None:
+    if not labels:
+        return
+    click.echo(f"⚠️  They could read {len(labels)} secret(s) before removal; change these at their source:")
+    for label in labels:
+        click.echo(f"   - {label}")
 
 
 @team.command("rotate-key")
@@ -376,7 +403,7 @@ def set_role(vault_name, user_id, role):
 
     vm = VaultManager()
     try:
-        vm.set_member_role(vault_name, user_id, role)
+        vm.set_member_role(vault_name, user_id, role, master_fernet=store.fernet)
         click.echo(f"✅ Updated {user_id}'s role to '{role}' in vault '{vault_name}'.")
         if fernet:
             _try_auto_push(vault_name, fernet)

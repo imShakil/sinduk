@@ -13,9 +13,19 @@ def _no_real_os_keychain(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolated_trust_pins(monkeypatch, tmp_path):
-    """Keep trust pins written by tests out of the developer's real config dir."""
-    import sinduk.store as store
+def _isolated_config_dir(monkeypatch, tmp_path):
+    """
+    Keep vaults, the vault registry, the identity and trust pins written by tests out of the
+    developer's real config dir. Tests that need specific paths still patch them afterwards.
+    """
+    import os
 
-    if store.CONFIG_DIR == __import__("os").path.expanduser("~/.config/sinduk"):
-        monkeypatch.setattr(store, "CONFIG_DIR", str(tmp_path / "sinduk_cfg"))
+    import sinduk.store as store
+    import sinduk.vault as vault
+
+    cfg = tmp_path / "sinduk_cfg"
+    monkeypatch.setattr(store, "CONFIG_DIR", str(cfg))
+    monkeypatch.setattr(vault, "SINDUK_DIR", str(cfg))
+    monkeypatch.setattr(vault, "VAULTS_DIR", os.path.join(cfg, "vaults"))
+    monkeypatch.setattr(vault, "REGISTRY_PATH", os.path.join(cfg, "vaults", "vault_registry.json"))
+    monkeypatch.setattr(vault, "USER_IDENTITY_PATH", os.path.join(cfg, "user_identity.json"))
