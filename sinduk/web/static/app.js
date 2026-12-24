@@ -230,7 +230,53 @@ function renderVaultFolders() {
   updateExplorerVisibility();
 }
 
+/**
+ * Steps to share secrets with a team, shown on the home screen until they are done or hidden.
+ * Someone who only uses the personal store can hide it.
+ */
+async function renderSetupGuide() {
+  const box = document.getElementById('setup-guide');
+  if (S.view !== 'folders' || localStorage.getItem('sinduk.guide') === 'hidden') return box.classList.add('hidden');
+  const run = S.guideRun = (S.guideRun || 0) + 1;
+  const [identity, sync] = await Promise.all([api('GET', '/api/identity'), api('GET', '/api/sync/config')]);
+  // A newer call, or leaving the home screen, makes this answer out of date
+  if (!identity || !sync || run !== S.guideRun || S.view !== 'folders') return;
+  const vault = S.vaults.find(v => v.sync_status?.last_push_at || v.sync_status?.last_pull_at) || S.vaults[0];
+  const steps = [
+    { done: Boolean(identity.sinduk_id), title: 'Create your identity', text: 'It signs your changes and lets others share with you.', label: 'Create', run: 'openIdentityModal()' },
+    { done: S.vaults.length > 0, title: 'Create a team vault', text: 'Or ask a teammate to add you to theirs.', label: 'New vault', run: 'openNewVaultModal()' },
+    { done: sync.has_token && Boolean(sync.server_url), title: 'Connect a sync server', text: 'Your relay admin gives you the address and token.', label: 'Connect', run: 'openSyncModal()' },
+    { done: Boolean(vault?.sync_status?.last_push_at || vault?.sync_status?.last_pull_at), title: 'Sync the vault', text: 'Secrets are encrypted before they leave this computer.', label: 'Sync now', run: 'syncFromGuide($id)' },
+  ];
+  const next = steps.findIndex(s => !s.done);
+  if (next === -1) return box.classList.add('hidden');
+  box.innerHTML = `
+    <div class="setup-guide-head">
+      <h2>Share secrets with your team</h2>
+      <button type="button" class="btn btn-ghost btn-xs" data-click="hideSetupGuide()">Hide</button>
+    </div>
+    <ol>${steps.map((s, i) => `
+      <li class="${s.done ? 'done' : ''}">
+        <span class="setup-mark">${s.done ? icon('check') : i + 1}</span>
+        <div><strong>${s.title}</strong><p>${s.text}</p></div>
+        ${i === next ? `<button type="button" class="btn btn-primary btn-sm" data-click="${s.run}" data-id="${esc(vault?.name || '')}">${s.label}</button>` : ''}
+      </li>`).join('')}
+    </ol>`;
+  box.classList.remove('hidden');
+}
+
+function hideSetupGuide() {
+  localStorage.setItem('sinduk.guide', 'hidden');
+  document.getElementById('setup-guide').classList.add('hidden');
+}
+
+async function syncFromGuide(vaultName) {
+  await openVaultFolder(vaultName);
+  await triggerVaultSync();
+}
+
 function updateExplorerVisibility() {
+  renderSetupGuide();
   const folderGrid = document.getElementById('vaults-folder-grid');
   const secretsGrid = document.getElementById('secrets-grid');
   const sep = document.getElementById('breadcrumb-sep');
@@ -1948,7 +1994,7 @@ async function openSyncModal() {
   await loadSyncSettings();
 }
 
-function closeSyncModal() { hide('sync-backdrop'); }
+function closeSyncModal() { hide('sync-backdrop'); renderSetupGuide(); }
 
 async function loadSyncSettings() {
   const ind = document.getElementById('sync-server-status-indicator');
@@ -2066,7 +2112,7 @@ async function openIdentityModal() {
   renderIdentity(await api('GET', '/api/identity'));
 }
 
-function closeIdentityModal() { hide('identity-backdrop'); }
+function closeIdentityModal() { hide('identity-backdrop'); renderSetupGuide(); }
 
 function renderIdentity(identity) {
   const ready = Boolean(identity?.sinduk_id);

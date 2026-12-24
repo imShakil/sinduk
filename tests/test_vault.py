@@ -136,6 +136,24 @@ class TestVaultCreation:
         vm.create_vault("old", master_fernet=master_fernet)
         assert vm.list_secrets("old") == []
 
+    def test_long_running_manager_keeps_vaults_created_elsewhere(self, vault_manager, master_fernet):
+        """The web UI holds one VaultManager while the CLI changes vaults in other processes."""
+        vault_manager.create_vault("from-web", master_fernet=master_fernet)
+        VaultManager().create_vault("from-cli", master_fernet=master_fernet)
+        VaultManager().update_sync_status("from-web", last_push_at=5)
+        vault_manager.create_vault("from-web-2", master_fernet=master_fernet)
+
+        names = {v["name"] for v in VaultManager().list_vaults()}
+        assert names == {"from-web", "from-cli", "from-web-2"}
+        assert vault_manager.get_sync_status("from-web")["last_push_at"] == 5
+
+    def test_long_running_manager_follows_a_key_rotation_made_elsewhere(self, vault_manager, master_fernet):
+        vault_manager.create_vault("rot", master_fernet=master_fernet)
+        sid = vault_manager.save_secret("rot", "k", "v", "token", master_fernet)
+        assert vault_manager.get_secret("rot", sid, master_fernet)["secret"] == "v"
+        VaultManager().rotate_vault_key("rot", master_fernet)
+        assert vault_manager.get_secret("rot", sid, master_fernet)["secret"] == "v"
+
     def test_failed_create_leaves_no_vault_behind(self, vault_manager, master_fernet, monkeypatch):
         def fail(*args):
             raise RuntimeError("disk full")

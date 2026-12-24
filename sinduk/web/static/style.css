@@ -2069,3 +2069,65 @@
 .type-btn.active .type-icon {
     color: var(--accent);
 }
+
+.setup-guide {
+    margin-bottom: 1.25rem;
+    padding: 1.1rem 1.25rem;
+    background: var(--surface);
+    border: 1px solid var(--border2);
+    border-radius: 12px;
+}
+
+.setup-guide-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: .6rem;
+}
+
+.setup-guide h2 {
+    font-size: 1.05rem;
+}
+
+.setup-guide ol {
+    list-style: none;
+}
+
+.setup-guide li {
+    display: flex;
+    align-items: center;
+    gap: .9rem;
+    padding: .55rem 0;
+}
+
+.setup-guide li > div {
+    flex: 1;
+    min-width: 0;
+}
+
+.setup-guide p {
+    font-size: .85rem;
+    color: var(--muted);
+}
+
+.setup-guide .done strong {
+    color: var(--muted2);
+    font-weight: 500;
+}
+
+.setup-mark {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 1.8rem;
+    height: 1.8rem;
+    border: 1px solid var(--border2);
+    border-radius: 50%;
+    font-size: .85rem;
+    color: var(--muted2);
+}
+
+.setup-guide .done .setup-mark {
+    background: var(--accent-subtle);
+    color: var(--accent);
+}

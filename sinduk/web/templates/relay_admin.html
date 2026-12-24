@@ -64,17 +64,12 @@
         </section>
 
         <section id="panel-people" class="card panel active">
-          <div class="card-head"><h2>People and machines</h2><p>Who can connect to this relay. This gives no access to secrets.</p></div>
-          <div class="form-row">
-            <input id="pName" aria-label="Principal name" placeholder="Name (e.g. alice)" />
-            <select id="pKind" aria-label="Principal kind"><option value="person">Person</option><option value="machine">Machine (CI)</option></select>
-            <select id="pRole" aria-label="Organization role"><option value="member">Member</option><option value="org_admin">Org admin</option><option value="auditor">Auditor (read-only)</option><option value="machine">Machine</option></select>
-            <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm">Add</button>
-          </div>
+          <div class="card-head"><div><h2>People and machines</h2><p>Who can connect to this relay. This gives no access to secrets.</p></div>
+            <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Add</button></div>
           <div class="table-wrap">
             <table>
               <caption>Organization principals, roles, and relay status</caption>
-              <thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Vaults</th><th scope="col">Status</th><th scope="col">ID</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="principalsBody"><tr><td colspan="6" class="empty">Connect with an org admin token to load principals.</td></tr></tbody>
             </table>
           </div>
@@ -85,7 +80,7 @@
           <div class="table-wrap">
             <table>
               <caption>Pending and completed principal offboardings</caption>
-              <thead><tr><th scope="col">Principal</th><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Requested</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <thead><tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Requested</th><th scope="col">ID</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="offboardingBody"><tr><td colspan="5" class="empty">No offboarding records.</td></tr></tbody>
             </table>
           </div>
@@ -95,14 +90,14 @@
           <div class="card-head"><h2>Devices</h2><p>Laptops and servers registered for a person.</p></div>
           <div class="form-row">
             <input id="dId" aria-label="Device ID" placeholder="Device ID (dev_...)" />
-            <input id="dPrincipal" aria-label="Device principal ID" placeholder="Principal ID" />
+            <select id="dPrincipal" aria-label="Person" data-people></select>
             <input id="dFp" aria-label="Device fingerprint" placeholder="Fingerprint" />
             <button id="registerDeviceBtn" type="button" class="btn btn-primary btn-sm">Register</button>
           </div>
           <div class="table-wrap">
             <table>
               <caption>Registered devices and revocation state</caption>
-              <thead><tr><th scope="col">Device ID</th><th scope="col">Principal</th><th scope="col">Fingerprint</th><th scope="col">Status</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <thead><tr><th scope="col">Person</th><th scope="col">Status</th><th scope="col">Device ID</th><th scope="col">Fingerprint</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="devicesBody"><tr><td colspan="5" class="empty">No registered devices.</td></tr></tbody>
             </table>
           </div>
@@ -111,15 +106,15 @@
         <section id="panel-acls" class="card panel">
           <div class="card-head"><h2>Vault access</h2><p>Who may sync which vault. Only vault members can decrypt it.</p></div>
           <div class="form-row">
-            <input id="aVault" aria-label="Vault ID" placeholder="Vault name, e.g. app/prod" />
-            <input id="aPrincipal" aria-label="ACL principal ID" placeholder="Principal ID" />
+            <input id="aVault" list="knownVaults" aria-label="Vault name" placeholder="Vault name, e.g. app/prod" />
+            <select id="aPrincipal" aria-label="Person" data-people></select>
             <select id="aPerm" aria-label="ACL permission"><option value="read">Read only</option><option value="write">Read and write</option><option value="owner">Owner (can also grant access)</option></select>
             <button id="grantAclBtn" type="button" class="btn btn-primary btn-sm">Grant access</button>
           </div>
           <div class="table-wrap">
             <table>
               <caption>Vault access control list entries</caption>
-              <thead><tr><th scope="col">Vault</th><th scope="col">Principal</th><th scope="col">Permission</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <thead><tr><th scope="col">Vault</th><th scope="col">Person</th><th scope="col">Access</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="aclBody"><tr><td colspan="4" class="empty">No one has access to a vault yet.</td></tr></tbody>
             </table>
           </div>
@@ -133,7 +128,7 @@
           <div class="table-wrap">
             <table>
               <caption>Recent server audit events</caption>
-              <thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Vault</th><th scope="col">Principal</th><th scope="col">Detail</th></tr></thead>
+              <thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Vault</th><th scope="col">By</th><th scope="col">Detail</th></tr></thead>
               <tbody id="auditBody"><tr><td colspan="5" class="empty">No audit events loaded.</td></tr></tbody>
             </table>
           </div>
@@ -141,6 +136,8 @@
       </main>
     </div>
   </div>
+
+  <datalist id="knownVaults"></datalist>
 
   <script src="/admin/assets/icons.js"></script>
   <script src="/admin/assets/ui.js"></script>

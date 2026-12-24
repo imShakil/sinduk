@@ -457,9 +457,68 @@ def test_cli_org_commands_end_to_end_and_relay_errors(server_ctx):
         assert r_audit.exit_code == 0
         assert "acl.grant" in r_audit.output
 
-        # RelayTransport 404 on write without ACL
-        owner_transport = RelayTransport(base_url, owner_tok)
+        # RelayTransport 404 on write without access (a member can't claim a new vault)
+        member = server_ctx["store"].create_principal("person", "Mo", "member", issue_token=True)
         with pytest.raises(TransportNotFoundError):
-            owner_transport.write(vault_id, b"no-acl-yet", if_none_match="*")
+            RelayTransport(base_url, member["token"]).write(vault_id, _v2_blob(1), if_none_match="*")
     finally:
         httpd.shutdown()
+
+
+@pytest.fixture
+def org(tmp_path):
+    db = SyncServerDB(str(tmp_path / "org.db"))
+    store = SyncServerV2Store(db)
+    client = create_sync_server_app(db).test_client()
+    people = {"owner": store.bootstrap_owner("Olivia")}
+    for role in ("org_admin", "member", "auditor"):
+        people[role] = store.create_principal("person", role, role, issue_token=True)
+    return store, client, people
+
+
+def _id(person):
+    return person["principal"]["id"]
+
+
+def test_org_admin_cannot_remove_the_owner_or_other_admins(org):
+    store, client, people = org
+    other = store.create_principal("person", "second admin", "org_admin", issue_token=True)
+    admin = _auth_headers(people["org_admin"]["token"])
+    for target in (people["owner"], other):
+        url = f"/api/v2/org/principals/{_id(target)}"
+        assert client.post(f"{url}/offboard", headers=admin).status_code in (403, 409)
+        assert store.get_principal(_id(target))["active"]
+        assert _set_role(client, admin, target, "member") == 403
+    assert client.post(f"/api/v2/org/principals/{_id(people['member'])}/offboard", headers=admin).status_code == 200
+
+
+def _set_role(client, headers, person, role):
+    return client.patch(f"/api/v2/org/principals/{_id(person)}", headers=headers, json={"org_role": role}).status_code
+
+
+def test_the_only_owner_cannot_lock_everyone_out(org):
+    store, client, people = org
+    owner = _auth_headers(people["owner"]["token"])
+    assert client.post(f"/api/v2/org/principals/{_id(people['owner'])}/offboard", headers=owner).status_code == 409
+    assert _set_role(client, owner, people["owner"], "member") == 409
+    assert _set_role(client, owner, people["org_admin"], "owner") == 200
+    assert _set_role(client, owner, people["owner"], "member") == 200
+
+
+def test_org_admins_own_a_vault_they_push_first_but_members_need_a_grant(org):
+    store, client, people = org
+    blob = _v2_blob(1)
+
+    def push(who, vault):
+        headers = {**_auth_headers(people[who]["token"]), "If-None-Match": "*"}
+        return client.put(f"/api/v2/vaults/{vault}/bundle", data=blob, headers=headers).status_code
+
+    assert push("member", "new-a") == 404 and push("auditor", "new-a") == 404
+    bad = client.put("/api/v2/vaults/new-a/bundle", data=b"junk", headers=_auth_headers(people["org_admin"]["token"]))
+    assert bad.status_code == 400 and store.list_vault_acl("new-a") == []
+    assert push("org_admin", "new-a") == 200
+    assert store.get_vault_acl_perm("new-a", _id(people["org_admin"])) == "owner"
+    # Never for a vault that already belongs to someone
+    store.grant_vault_acl("taken", _id(people["member"]), "owner")
+    assert push("owner", "taken") == 404
+    assert push("owner", "new-a") == 404

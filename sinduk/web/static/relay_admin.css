@@ -270,6 +270,32 @@ tbody tr:last-child td {
     font-size: .74rem;
 }
 
+.id-btn {
+    font-family: var(--font-mono);
+    font-weight: 400;
+}
+
+.access-row {
+    display: grid;
+    grid-template-columns: 1fr 11rem;
+    gap: .5rem;
+    margin-bottom: .5rem;
+}
+
+fieldset .btn {
+    align-self: flex-start;
+}
+
+fieldset {
+    border: none;
+}
+
+legend {
+    margin-bottom: .4rem;
+    font-size: .85rem;
+    color: var(--muted2);
+}
+
 .empty {
     padding: 1.75rem .75rem;
     text-align: center;

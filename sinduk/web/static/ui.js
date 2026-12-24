@@ -178,5 +178,5 @@ const UI = (() => {
     delegate('keydown', 'data-enter', e => e.key === 'Enter' && !e.isComposing);
   }
 
-  return { esc, icon, renderIcons, initTheme, copy, confirm, showOnce, notify, bindActions };
+  return { esc, el, icon, renderIcons, initTheme, copy, openDialog, button, confirm, showOnce, notify, bindActions };
 })();

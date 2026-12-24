@@ -318,8 +318,10 @@ class VaultManager:
 
     def __init__(self):
         os.makedirs(VAULTS_DIR, mode=0o700, exist_ok=True)
-        self._registry = self._load_registry()
-        self._vault_fernets: dict[str, Fernet] = {}
+        self._registry_cache: dict | None = None
+        self._registry_seen: tuple[int, int, int] | None = None
+        # Per vault: the state file it was opened from, and the view key. A changed file means reopen.
+        self._vault_fernets: dict[str, tuple[tuple[int, int, int] | None, Fernet]] = {}
         self._local = threading.local()
 
     # ------------------------------------------------------------------
@@ -333,9 +335,33 @@ class VaultManager:
                 return json.load(f)
         return {VAULTS_KEY: {}}
 
+    @property
+    def _registry(self) -> dict:
+        """
+        The vault registry, reread when another process or VaultManager changed the file.
+        A long-running web UI would otherwise save its old copy over vaults created since.
+        """
+        stamp = self._file_stamp(REGISTRY_PATH)
+        if self._registry_cache is None or stamp != self._registry_seen:
+            self._registry_cache = self._load_registry()
+            self._registry_seen = stamp
+        return self._registry_cache
+
+    @staticmethod
+    def _file_stamp(path: str) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size, st.st_ino
+
+    def _state_stamp(self, vault_name: str) -> tuple[int, int, int] | None:
+        return self._file_stamp(v2_vault.state_path(self._get_vault_dir(vault_name)))
+
     def _save_registry(self):
         """Persist the vault registry to disk."""
-        write_private(REGISTRY_PATH, json.dumps(self._registry, indent=2))
+        write_private(REGISTRY_PATH, json.dumps(self._registry_cache, indent=2))
+        self._registry_seen = self._file_stamp(REGISTRY_PATH)
 
     @staticmethod
     def parse_project_vault(name: str) -> tuple[str | None, str | None]:
@@ -651,8 +677,9 @@ class VaultManager:
             ValueError: If vault doesn't exist
             PermissionError: If user is not a member of this vault
         """
-        if name in self._vault_fernets:
-            return self._vault_fernets[name]
+        cached = self._vault_fernets.get(name)
+        if cached is not None and cached[0] == self._state_stamp(name):
+            return cached[1]
 
         if name not in self._registry[VAULTS_KEY]:
             raise ValueError(f"Vault '{name}' not found")
@@ -735,6 +762,7 @@ class VaultManager:
         vault_dir = self._get_vault_dir(vault_name)
         db_path = os.path.join(vault_dir, VAULT_DB_NAME)
         signer = self._v2_signer(master_fernet)
+        stamp = self._state_stamp(vault_name)  # before reading, so a change in between is noticed later
         v2 = v2_vault.V2Vault(vault_dir)
         if not v2.signer_is_active(signer):
             conn = sqlite3.connect(db_path)
@@ -764,7 +792,7 @@ class VaultManager:
         if cached != key and master_fernet is not None:
             self._cache_local_vault_key(db_path, signer.user_id, key, master_fernet)
         fernet = v2_vault.view_fernet(key)
-        self._vault_fernets[vault_name] = fernet
+        self._vault_fernets[vault_name] = (stamp, fernet)
         return fernet
 
     def _v2_change(self, vault_name: str, master_fernet: Fernet | None, change):
@@ -787,8 +815,6 @@ class VaultManager:
 
     def _check_permission(self, vault_name: str, action: str):
         """Verify the current user has permission to perform an action."""
-        if vault_name not in self._registry[VAULTS_KEY]:
-            self._registry = self._load_registry()
         identity = get_user_identity()
         if not identity:
             raise PermissionError(PERMISSION_ERROR_MSG)

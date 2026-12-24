@@ -2,6 +2,8 @@
 
 let adminToken = "";
 let cachedAudit = [];
+let cachedPeople = [];
+let me = {};
 
 function showBanner(kind, message) {
   const b = document.getElementById("banner");
@@ -77,11 +79,56 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function personName(id) {
+  return cachedPeople.find((x) => x.id === id)?.name || "";
+}
+
+/** Audit details such as "<principal id>:write" are easier to read with the name. */
+function describeDetail(detail) {
+  const [id, ...rest] = String(detail || "").split(":");
+  const name = personName(id);
+  return name ? [name, ...rest].join(": ") : detail;
+}
+
+/** An ID nobody needs to read: shown shortened, copied in full. */
+function idCell(id) {
+  const td = document.createElement("td");
+  const short = id.length > 14 ? id.slice(0, 8) + "…" : id;
+  const btn = UI.button(short, "btn-ghost btn-xs id-btn", async () => {
+    if (!(await UI.copy(id))) return UI.notify("ID", id);
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = short; }, 1200);
+  });
+  btn.title = "Copy " + id;
+  td.append(btn);
+  return td;
+}
+
+/** Refill the person pickers and vault suggestions, keeping what is selected. */
+function renderPickers(acls) {
+  const active = cachedPeople.filter((x) => x.active);
+  for (const select of document.querySelectorAll("select[data-people]")) {
+    const current = select.value;
+    select.replaceChildren(
+      UI.el("option", { value: "", textContent: "Choose a person" }),
+      ...active.map((x) => UI.el("option", { value: x.id, textContent: personLabel(x, active) }))
+    );
+    select.value = active.some((x) => x.id === current) ? current : "";
+  }
+  const vaults = [...new Set(acls.map((x) => x.vault_id))].sort();
+  document.getElementById("knownVaults").replaceChildren(...vaults.map((v) => UI.el("option", { value: v })));
+}
+
+function personLabel(person, all) {
+  const twin = all.some((x) => x.name === person.name && x.id !== person.id);
+  return twin ? `${person.name} (${person.id.slice(0, 8)})` : person.name;
+}
+
 function renderAudit() {
   const q = document.getElementById("auditFilter").value.trim().toLowerCase();
   const rows = cachedAudit.filter((x) => {
     if (!q) return true;
-    return [x.action, x.vault_name, x.principal_id, x.token_label, x.detail]
+    return [x.action, x.vault_name, x.principal_id, personName(x.principal_id), x.token_label, describeDetail(x.detail)]
       .some((v) => String(v || "").toLowerCase().includes(q));
   });
   const body = document.getElementById("auditBody");
@@ -95,8 +142,8 @@ function renderAudit() {
         timeCell(x.timestamp),
         textCell(x.action),
         textCell(x.vault_name, true),
-        textCell(x.principal_id || x.token_label, true),
-        textCell(x.detail),
+        textCell(personName(x.principal_id) || x.token_label),
+        textCell(describeDetail(x.detail)),
       ])
     )
   );
@@ -105,23 +152,31 @@ function renderAudit() {
 async function refreshAll() {
   if (!adminToken) return;
   try {
-    const [p, o, d, a, au] = await Promise.all([
+    const [who, p, o, d, a, au] = await Promise.all([
+      api("/api/v2/auth/verify"),
       api("/api/v2/org/principals"),
       api("/api/v2/org/offboarding"),
       api("/api/v2/org/devices"),
       api("/api/v2/org/acl"),
       api("/api/v2/org/audit?limit=100"),
     ]);
+    me = who;
     const principals = p.principals || [];
+    cachedPeople = principals;
     const offboarding = o.offboarding || [];
     const devices = d.devices || [];
     const acls = a.acl || [];
     cachedAudit = au.audit || [];
+    const canManage = me.org_role === "owner" || me.org_role === "org_admin";
+    document.getElementById("addPrincipalBtn").disabled = !canManage;
+    renderPickers(acls);
+    const vaultsOf = (id) => acls.filter((x) => x.principal_id === id).map((x) => x.vault_id).sort().join(", ");
+    const canOffboard = (x) => canManage && x.active && x.org_role !== "owner" && (x.org_role !== "org_admin" || me.org_role === "owner");
 
     const badge = document.getElementById("connBadge");
     badge.className = "badge badge-ok";
     badge.textContent = "Connected";
-    document.getElementById("statusText").textContent = location.host;
+    document.getElementById("statusText").textContent = `${me.name} (${ROLES[me.org_role] || "no role"})`;
 
     const activePrincipals = principals.filter((x) => x.active).length;
     const pendingOff = offboarding.filter((x) => x.status === "pending").length;
@@ -142,12 +197,12 @@ async function refreshAll() {
       ...(principals.length
         ? principals.map((x) =>
             makeRow([
-              textCell(x.id, true),
               textCell(x.name),
-              textCell(x.kind === "machine" ? "Machine" : "Person"),
-              textCell(ROLES[x.org_role] || x.org_role),
+              textCell(x.kind === "machine" ? "Machine (CI)" : ROLES[x.org_role] || x.org_role),
+              textCell(vaultsOf(x.id) || "None"),
               badgeCell(x.active ? "active" : "inactive", x.active ? "Active" : "Offboarded"),
-              x.active ? actionCell("Offboard", "btn-danger", () => offboard(x)) : textCell(""),
+              idCell(x.id),
+              canOffboard(x) ? actionCell("Offboard", "btn-danger", () => offboard(x)) : textCell(""),
             ])
           )
         : [emptyRow(6, "No one here yet.")])
@@ -157,13 +212,13 @@ async function refreshAll() {
       ...(offboarding.length
         ? offboarding.map((x) =>
             makeRow([
-              textCell(x.principal_id, true),
               textCell(x.name),
               badgeCell(
                 x.status,
                 `${OFFBOARDING[x.status] || x.status} · ${(x.vaults || []).filter((v) => v.removal_verified).length} of ${(x.vaults || []).length} vaults proven`
               ),
               timeCell(x.requested_at),
+              idCell(x.principal_id),
               x.status === "pending"
                 ? actionCell("Finish", "btn-ghost", () => completeOffboard(x.principal_id))
                 : textCell(""),
@@ -176,10 +231,10 @@ async function refreshAll() {
       ...(devices.length
         ? devices.map((x) =>
             makeRow([
-              textCell(x.id, true),
               textCell(x.principal_name || x.principal_id),
-              textCell(x.fingerprint, true),
               badgeCell(x.status, x.status === "active" ? "Active" : "Revoked"),
+              idCell(x.id),
+              textCell(x.fingerprint, true),
               x.status === "active" ? actionCell("Revoke", "btn-danger", () => revokeDevice(x)) : textCell(""),
             ])
           )
@@ -302,27 +357,98 @@ document.getElementById("connectBtn").addEventListener("click", connect);
 document.getElementById("refreshBtn").addEventListener("click", refreshAll);
 document.getElementById("auditFilter").addEventListener("input", renderAudit);
 
+/** Rows of "vault + access" inputs for the Add dialog. */
+function accessRow() {
+  const vault = UI.el("input", { type: "text", placeholder: "Vault name, e.g. app/prod" });
+  vault.setAttribute("list", "knownVaults");
+  vault.setAttribute("aria-label", "Vault name");
+  const perm = UI.el("select", {}, ...Object.entries(PERMS).map(([value, textContent]) => UI.el("option", { value, textContent })));
+  perm.setAttribute("aria-label", "Access");
+  perm.value = "write";
+  const row = UI.el("div", { className: "access-row" }, vault, perm);
+  row.read = () => ({ vault: vault.value.trim(), perm: perm.value });
+  return row;
+}
+
+function askNewPerson() {
+  return UI.openDialog((close) => {
+    const name = UI.el("input", { type: "text", id: "newName", placeholder: "e.g. Alice, or ci-prod", autocomplete: "off" });
+    const role = UI.el(
+      "select",
+      { id: "newRole" },
+      UI.el("option", { value: "member", textContent: "Member: syncs the vaults you choose" }),
+      UI.el("option", { value: "machine", textContent: "Machine: a CI job or server" }),
+      UI.el("option", { value: "auditor", textContent: "Auditor: sees this console, changes nothing" })
+    );
+    if (me.org_role === "owner") {
+      role.append(UI.el("option", { value: "org_admin", textContent: "Org admin: manages people and access" }));
+    }
+    const rows = UI.el("div", {}, accessRow());
+    const error = UI.el("div", { className: "alert alert-error hidden" });
+    const submit = () => {
+      const access = [...rows.children].map((r) => r.read()).filter((x) => x.vault);
+      if (!name.value.trim()) {
+        error.textContent = "Enter a name.";
+        error.classList.remove("hidden");
+        return name.focus();
+      }
+      return close({ name: name.value.trim(), role: role.value, access });
+    };
+    name.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    return [
+      UI.el("h2", { textContent: "Add a person or machine" }),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newName", textContent: "Name" }), name),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newRole", textContent: "Role" }), role),
+      UI.el(
+        "fieldset",
+        { className: "field" },
+        UI.el("legend", { textContent: "Vaults they may sync (optional)" }),
+        rows,
+        UI.button("Another vault", "btn-ghost btn-xs", () => rows.append(accessRow()))
+      ),
+      error,
+      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Add", "btn-primary", submit)),
+    ];
+  });
+}
+
 document.getElementById("addPrincipalBtn").addEventListener("click", async () => {
+  const person = await askNewPerson();
+  if (!person) return;
   try {
     const res = await api("/api/v2/org/principals", {
       method: "POST",
       body: JSON.stringify({
-        name: document.getElementById("pName").value,
-        kind: document.getElementById("pKind").value,
-        org_role: document.getElementById("pRole").value,
+        name: person.name,
+        kind: person.role === "machine" ? "machine" : "person",
+        org_role: person.role,
       }),
     });
-    document.getElementById("pName").value = "";
+    // The token can't be fetched again, so a failed grant must not hide it
+    const failed = [];
+    for (const { vault, perm } of person.access) {
+      await grantAccess(vault, res.principal.id, perm).catch((err) => failed.push(`${vault}: ${err.message}`));
+    }
     refreshAll();
-    if (res.token) {
-      await UI.showOnce({
-        title: `Access token for ${res.principal.name}`,
-        message: "Send it to them privately. The relay doesn't store it, so it can't be shown again.",
-        value: res.token,
-      });
+    await UI.showOnce({
+      title: `Send this to ${res.principal.name}`,
+      message: "Run this on their computer to connect. It contains their personal access token, so send it privately. "
+        + "It can't be shown again.",
+      value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
+    });
+    if (failed.length) showBanner("err", "Some access was not granted. " + failed.join("; "));
+    else if (person.role === "member" && person.access.length) {
+      showBanner("ok", `${res.principal.name} can now sync. To read secrets, a vault admin must also add their Sinduk ID to the vault.`);
     }
   } catch (err) { showBanner("err", err.message); }
 });
+
+function grantAccess(vault, principalId, perm) {
+  return api("/api/v2/vaults/" + encodeURIComponent(vault) + "/acl", {
+    method: "POST",
+    body: JSON.stringify({ principal_id: principalId, perm }),
+  });
+}
 
 document.getElementById("registerDeviceBtn").addEventListener("click", async () => {
   try {
@@ -341,14 +467,10 @@ document.getElementById("registerDeviceBtn").addEventListener("click", async () 
 
 document.getElementById("grantAclBtn").addEventListener("click", async () => {
   try {
-    const vault = document.getElementById("aVault").value;
-    await api("/api/v2/vaults/" + encodeURIComponent(vault) + "/acl", {
-      method: "POST",
-      body: JSON.stringify({
-        principal_id: document.getElementById("aPrincipal").value,
-        perm: document.getElementById("aPerm").value,
-      }),
-    });
+    const vault = document.getElementById("aVault").value.trim();
+    const person = document.getElementById("aPrincipal").value;
+    if (!vault || !person) return showBanner("err", "Enter a vault name and choose a person.");
+    await grantAccess(vault, person, document.getElementById("aPerm").value);
     showBanner("ok", "Access granted.");
     refreshAll();
   } catch (err) { showBanner("err", err.message); }
