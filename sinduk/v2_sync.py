@@ -67,6 +67,28 @@ def bundle_header(blob: bytes) -> dict[str, Any]:
         return {}
 
 
+def _content_id(membership_head: Any, record_digest: Any) -> str:
+    return f"{membership_head}:{record_digest}"
+
+
+def _local_content_id(state: dict[str, Any]) -> str:
+    head = replay_membership_log(state["membership_log"]).head_hash
+    return _content_id(head, compute_record_digest(state.get("records", [])))
+
+
+def local_sync_state(vault_dir: str) -> str:
+    """
+    Whether deleting this local copy would lose anything: "synced" (a shared copy had exactly
+    this content), "changed" (there are changes since the last sync) or "never" (never shared).
+    """
+    if not is_v2(vault_dir):
+        return "never"
+    state = V2Vault(vault_dir).state
+    if not state.get("last_bundle_hash"):
+        return "never"
+    return "synced" if state.get("synced_content") == _local_content_id(state) else "changed"
+
+
 def _merge_remote(v2: V2Vault, vault_name: str, blob: bytes) -> FolderPullResult | None:
     """Verify ``blob`` against pinned trust and merge it into the state (caller holds the lock).
 
@@ -95,6 +117,7 @@ def _merge_remote(v2: V2Vault, vault_name: str, blob: bytes) -> FolderPullResult
         return None
     # Local records the remote log no longer accepts (e.g. written before a key rotation)
     # are kept aside instead of being dropped, so their author can re-create them.
+    header = bundle_header(blob)
     rejected = [*local_state.get("rejected_records", []), *res.merge.rejected_local]
     v2.state = {
         **local_state,
@@ -105,6 +128,7 @@ def _merge_remote(v2: V2Vault, vault_name: str, blob: bytes) -> FolderPullResult
         "last_bundle_hash": res.bundle_hash,
         "trust": res.trust.to_dict(),
         "rejected_records": rejected,
+        "synced_content": _content_id(header.get("membership_head"), header.get("record_digest")),
     }
     return res
 
@@ -191,6 +215,7 @@ def _record_pushed(v2: V2Vault, blob: bytes, seq: int) -> None:
         **state,
         "bundle_seq": seq,
         "last_bundle_hash": new_hash,
+        "synced_content": _local_content_id(state),
         "trust": trust_from_log(log, replay_membership_log(log), seq, new_hash).to_dict(),
     }
 

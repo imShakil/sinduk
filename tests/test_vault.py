@@ -414,7 +414,6 @@ class TestRBAC:
         perms = ROLE_PERMISSIONS[VaultRole.ADMIN]
         assert "add_member" in perms
         assert "remove_member" in perms
-        assert "delete_vault" in perms
 
     def test_viewer_cannot_create_secret(self, vault_manager, master_fernet, user_identity, isolated_pacli_dir):
         vault_manager.create_vault("rbac-test", master_fernet=master_fernet)

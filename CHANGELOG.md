@@ -26,6 +26,8 @@ First beta of version 3. Try it with test data first: the cryptographic design h
   devices; recovery keys; secret history and rollback.
 - Admin console: add a person, grant vault access and copy a ready-to-run connect command in one step.
 - `sinduk sync push --replace-older` puts a newer vault back after the relay was restored from a backup.
+- Web UI: create a vault, get one shared with you, or remove one from this computer, all from the home screen. Removing
+  warns you when a vault holds something that was never synced.
 - Web UI: getting-started checklist, your Sinduk ID, two-way sync, light and dark themes shared with the admin console.
 
 ### Security

@@ -27,12 +27,12 @@ const { start, ok, done, C, R, HOME } = require('./lib'); const fs=require('fs')
   await p.goto(C); await p.fill('#setup-pw', 'Correct-Horse-9!x'); await p.fill('#setup-pw2', 'Correct-Horse-9!x'); await p.keyboard.press('Enter');
   await p.waitForSelector('.vault-folder-card');
   ok(await p.locator('#setup-guide li.done').count() === 0 && await p.locator('#setup-guide >> text=Create your identity').isVisible(), 'first-run guide starts at identity');
-  await p.click('button[title="Create new team vault"]'); await p.fill('#new-vault-name', 'team-infra'); await p.click('text=Create Vault');
+  await p.click('button[title="Create new team vault"]'); await p.fill('#new-vault-name', 'team-infra'); await p.click('#new-vault-submit');
   await p.waitForSelector('#identity-create:not(.hidden)'); ok(true, 'creating a vault without identity leads to identity setup');
   await p.fill('#identity-new-name', 'Alice'); await p.keyboard.press('Enter'); await p.waitForSelector('#identity-ready:not(.hidden)');
   await p.click('#identity-backdrop >> text=Copy'); ok((await p.evaluate(() => navigator.clipboard.readText())).startsWith('sinduk_id_'), 'sinduk_id copied');
   await c.shot('1-identity'); await p.keyboard.press('Escape');
-  await p.click('button[title="Create new team vault"]'); await p.fill('#new-vault-name', 'team-infra'); await p.click('text=Create Vault');
+  await p.click('button[title="Create new team vault"]'); await p.fill('#new-vault-name', 'team-infra'); await p.click('#new-vault-submit');
   await p.waitForSelector('#vault-badge-row:not(.hidden)');
   await p.click('.topbar >> text=Add'); await p.click('[data-type=token]'); await p.fill('#edit-label', 'API "key" <b>'); await p.fill('#edit-token', 'tok"en<1>'); await p.click('text=Save Secret');
   await p.waitForSelector('.secret-card'); ok((await p.textContent('.secret-card-label')) === 'API "key" <b>', 'label shown literally');
@@ -57,8 +57,19 @@ const { start, ok, done, C, R, HOME } = require('./lib'); const fs=require('fs')
   ok(await p.locator('.secret-card img').count() === 0, 'and is not rendered as HTML');
   await p.locator('.secret-card', { hasText: 'API' }).click(); await p.click('#view-backdrop >> text=Delete'); await c.shot('1-delete'); await p.click('dialog button:has-text("Delete")');
   await p.waitForFunction(() => document.querySelectorAll('.secret-card').length === 2); ok(true, 'delete works through the dialog');
-  await p.click('#vault-badge-row >> text=Team'); await p.click('#delete-vault-btn'); ok(await p.locator('dialog button:has-text("Delete vault")').isDisabled(), 'vault delete needs the name typed');
-  await p.fill('dialog input', 'team-infra'); await p.click('dialog button:has-text("Delete vault")'); await p.waitForFunction(() => document.querySelectorAll('.vault-folder-card').length === 1); ok(true, 'vault deleted');
+  // remove and get back
+  const home = () => p.click('.explorer-toolbar >> text=All Vaults'), card = p.locator('.vault-folder-card:has-text("team-infra")');
+  await home(); await card.hover(); await card.locator('.vault-remove-btn').click(); await p.click('dialog button:has-text("Cancel")'); ok(await card.count() === 1, 'cancel keeps the vault');
+  await p.request.post(C + '/api/vaults/team-infra/secrets', { data: { label: 'late', type: 'token', secret: 'x' }, headers: { Origin: C } });
+  await card.click(); await p.waitForSelector('.secret-card:has-text("late")'); await p.click('#vault-badge-row >> text=Sync'); await p.waitForFunction(() => /Synced|up to date/.test(document.getElementById('global-toast')?.textContent));
+  await home(); await card.hover(); await card.locator('.vault-remove-btn').click(); await c.shot('4-remove'); await p.click('dialog button:text-is("Remove")');
+  await p.waitForFunction(() => !document.body.textContent.includes('Got team-infra') && document.querySelectorAll('.vault-remove-btn').length === 0); ok(true, 'a synced vault is removed after one question');
+  await p.click('.vault-new-card'); await p.click('#vault-tab-get'); await p.fill('#get-vault-name', 'no-such-vault'); await p.click('#new-vault-submit'); ok(/no access/.test(await p.textContent('#new-vault-error:not(.hidden)')), 'getting an unknown vault explains why');
+  await c.shot('4-get'); await p.fill('#get-vault-name', 'team-infra'); await p.keyboard.press('Enter'); await p.waitForSelector('.secret-card:has-text("late")'); ok(true, 'a shared vault can be fetched from the UI');
+  await home(); await p.click('.vault-new-card'); await p.fill('#new-vault-name', 'only-here'); await p.request.post(C + '/api/sync/config', { data: {}, headers: { Origin: C } }); await p.click('#new-vault-submit'); await p.waitForSelector('#breadcrumb-current:has-text("only-here")');
+  await p.click('#vault-badge-row >> text=Team'); await p.click('text=Remove from this computer'); await p.click('dialog button:text-is("Remove")');
+  ok(await p.locator('dialog button:has-text("Remove anyway")').isDisabled(), 'the only copy needs its name typed'); await p.fill('dialog input', 'only-here'); await p.click('dialog button:has-text("Remove anyway")');
+  await p.waitForFunction(() => document.querySelectorAll('.vault-remove-btn').length === 1); ok(true, 'and is then removed');
   await p.click('.topbar >> text=SSH'); await p.click('text=Stored Servers'); ok(await p.locator('#ssh-panel-stored.active').count() === 1, 'tabs work'); await p.keyboard.press('Escape');
   await p.click('.topbar >> text=Sign out'); await p.waitForSelector('#login-overlay:not(.hidden)'); await p.fill('#login-pw', 'Correct-Horse-9!x'); await p.keyboard.press('Enter'); await p.waitForSelector('.vault-folder-card'); ok(true, 'vaults load right after signing in');
   for (const [n, s] of [['admin', a], ['client', c]]) { ok(!s.bad.length, `${n}: no script/CSP errors ${s.bad.slice(0,4).join(' | ')}`); ok(!s.ext.length, `${n}: no outside requests ${s.ext[0]||''}`); await s.b.close(); }

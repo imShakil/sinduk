@@ -434,19 +434,29 @@ def audit_log(vault_name, limit):
 
 @team.command("delete-vault")
 @click.argument("name")
-@click.confirmation_option(prompt="Are you sure you want to permanently delete this vault and all its secrets?")
+@click.option("--yes", is_flag=True, help="Don't ask for confirmation.")
 @master_password_required
-def delete_vault_cmd(name):
-    """Permanently delete a vault and all its secrets."""
-    store = SecretStore()
-    store.require_fernet()
+def delete_vault_cmd(name, yes):
+    """Remove a vault from this computer. Shared copies are not affected."""
+    from ..v2_sync import local_sync_state
 
+    SecretStore().require_fernet()
     vm = VaultManager()
-    try:
-        vm.delete_vault(name)
-        click.echo(f"🗑️  Vault '{name}' has been permanently deleted.")
-    except (ValueError, PermissionError) as e:
-        click.echo(f"❌ {e}")
+    if vm.get_vault(name) is None:
+        click.echo(f"❌ Vault '{name}' not found")
+        return
+    state = local_sync_state(vm._get_vault_dir(name))
+    if state == "never":
+        click.echo("⚠️  This vault was never synced: this is the only copy on record, and it can't be recovered.")
+    elif state == "changed":
+        click.echo("⚠️  Changes made since the last sync will be lost. Run 'sinduk sync push' first to keep them.")
+    else:
+        click.echo(f"The shared copy stays. Get it back any time with 'sinduk sync pull {name}'.")
+    if not yes and not click.confirm(f"Remove vault '{name}' from this computer?"):
+        click.echo("Cancelled.")
+        return
+    vm.delete_vault(name)
+    click.echo(f"🗑️  Vault '{name}' has been removed from this computer.")
 
 
 def _resolve_team_relay(server_url: str | None, token: str | None) -> tuple[str, str]:

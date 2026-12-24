@@ -446,24 +446,37 @@
   <div id="new-vault-backdrop" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-header">
-        <h3>Create Team Vault</h3>
+        <h3>New vault</h3>
         <button type="button" class="modal-close" aria-label="Close" data-click="closeNewVaultModal()"><i data-icon="x"></i></button>
       </div>
       <div class="modal-body">
-        <div class="field">
-          <label for="new-vault-name">Vault Name <span class="required-tag">*</span></label>
-          <input type="text" id="new-vault-name" placeholder="e.g. team-infra, prod-keys" autocomplete="off" />
-          <span class="help-text">Alphanumeric with hyphens/underscores only.</span>
+        <div class="tabs">
+          <button type="button" id="vault-tab-create" class="tab-btn active" data-click="pickVaultTab('create', this)">Create new</button>
+          <button type="button" id="vault-tab-get" class="tab-btn" data-click="pickVaultTab('get', this)">Get a shared vault</button>
         </div>
-        <div class="field">
-          <label for="new-vault-desc">Description <span class="optional-tag">optional</span></label>
-          <input type="text" id="new-vault-desc" placeholder="e.g. Shared keys for DevOps team" autocomplete="off" />
+        <div id="vault-panel-create" class="tab-panel active">
+          <div class="field">
+            <label for="new-vault-name">Vault name <span class="required-tag">*</span></label>
+            <input type="text" id="new-vault-name" placeholder="e.g. team-infra or app/prod" autocomplete="off" data-enter="submitNewVault()" />
+            <span class="help-text">Letters, numbers, hyphens and underscores. Use project/environment to group vaults.</span>
+          </div>
+          <div class="field">
+            <label for="new-vault-desc">Description <span class="optional-tag">optional</span></label>
+            <input type="text" id="new-vault-desc" placeholder="e.g. Shared keys for DevOps team" autocomplete="off" data-enter="submitNewVault()" />
+          </div>
+        </div>
+        <div id="vault-panel-get" class="tab-panel">
+          <p class="help-text">For a vault a teammate added you to, or one you removed from this computer.</p>
+          <div class="field">
+            <label for="get-vault-name">Vault name <span class="required-tag">*</span></label>
+            <input type="text" id="get-vault-name" placeholder="The exact name your teammate uses" autocomplete="off" data-enter="submitNewVault()" />
+          </div>
         </div>
         <div id="new-vault-error" class="alert alert-error hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" data-click="closeNewVaultModal()">Cancel</button>
-        <button class="btn btn-primary" data-click="doCreateVault()">Create Vault</button>
+        <button type="button" class="btn btn-ghost" data-click="closeNewVaultModal()">Cancel</button>
+        <button type="button" id="new-vault-submit" class="btn btn-primary" data-click="submitNewVault()">Create vault</button>
       </div>
     </div>
   </div>
@@ -543,7 +556,7 @@
         <div id="team-msg" class="alert hidden" style="margin-top:.75rem"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-danger btn-sm" id="delete-vault-btn" data-click="doDeleteCurrentVault()"><i data-icon="trash-2"></i> Delete Vault</button>
+        <button type="button" class="btn btn-danger btn-sm" data-click="removeCurrentVault()"><i data-icon="trash-2"></i> Remove from this computer</button>
         <button class="btn btn-ghost" data-click="closeTeamModal()">Close</button>
       </div>
     </div>

@@ -210,8 +210,12 @@ class TestVaultWebApi:
         )
         assert res_rem.status_code == 200
 
-        # 6. Delete vault
-        res_del_vault = client.delete("/api/vaults/mem-team", headers=self.HEADERS, base_url=self.BASE_URL)
+        # 6. Remove the vault: refused while this is the only copy, unless that is accepted
+        refused = client.delete("/api/vaults/mem-team", headers=self.HEADERS, base_url=self.BASE_URL)
+        assert refused.status_code == 409 and refused.get_json()["sync_state"] == "never"
+        res_del_vault = client.delete(
+            "/api/vaults/mem-team?lose_unsynced=1", headers=self.HEADERS, base_url=self.BASE_URL
+        )
         assert res_del_vault.status_code == 200
 
     def test_vault_identity_endpoint(self, app_client, master_fernet):

@@ -1908,6 +1908,7 @@
 }
 
 .vault-folder-card {
+    position: relative;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -2124,4 +2125,40 @@
 .setup-guide .done .setup-mark {
     background: var(--accent-subtle);
     color: var(--accent);
+}
+
+.vault-remove-btn {
+    position: absolute;
+    right: 1rem;
+    bottom: 1rem;
+    opacity: 0;
+}
+
+.vault-folder-card:hover .vault-remove-btn,
+.vault-remove-btn:focus-visible {
+    opacity: 1;
+}
+
+.vault-remove-btn:hover {
+    border-color: var(--red);
+    color: var(--red);
+}
+
+.vault-new-card {
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    min-height: 8rem;
+    border-style: dashed;
+    border-color: var(--border2);
+    background: none;
+    color: var(--muted2);
+    font: inherit;
+    font-weight: 600;
+}
+
+@media (hover: none) {
+    .vault-remove-btn {
+        opacity: 1;
+    }
 }

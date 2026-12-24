@@ -912,15 +912,19 @@ def _register_delete_vault_route(app, vault_manager, require_auth):
     @app.route("/api/vaults/<path:vault_name>", methods=["DELETE"])
     @require_auth
     def delete_vault(vault_name):
+        """Remove this computer's copy; ?lose_unsynced=1 is needed when nothing else has its content."""
+        from ..v2_sync import local_sync_state
+
         try:
+            if vault_manager.get_vault(vault_name) is None:
+                return jsonify({"error": f"Vault '{vault_name}' not found"}), 404
+            state = local_sync_state(vault_manager._get_vault_dir(vault_name))
+            if state != "synced" and request.args.get("lose_unsynced") != "1":
+                return jsonify({"error": "This vault has content that isn't synced", "sync_state": state}), 409
             vault_manager.delete_vault(vault_name)
-            return jsonify({"success": True, "message": f"Vault '{vault_name}' deleted"})
-        except PermissionError as e:
-            return jsonify({"error": str(e)}), 403
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 404
+            return jsonify({"success": True, "message": f"Vault '{vault_name}' removed from this computer"})
         except Exception as e:
-            logger.error(f"Error deleting vault: {e}")
+            logger.error(f"Error removing vault: {e}")
             return jsonify({"error": str(e)}), 500
 
 

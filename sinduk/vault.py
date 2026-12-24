@@ -80,7 +80,6 @@ ROLE_PERMISSIONS = {
         "add_member",
         "remove_member",
         "set_role",
-        "delete_vault",
         "rotate_key",
     },
 }
@@ -627,19 +626,14 @@ class VaultManager:
 
     def delete_vault(self, name: str):
         """
-        Delete a vault and all its data.
-
-        Args:
-            name: Vault name
+        Delete this computer's copy of a vault. Any member may: the shared copy and other members'
+        copies are untouched. Check local_sync_state() first, as this may be the only copy.
 
         Raises:
             ValueError: If vault doesn't exist
-            PermissionError: If caller is not admin
         """
         if name not in self._registry[VAULTS_KEY]:
             raise ValueError(f"Vault '{name}' not found")
-
-        self._check_permission(name, "delete_vault")
 
         vault_dir = self._get_vault_dir(name)
 
@@ -824,8 +818,7 @@ class VaultManager:
 
         if not os.path.exists(db_path):
             raise ValueError(f"Vault '{vault_name}' not found")
-        if action != "delete_vault":
-            self._require_v2(vault_name)
+        self._require_v2(vault_name)
 
         conn = sqlite3.connect(db_path)
         row = conn.execute("SELECT role FROM members WHERE user_id = ?", (identity["user_id"],)).fetchone()

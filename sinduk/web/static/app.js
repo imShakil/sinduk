@@ -224,9 +224,15 @@ function renderVaultFolders() {
       </div>
       <div class="vault-folder-name">${esc(v.name)}</div>
       <div class="vault-folder-meta">${v.secret_count ?? 0} secret${v.secret_count === 1 ? '' : 's'}${v.description ? ' · ' + esc(v.description) : ''}</div>
+      <button type="button" class="card-action-btn vault-remove-btn" title="Remove from this computer" aria-label="Remove ${esc(v.name)} from this computer" data-click="removeVault($id)" data-id="${esc(v.name)}">${icon('trash-2')}</button>
     </div>`).join('');
 
-  grid.innerHTML = personalCard + vaultCards;
+  const newCard = `
+    <button type="button" class="vault-folder-card vault-new-card" data-click="openNewVaultModal()">
+      ${icon('plus')} <span>New vault</span>
+    </button>`;
+
+  grid.innerHTML = personalCard + vaultCards + newCard;
   updateExplorerVisibility();
 }
 
@@ -244,7 +250,7 @@ async function renderSetupGuide() {
   const vault = S.vaults.find(v => v.sync_status?.last_push_at || v.sync_status?.last_pull_at) || S.vaults[0];
   const steps = [
     { done: Boolean(identity.sinduk_id), title: 'Create your identity', text: 'It signs your changes and lets others share with you.', label: 'Create', run: 'openIdentityModal()' },
-    { done: S.vaults.length > 0, title: 'Create a team vault', text: 'Or ask a teammate to add you to theirs.', label: 'New vault', run: 'openNewVaultModal()' },
+    { done: S.vaults.length > 0, title: 'Create a team vault', text: 'Or get one a teammate added you to.', label: 'New vault', run: 'openNewVaultModal()' },
     { done: sync.has_token && Boolean(sync.server_url), title: 'Connect a sync server', text: 'Your relay admin gives you the address and token.', label: 'Connect', run: 'openSyncModal()' },
     { done: Boolean(vault?.sync_status?.last_push_at || vault?.sync_status?.last_pull_at), title: 'Sync the vault', text: 'Secrets are encrypted before they leave this computer.', label: 'Sync now', run: 'syncFromGuide($id)' },
   ];
@@ -1692,14 +1698,52 @@ function showToast(msg, type = 'success') {
 // Vault Creation (Phase 3)
 // ------------------------------------------------------------------
 function openNewVaultModal() {
-  document.getElementById('new-vault-name').value = '';
-  document.getElementById('new-vault-desc').value = '';
-  hide('new-vault-error');
+  for (const id of ['new-vault-name', 'new-vault-desc', 'get-vault-name']) document.getElementById(id).value = '';
   show('new-vault-backdrop');
-  document.getElementById('new-vault-name').focus();
+  pickVaultTab('create', document.getElementById('vault-tab-create'));
+}
+
+function pickVaultTab(panel, btn) {
+  hide('new-vault-error');
+  switchTab('vault', panel, btn);
+  document.getElementById('new-vault-submit').textContent = panel === 'get' ? 'Get vault' : 'Create vault';
+  document.getElementById(panel === 'get' ? 'get-vault-name' : 'new-vault-name').focus();
+}
+
+function submitNewVault() {
+  return document.getElementById('vault-panel-get').classList.contains('active') ? getSharedVault() : doCreateVault();
 }
 
 function closeNewVaultModal() { hide('new-vault-backdrop'); }
+
+async function askForIdentity(why) {
+  closeNewVaultModal();
+  await openIdentityModal();
+  showMsg('identity-msg', 'info', why);
+}
+
+async function getSharedVault() {
+  const name = val('get-vault-name').toLowerCase();
+  if (!name) return showMsg('new-vault-error', 'error', 'Vault name is required.');
+  if (S.vaults.some(v => v.name === name)) return showMsg('new-vault-error', 'error', 'This vault is already on this computer.');
+  hide('new-vault-error');
+  const identity = await api('GET', '/api/identity');
+  if (!identity?.sinduk_id) return askForIdentity('Create your identity, then send the ID to a vault admin so they can add you.');
+
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(name)}/sync/pull`);
+  if (res?.reason === 'no_config') {
+    closeNewVaultModal();
+    return handleSyncFailure('Get vault', res);
+  }
+  if (res?.reason === 'not_found') {
+    return showMsg('new-vault-error', 'error', 'There is no vault with this name, or you have no access to it. Check the exact name, or ask your org admin to give you access.');
+  }
+  if (!res?.success) return showMsg('new-vault-error', 'error', res?.error || 'The server did not respond.');
+  closeNewVaultModal();
+  await loadVaults();
+  await openVaultFolder(name);
+  showToast(`Got ${name}`);
+}
 
 async function doCreateVault() {
   const name = val('new-vault-name').toLowerCase();
@@ -1709,9 +1753,7 @@ async function doCreateVault() {
 
   const res = await api('POST', '/api/vaults', { name, description });
   if (res?.reason === 'no_identity') {
-    closeNewVaultModal();
-    await openIdentityModal();
-    return showMsg('identity-msg', 'info', 'Create your identity first; vault changes are signed with it.');
+    return askForIdentity('Create your identity first; vault changes are signed with it.');
   }
   if (res?.success) {
     closeNewVaultModal();
@@ -1811,8 +1853,6 @@ async function loadTeamDetails() {
   S.members = members;
 
   const isAdmin = S.myIdentity?.role === 'admin';
-  const deleteBtn = document.getElementById('delete-vault-btn');
-  if (deleteBtn) deleteBtn.style.display = isAdmin ? 'inline-flex' : 'none';
   const addBtn = document.getElementById('add-member-toggle-btn');
   if (addBtn) addBtn.style.display = isAdmin ? 'inline-flex' : 'none';
 
@@ -1919,28 +1959,38 @@ async function doRemoveMember(userId) {
   }
 }
 
-async function doDeleteCurrentVault() {
-  if (!S.currentVault) return;
-  const confirmed = await UI.confirm({
-    title: 'Delete this vault?',
-    message: 'The vault and all its secrets are deleted from this computer. '
-      + 'Copies on the sync server and on other members\u2019 computers are not affected.',
-    confirmLabel: 'Delete vault',
+/** Remove this computer's copy. Asks for the name when the vault has content nobody else has. */
+async function removeVault(name) {
+  const url = `/api/vaults/${encodeURIComponent(name)}`;
+  const shared = await UI.confirm({
+    title: `Remove “${name}” from this computer?`,
+    message: 'Copies on the sync server and on other members\u2019 computers are not affected.',
+    confirmLabel: 'Remove',
     danger: true,
-    typeToConfirm: S.currentVault,
   });
-  if (!confirmed) return;
-  const res = await api('DELETE', `/api/vaults/${encodeURIComponent(S.currentVault)}`);
-  if (res?.success) {
-    closeTeamModal();
-    S.currentVault = '';
-    S.view = 'folders';
-    await loadVaults();
-    await loadSecrets();
-    showToast('Vault deleted.');
-  } else {
-    showMsg('team-msg', 'error', res?.error || 'Failed to delete vault.');
+  if (!shared) return;
+  let res = await api('DELETE', url);
+  if (res?.sync_state) {
+    const lost = res.sync_state === 'never'
+      ? 'This vault was never synced, so this is the only copy. All its secrets will be lost for good.'
+      : 'It has changes that were never synced. They will be lost. To keep them, cancel and sync the vault first.';
+    const confirmed = await UI.confirm({
+      title: 'Some of this exists only here', message: lost, confirmLabel: 'Remove anyway', danger: true, typeToConfirm: name,
+    });
+    if (!confirmed) return;
+    res = await api('DELETE', `${url}?lose_unsynced=1`);
   }
+  if (!res?.success) return UI.notify('Not removed', res?.error || 'The vault could not be removed.');
+  closeTeamModal();
+  S.currentVault = '';
+  S.view = 'folders';
+  await loadVaults();
+  await loadSecrets();
+  showToast(`${name} removed from this computer`);
+}
+
+function removeCurrentVault() {
+  return S.currentVault ? removeVault(S.currentVault) : undefined;
 }
 
 // ------------------------------------------------------------------

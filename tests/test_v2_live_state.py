@@ -379,3 +379,34 @@ def test_replace_older_never_overwrites_a_copy_that_is_not_older(team):
         vm.save_secret("prod", "FROM_ALICE", "a", "token", alice.fernet)
         push_v2("prod", shared, alice.fernet, replace_older=True)  # newer copy: merged as usual
     assert {"FROM_BOB", "FROM_ALICE"} <= set(alice.secrets("prod"))
+
+
+def test_sync_state_tells_whether_the_local_copy_is_the_only_one(team):
+    from sinduk.v2_sync import local_sync_state
+
+    alice, bob, _, share = team
+
+    def state(client):
+        with client.active() as vm:
+            return local_sync_state(vm._get_vault_dir("prod"))
+
+    assert state(alice) == "never"
+    _add(alice, "prod", bob, "viewer")
+    alice.push("prod", share)
+    bob.pull("prod", share)
+    assert (state(alice), state(bob)) == ("synced", "synced")
+    with alice.active() as vm:
+        vm.save_secret("prod", "NEW", "n", "token", alice.fernet)
+    assert state(alice) == "changed"
+    alice.pull("prod", share)  # pulling doesn't send the change
+    assert state(alice) == "changed"
+    alice.push("prod", share)
+    assert state(alice) == "synced"
+
+    # Any member may drop their own copy, and get it back
+    bob.pull("prod", share)
+    with bob.active() as vm:
+        vm.delete_vault("prod")
+        assert vm.get_vault("prod") is None
+    bob.pull("prod", share)
+    assert bob.secrets("prod")["NEW"] == "n"
