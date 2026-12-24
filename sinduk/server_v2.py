@@ -306,20 +306,26 @@ class SyncServerV2Store:
         ]
 
     def _refresh_offboarding(self, only_vault: str | None = None) -> None:
+        """Check pending offboardings against the stored bundles, and complete the proven ones."""
         for off in self.meta.list_offboarding():
-            if off["status"] != "pending":
+            if off["status"] == "pending":
+                self._refresh_pending_offboarding(off["principal_id"], only_vault)
+
+    def _refresh_pending_offboarding(self, principal_id: str, only_vault: str | None) -> None:
+        principal = self.meta.get_principal(principal_id) or {}
+        subject = principal.get("sinduk_user_id") or ""
+        for req in self.meta.list_offboarding_vault_requests(principal_id):
+            if only_vault and req["vault_id"] != only_vault:
                 continue
-            principal = self.meta.get_principal(off["principal_id"]) or {}
-            subject = principal.get("sinduk_user_id") or ""
-            requests = self.meta.list_offboarding_vault_requests(off["principal_id"])
-            for req in requests:
-                if req["removal_verified_at"] is not None or (only_vault and req["vault_id"] != only_vault):
-                    continue
-                current = self.blobs.get_blob(req["vault_id"])
-                if current is not None and removal_verified(current[0], subject, req["genesis_hash"] or None):
-                    self.meta.mark_vault_request_verified(req["id"])
-            if subject and self._all_removals_verified(off["principal_id"]):
-                self.meta.complete_offboarding(off["principal_id"])
+            if req["removal_verified_at"] is None and self._bundle_proves_removal(req, subject):
+                self.meta.mark_vault_request_verified(req["id"])
+        if subject and self._all_removals_verified(principal_id):
+            self.meta.complete_offboarding(principal_id)
+
+    def _bundle_proves_removal(self, req: dict, subject: str) -> bool:
+        """The vault's stored bundle has a signed removal of the subject, followed by a key rotation."""
+        current = self.blobs.get_blob(req["vault_id"])
+        return current is not None and removal_verified(current[0], subject, req["genesis_hash"] or None)
 
     def _all_removals_verified(self, principal_id: str) -> bool:
         steps = self.offboarding_progress(principal_id)
