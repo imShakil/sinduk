@@ -61,7 +61,7 @@ function bindBackdrops() {
   };
   for (const [id, close] of Object.entries(closers)) {
     const backdrop = document.getElementById(id);
-    backdrop?.addEventListener('click', e => { if (e.target === backdrop) close(); });
+    backdrop?.addEventListener('click', async e => { if (e.target === backdrop) await close(); });
   }
 }
 
