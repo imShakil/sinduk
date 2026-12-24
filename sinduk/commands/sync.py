@@ -1,5 +1,5 @@
 """
-CLI commands for vault sync — push/pull encrypted vault data to shared locations or a self-hosted sinduk server.
+CLI commands for vault sync — push/pull signed Bundle v2 vaults via a relay, shared folder or S3.
 """
 
 import os
@@ -7,14 +7,11 @@ import time
 import click
 from getpass import getpass
 from ..store import SecretStore
-from ..vault import VaultManager, get_user_identity, linked_device_id
+from ..vault import VaultManager
 from ..sync_client import (
     get_sync_config,
     set_sync_config,
     resolve_server_params,
-    push_to_server,
-    pull_from_server,
-    get_server_status,
     validate_sync_server,
 )
 from ..log import get_logger
@@ -27,7 +24,7 @@ NO_MASTER_KEY_MSG = "❌ Master key is not loaded."
 
 @click.group()
 def sync():
-    """🔄 Sync vaults — push and pull encrypted vault backups to shared paths or a self-hosted server."""
+    """🔄 Sync vaults — push and pull signed, end-to-end encrypted bundles (relay, folder or S3)."""
     pass
 
 
@@ -98,476 +95,329 @@ def sync_config_show():
 
 # ------------------------------------------------------------------
 # Push / Pull / Status Helpers
+#
+# Every write goes through Bundle v2 over a Transport (relay /api/v2, folder or S3): bundles are
+# signed and end-to-end encrypted under the vault key, never under a token or a sync password
+# (#146). v1 files can only be imported read-only from a folder, until the vault is migrated.
 # ------------------------------------------------------------------
 
 
-def _pull_from_server_handler(vault_name: str, server_url: str, token: str, store_fernet, overwrite: bool):
-    """Handle pulling and importing a vault from a sync server."""
-    click.echo(f"☁️ Pulling vault '{vault_name}' from {server_url}...")
-    try:
-        blob, meta = pull_from_server(vault_name, server_url, token)
-        if meta.get("not_modified") or blob is None:
-            click.echo("✅ Vault is already up-to-date (no changes on server).")
-            return
-
-        vm = VaultManager()
-        stats = vm.import_vault_backup(vault_name, blob, token, store_fernet, merge=not overwrite)
-        vm.update_sync_status(
-            vault_name,
-            last_pull_at=int(time.time()),
-            last_pull_version=meta.get("version"),
-            last_pull_checksum=meta.get("checksum"),
-            server_url=server_url,
-        )
-
-        v_str = f"v{meta['version']}" if meta.get("version") else ""
-        by_str = f"by {meta['updated_by']}" if meta.get("updated_by") else ""
-        click.echo(
-            f"✅ Pulled vault '{vault_name}' {v_str} {by_str}: "
-            f"{stats['imported']} imported, {stats['skipped']} skipped."
-        )
-        logger.info(f"Pulled vault '{vault_name}' from server: {stats}")
-    except Exception as e:
-        click.echo(f"❌ Server pull failed: {e}")
-        logger.error(f"Server pull error: {e}")
+def _parse_s3_url(s3_url: str) -> tuple[str, str]:
+    """Split ``s3://bucket/prefix`` into (bucket, prefix)."""
+    if not s3_url.startswith("s3://") or not s3_url[5:].strip("/"):
+        raise click.BadParameter("Use the form s3://bucket[/prefix].", param_hint="--s3")
+    bucket, _, prefix = s3_url[5:].partition("/")
+    return bucket, prefix
 
 
-def _pull_v2_folder_if_present(vault_name: str, source_path: str, store_fernet=None) -> bool:
+def _resolve_transport(path: str | None, server_url: str | None, token: str | None, s3_url: str | None):
+    """Pick the transport: an explicit folder or S3 target wins over the configured relay.
+
+    Returns (transport, description, server_url_for_status) or None after printing why not.
     """
-    If a Bundle v2 (.sinduk2) exists in source_path, verify it, merge it into the local v2
-    state and rebuild the vault's SQLite view. Returns True if handled.
-    """
-    from ..core.folder_sync import folder_bundle_path
-    from ..v2_vault import is_v2, state_path
+    from ..core.transport import FolderTransport
+    from ..sync_client import RelayTransport
 
-    if not os.path.exists(folder_bundle_path(source_path, vault_name)):
-        return False
+    if path:
+        folder = os.path.expanduser(path)
+        return FolderTransport(folder), folder, None
+    if s3_url:
+        from ..s3_transport import S3Transport
 
-    vm = VaultManager()
-    vault_dir = vm._get_vault_dir(vault_name)
-    os.makedirs(vault_dir, mode=0o700, exist_ok=True)
-    first_contact = not is_v2(vault_dir)
-    if first_contact:
-        with open(state_path(vault_dir), "x", encoding="utf-8") as f:
-            f.write("{}")
-    try:
-        res = _merge_pulled_bundle(vault_name, source_path, vault_dir)
-    except BaseException:
-        if first_contact:
-            os.remove(state_path(vault_dir))
-        raise
-    if res is None:
-        return True
-
-    genesis = res.membership_log[0]
-    vm.adopt_v2_vault(vault_name, genesis["vault_id"], genesis["author"])
-    if store_fernet is not None:
-        vm.refresh_v2_view(vault_name, store_fernet)
-
-    click.echo(f"✅ Pulled Bundle v2 for '{vault_name}' (seq {res.bundle_seq}, {len(res.merge.records)} records).")
-    if res.merge.conflicts:
-        click.echo(f"⚠️  Conflicts resolved deterministically for: {', '.join(res.merge.conflicts)}")
-    if res.merge.rejected_local:
-        ids = ", ".join(str(r.get("id")) for r in res.merge.rejected_local)
-        click.echo(f"⚠️  Local changes no longer valid under the team's current key were set aside: {ids}")
-    return True
-
-
-def _merge_pulled_bundle(vault_name: str, source_path: str, vault_dir: str):
-    """Verify the folder bundle against pinned trust and merge it into the state (under its lock).
-
-    Returns the pull result, or None when there is nothing new and local membership
-    changes are waiting to be pushed.
-    """
-    from ..core.folder_sync import pull_folder_v2
-    from ..trust_store import check_pinned_genesis, trust_from_local_state
-    from ..v2_vault import V2Vault
-
-    with V2Vault.editing(vault_dir) as v2:
-        local_state = v2.state
-        trust = trust_from_local_state(local_state)
-        res = pull_folder_v2(
-            source_path,
-            vault_name,
-            local_records=local_state.get("records", []),
-            expected_vault_id=local_state.get("vault_id"),
-            trust=trust,
-            self_user_id=(get_user_identity() or {}).get("user_id"),
-            self_device_id=linked_device_id(get_user_identity() or {}),
-        )
-        if trust is None:
-            check_pinned_genesis(res.membership_log)
-        unpushed_ops = trust is not None and len(local_state.get("membership_log", [])) > trust.membership_len
-        if unpushed_ops and trust is not None and res.bundle_hash != trust.bundle_hash:
-            raise click.ClickException(
-                f"Vault '{vault_name}' has membership changes that aren't pushed, and the shared copy changed too. "
-                "Membership forks aren't merged: an admin must redo one side's member changes."
-            )
-        if unpushed_ops:
-            click.echo(f"ℹ️  Nothing new for '{vault_name}'; your unpushed membership changes are kept.")
+        bucket, prefix = _parse_s3_url(s3_url)
+        return S3Transport(bucket, prefix), s3_url, None
+    if server_url:
+        if not token:
+            click.echo(NO_TOKEN_MSG)
+            click.echo("   Use --token <tok> or 'sinduk sync config set --token <tok>'.")
             return None
-        # Local records the remote log no longer accepts (e.g. written before a key rotation)
-        # are kept aside instead of being dropped, so their author can re-create them.
-        rejected = [*local_state.get("rejected_records", []), *res.merge.rejected_local]
-        v2.state = {
-            **local_state,
-            "vault_id": local_state.get("vault_id") or res.membership_log[0]["vault_id"],
-            "membership_log": res.membership_log,
-            "records": res.merge.records,
-            "bundle_seq": res.bundle_seq,
-            "last_bundle_hash": res.bundle_hash,
-            "trust": res.trust.to_dict(),
-            "rejected_records": rejected,
-        }
-    return res
+        return RelayTransport(server_url, token), server_url, server_url
+    click.echo(
+        "❌ Please specify --to/--from <directory_path>, --s3 s3://bucket/prefix, "
+        "or configure a sync server with 'sinduk sync config set'."
+    )
+    return None
 
 
 def _push_v2_folder_if_migrated(vault_name: str, target_path: str, store_fernet) -> bool:
-    """If vault has v2_state.json, push signed Bundle v2 (.sinduk2). Returns True if handled."""
-    from ..core.folder_sync import push_folder_v2
-    from ..core.identity import load_device_keys
-    from ..v2_vault import V2Vault, is_v2
+    """Push the vault's signed Bundle v2 (.sinduk2) to a folder. Returns False for v1 vaults."""
+    from ..core.transport import FolderTransport
+    from ..v2_sync import V1VaultError, push_v2
 
-    vault_dir = VaultManager()._get_vault_dir(vault_name)
-    if not is_v2(vault_dir):
+    try:
+        res = push_v2(vault_name, FolderTransport(os.path.expanduser(target_path)), store_fernet)
+    except V1VaultError:
         return False
-
-    identity = get_user_identity()
-    ed_priv, _ = load_device_keys(identity, store_fernet)
-    with V2Vault.editing(vault_dir) as v2:
-        out_path, next_seq = _push_state(v2.state, target_path, vault_name, identity, ed_priv, push_folder_v2)
-
-    click.echo(f"✅ Pushed Bundle v2 '{vault_name}' (seq {next_seq}) to: {out_path}")
+    click.echo(f"✅ Pushed Bundle v2 '{vault_name}' (seq {res.bundle_seq}) to: {target_path}")
     return True
 
 
-def _push_state(v2_state: dict, target_path: str, vault_name: str, identity: dict, ed_priv, push_folder_v2):
-    """Sign and write the next bundle, then advance seq, hash and trust in v2_state (in place)."""
-    next_seq = int(v2_state.get("bundle_seq", 0)) + 1
-    out_path, new_hash = push_folder_v2(
-        target_path,
-        vault_name,
-        membership_log=v2_state["membership_log"],
-        records=v2_state.get("records", []),
-        bundle_seq=next_seq,
-        prev_bundle_hash=v2_state.get("last_bundle_hash", ""),
-        author_user_id=identity["user_id"],
-        author_device_id=identity["device_id"],
-        author_ed_priv=ed_priv,
-    )
-    from ..core.membership import replay_membership_log
-    from ..core.trust import trust_from_log
+def _pull_v2_folder_if_present(vault_name: str, source_path: str, store_fernet=None) -> bool:
+    """Pull and merge a folder's Bundle v2 (.sinduk2), if there is one. Returns True if handled."""
+    from ..core.transport import FolderTransport
+    from ..v2_sync import pull_v2
 
-    v2_state["bundle_seq"] = next_seq
-    v2_state["last_bundle_hash"] = new_hash
-    v2_state["trust"] = trust_from_log(
-        v2_state["membership_log"], replay_membership_log(v2_state["membership_log"]), next_seq, new_hash
-    ).to_dict()
-    return out_path, next_seq
+    res = pull_v2(vault_name, FolderTransport(os.path.expanduser(source_path)), store_fernet)
+    if res is None:
+        return False
+    _report_pull(vault_name, res)
+    return True
 
 
-def _pull_from_filesystem_handler(
-    vault_name: str, source_path: str, sync_password: str | None, store_fernet, overwrite: bool
-):
-    """Handle pulling and importing a vault from a filesystem directory."""
-    source_path = os.path.expanduser(source_path)
+def _report_pull(vault_name: str, res) -> None:
+    if res.up_to_date:
+        click.echo(f"✅ Vault '{vault_name}' is already up to date (seq {res.bundle_seq}).")
+    else:
+        click.echo(f"✅ Pulled Bundle v2 for '{vault_name}' (seq {res.bundle_seq}, {res.records} records).")
+    if res.conflicts:
+        click.echo(f"⚠️  Conflicts resolved deterministically for: {', '.join(res.conflicts)}")
+    if res.set_aside:
+        click.echo(
+            f"⚠️  Local changes no longer valid under the team's current key were set aside: {', '.join(res.set_aside)}"
+        )
+
+
+def _push_handler(vault_name: str, transport, where: str, store_fernet, server_url: str | None) -> None:
+    from ..v2_sync import V1VaultError, push_v2
+
+    click.echo(f"☁️ Pushing vault '{vault_name}' to {where}...")
     try:
-        if _pull_v2_folder_if_present(vault_name, source_path, store_fernet):
-            return
-    except Exception as e:
-        click.echo(f"❌ Bundle v2 pull failed: {e}")
+        res = push_v2(vault_name, transport, store_fernet)
+    except V1VaultError as e:
+        click.echo(f"❌ {e}")
         return
-    filename = f"{vault_name}.sinduk"
-    filepath = os.path.join(source_path, filename)
+    except click.ClickException:
+        raise
+    except Exception as e:
+        click.echo(f"❌ Push failed: {e}")
+        logger.error(f"Sync push error for '{vault_name}': {e}")
+        return
+    VaultManager().update_sync_status(
+        vault_name, last_push_at=int(time.time()), last_push_version=res.bundle_seq, server_url=server_url
+    )
+    if not res.updated:
+        click.echo(f"ℹ️ Vault '{vault_name}' is already up to date at {where} (seq {res.bundle_seq}).")
+        return
+    merged = " (merged newer changes from the shared copy first)" if res.merged_remote else ""
+    click.echo(f"✅ Pushed Bundle v2 '{vault_name}' (seq {res.bundle_seq}) to {where}{merged}.")
+    logger.info(f"Pushed vault '{vault_name}' seq {res.bundle_seq} to {where}")
 
-    if not os.path.exists(filepath):
-        legacy_filename = f"{vault_name}.pacli"
-        legacy_filepath = os.path.join(source_path, legacy_filename)
-        if os.path.exists(legacy_filepath):
-            filename = legacy_filename
-            filepath = legacy_filepath
+
+def _pull_handler(
+    vault_name: str,
+    transport,
+    where: str,
+    store_fernet,
+    server_url: str | None,
+    legacy_folder: str | None,
+    sync_password: str | None,
+    overwrite: bool,
+) -> None:
+    from ..v2_sync import pull_v2
+
+    click.echo(f"☁️ Pulling vault '{vault_name}' from {where}...")
+    try:
+        res = pull_v2(vault_name, transport, store_fernet)
+    except click.ClickException:
+        raise
+    except Exception as e:
+        click.echo(f"❌ Pull failed: {e}")
+        logger.error(f"Sync pull error for '{vault_name}': {e}")
+        return
+    if res is None:
+        if legacy_folder:
+            _import_legacy_v1_file(vault_name, legacy_folder, sync_password, store_fernet, overwrite)
         else:
-            click.echo(f"❌ File not found: {filepath}")
-            click.echo(f"   Expected a file named '{filename}' in {source_path}")
-            return
+            click.echo(f"📭 No Bundle v2 for vault '{vault_name}' at {where}.")
+        return
+    VaultManager().update_sync_status(
+        vault_name, last_pull_at=int(time.time()), last_pull_version=res.bundle_seq, server_url=server_url
+    )
+    _report_pull(vault_name, res)
 
+
+def _legacy_v1_file(folder: str, vault_name: str) -> str | None:
+    for ext in (".sinduk", ".pacli"):
+        path = os.path.join(folder, f"{vault_name}{ext}")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _import_legacy_v1_file(
+    vault_name: str, folder: str, sync_password: str | None, store_fernet, overwrite: bool
+) -> None:
+    """Read-only import of a v1 password-encrypted file (deprecated; nothing writes these anymore)."""
+    filepath = _legacy_v1_file(folder, vault_name)
+    if filepath is None:
+        click.echo(f"❌ File not found: {os.path.join(folder, vault_name + '.sinduk2')}")
+        click.echo(f"   Expected '{vault_name}.sinduk2' (or a legacy '{vault_name}.sinduk') in {folder}")
+        return
+    click.echo(f"⚠️  Importing legacy v1 file {filepath} (read-only; v1 files are no longer written).")
     if not sync_password:
         sync_password = getpass("Sync password: ")
-
     try:
         with open(filepath, "rb") as f:
             blob = f.read()
-
         vm = VaultManager()
         stats = vm.import_vault_backup(vault_name, blob, sync_password, store_fernet, merge=not overwrite)
         vm.update_sync_status(vault_name, last_pull_at=int(time.time()))
-
         click.echo(
             f"✅ Pulled vault '{vault_name}': {stats['imported']} imported, "
             f"{stats['skipped']} skipped, {stats['errors']} errors."
         )
-        logger.info(f"Vault '{vault_name}' pulled from {filepath}: {stats}")
+        logger.info(f"Vault '{vault_name}' imported from legacy file {filepath}: {stats}")
     except ValueError as e:
         click.echo(f"❌ {e}")
     except Exception as e:
         click.echo(f"❌ Pull failed: {e}")
-        logger.error(f"Sync pull failed: {e}")
+        logger.error(f"Legacy sync import failed: {e}")
 
 
-def _push_to_server_handler(vault_name: str, server_url: str, token: str, store_fernet):
-    click.echo(f"☁️ Pushing vault '{vault_name}' to {server_url}...")
-    vm = VaultManager()
+def _print_local_status(vault_name: str) -> None:
+    local_st = VaultManager().get_sync_status(vault_name)
+    if not local_st:
+        return
+    click.echo(f"🏠 Local status for '{vault_name}':")
+    for key, label, ver in (
+        ("last_push_at", "Last pushed", "last_push_version"),
+        ("last_pull_at", "Last pulled", "last_pull_version"),
+    ):
+        if local_st.get(key):
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(local_st[key]))
+            v_str = f" (seq {local_st[ver]})" if local_st.get(ver) else ""
+            click.echo(f"   {label}: {when}{v_str}")
+
+
+def _status_handler(vault_name: str, transport, where: str, folder: str | None) -> None:
+    from ..v2_sync import bundle_header
+
     try:
-        blob = vm.export_vault_backup(vault_name, token, store_fernet)
-        identity = get_user_identity()
-        user_name = identity.get("user_name", "")
-        res = push_to_server(vault_name, blob, server_url, token, user_name=user_name)
-        vm.update_sync_status(
-            vault_name,
-            last_push_at=int(time.time()),
-            last_push_version=res.get("version"),
-            last_push_checksum=res.get("checksum"),
-            server_url=server_url,
-        )
-        if res.get("updated"):
-            click.echo(f"✅ Pushed vault '{vault_name}' (version {res['version']}) to server successfully!")
+        current = transport.read(vault_name)
+    except Exception as e:
+        click.echo(f"❌ Status check failed: {e}")
+        return
+    if current is None:
+        legacy = _legacy_v1_file(folder, vault_name) if folder else None
+        if legacy:
+            click.echo(f"📦 Legacy v1 sync file for vault '{vault_name}': {legacy} (import-only)")
+            click.echo(f"\n   To pull: sinduk sync pull {vault_name} --from {folder}")
         else:
-            click.echo(f"ℹ️ Vault '{vault_name}' is already up-to-date on server (version {res['version']}).")
-        logger.info(f"Pushed vault '{vault_name}' to server: {res}")
-    except Exception as e:
-        click.echo(f"❌ Server push failed: {e}")
-        logger.error(f"Server push error: {e}")
-
-
-def _push_to_filesystem_handler(vault_name: str, target_path: str, sync_password: str | None, store_fernet):
-    target_path = os.path.expanduser(target_path)
-    os.makedirs(target_path, exist_ok=True)
-    try:
-        if _push_v2_folder_if_migrated(vault_name, target_path, store_fernet):
-            return
-    except Exception as e:
-        click.echo(f"❌ Bundle v2 push failed: {e}")
+            click.echo(f"📭 No sync file found for vault '{vault_name}' at {where}")
         return
 
-    if not sync_password:
-        sync_password = getpass("Sync password (used to encrypt the file for transit): ")
-        confirm_pass = getpass("Confirm sync password: ")
-        if sync_password != confirm_pass:
-            click.echo("❌ Passwords do not match.")
-            return
-
-    vm = VaultManager()
-    try:
-        blob = vm.export_vault_backup(vault_name, sync_password, store_fernet)
-        filename = f"{vault_name}.sinduk"
-        filepath = os.path.join(target_path, filename)
-
-        with open(filepath, "wb") as f:
-            f.write(blob)
-
-        vm.update_sync_status(vault_name, last_push_at=int(time.time()))
-        click.echo(f"✅ Pushed vault '{vault_name}' to: {filepath}")
-        click.echo(f"   File size: {len(blob)} bytes (encrypted)")
-        logger.info(f"Vault '{vault_name}' exported to {filepath}")
-    except (ValueError, PermissionError) as e:
-        click.echo(f"❌ {e}")
-    except Exception as e:
-        click.echo(f"❌ Export failed: {e}")
-        logger.error(f"Sync export failed: {e}")
+    _print_local_status(vault_name)
+    blob, _etag = current
+    header = bundle_header(blob)
+    click.echo(f"\n📦 Bundle v2 for vault '{vault_name}':")
+    click.echo(f"   Location:   {where}")
+    click.echo(f"   Sequence:   {header.get('bundle_seq', '—')}")
+    click.echo(f"   Key epoch:  {header.get('key_epoch', '—')}")
+    click.echo(f"   Signed by:  {header.get('author', '—')}")
+    click.echo(f"   Size:       {len(blob) / 1024:.1f} KB")
+    from_opt = f" --from {folder}" if folder else ""
+    click.echo(f"\n   To pull: sinduk sync pull {vault_name}{from_opt}")
 
 
-def _status_server_handler(vault_name: str, server_url: str, token: str):
-    try:
-        vm = VaultManager()
-        local_st = vm.get_sync_status(vault_name)
-        if local_st:
-            click.echo(f"🏠 Local status for '{vault_name}':")
-            if local_st.get("last_push_at"):
-                lp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(local_st["last_push_at"]))
-                v_str = f" (v{local_st['last_push_version']})" if local_st.get("last_push_version") else ""
-                click.echo(f"   Last pushed: {lp_str}{v_str}")
-            if local_st.get("last_pull_at"):
-                lpl_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(local_st["last_pull_at"]))
-                v_str = f" (v{local_st['last_pull_version']})" if local_st.get("last_pull_version") else ""
-                click.echo(f"   Last pulled: {lpl_str}{v_str}")
-
-        status = get_server_status(vault_name, server_url, token)
-        size_kb = (status.get("size") or 0) / 1024
-        mod_time = (
-            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(status["updated_at"]))
-            if status.get("updated_at")
-            else "—"
-        )
-        click.echo(f"\n📦 Remote server status for vault '{vault_name}':")
-        click.echo(f"   Server:     {server_url}")
-        click.echo(f"   Version:    {status.get('version', 1)}")
-        click.echo(f"   Size:       {size_kb:.1f} KB")
-        click.echo(f"   Updated by: {status.get('updated_by', '—')}")
-        click.echo(f"   Modified:   {mod_time}")
-        click.echo(f"\n   To pull: sinduk sync pull {vault_name}")
-    except Exception as e:
-        click.echo(f"❌ Server status check failed: {e}")
-
-
-def _status_filesystem_handler(vault_name: str, sync_path: str):
-    sync_path = os.path.expanduser(sync_path)
-    filepath = os.path.join(sync_path, f"{vault_name}.sinduk")
-
-    if not os.path.exists(filepath):
-        legacy_filepath = os.path.join(sync_path, f"{vault_name}.pacli")
-        if os.path.exists(legacy_filepath):
-            filepath = legacy_filepath
-        else:
-            click.echo(f"📭 No sync file found for vault '{vault_name}' at {sync_path}")
-            return
-
-    vm = VaultManager()
-    local_st = vm.get_sync_status(vault_name)
-    if local_st:
-        click.echo(f"🏠 Local status for '{vault_name}':")
-        if local_st.get("last_push_at"):
-            lp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(local_st["last_push_at"]))
-            click.echo(f"   Last pushed: {lp_str}")
-        if local_st.get("last_pull_at"):
-            lpl_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(local_st["last_pull_at"]))
-            click.echo(f"   Last pulled: {lpl_str}")
-
-    stat = os.stat(filepath)
-    size_kb = stat.st_size / 1024
-    mod_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime))
-
-    click.echo(f"\n📦 Sync file for vault '{vault_name}':")
-    click.echo(f"   Path:     {filepath}")
-    click.echo(f"   Size:     {size_kb:.1f} KB")
-    click.echo(f"   Modified: {mod_time}")
-    click.echo(f"\n   To pull: sinduk sync pull {vault_name} --from {sync_path}")
+def _load_fernet():
+    store = SecretStore()
+    store.require_fernet()
+    if store.fernet is None:
+        click.echo(NO_MASTER_KEY_MSG)
+    return store.fernet
 
 
 # ------------------------------------------------------------------
 # Push / Pull / Status Commands
 # ------------------------------------------------------------------
 
+_S3_OPTION = click.option("--s3", "s3_url", default=None, help="S3 location, e.g. s3://bucket/prefix (needs [s3]).")
+
 
 @sync.command("push")
 @click.argument("vault_name")
-@click.option("--to", "-t", "target_path", default=None, help="Destination directory path (e.g. ~/Dropbox/pacli/).")
+@click.option("--to", "-t", "target_path", default=None, help="Destination directory path (e.g. ~/Dropbox/sinduk/).")
+@_S3_OPTION
 @click.option("--server", "-s", "server_url", default=None, help="Sync server URL (overrides saved config).")
 @click.option("--token", "token", default=None, help="Sync server token (overrides saved config).")
-@click.option(
-    "--password", "-p", "sync_password", default=None, help="Password for file export (not needed for server)."
-)
 @master_password_required
-def sync_push(vault_name, target_path, server_url, token, sync_password):
+def sync_push(vault_name, target_path, s3_url, server_url, token):
     """
-    Push an encrypted vault backup to a shared path or sync server.
+    Push a vault's signed, end-to-end encrypted Bundle v2 to a relay, folder or S3.
+
+    The vault must use the v2 format ('sinduk migrate <vault>'). If the shared copy has newer
+    changes, they are verified and merged before pushing.
 
     Examples:
-        # Push to self-hosted server
+        # Push to the configured relay
         sinduk sync push team-infra
 
-        # Push to specific server with token
+        # Push to a specific relay with a token
         sinduk sync push team-infra --server http://192.168.1.50:58380 --token <tok>
 
-        # Push to filesystem folder
+        # Push to a shared folder or an S3 bucket
         sinduk sync push team-infra --to ~/Dropbox/sinduk/
+        sinduk sync push team-infra --s3 s3://my-bucket/sinduk
     """
-    store = SecretStore()
-    store.require_fernet()
-    if store.fernet is None:
-        click.echo(NO_MASTER_KEY_MSG)
+    fernet = _load_fernet()
+    if fernet is None:
         return
-    fernet = store.fernet
-
     server_url, token = resolve_server_params(server_url, token)
-
-    # Server mode
-    if server_url and not target_path:
-        if not token:
-            click.echo(NO_TOKEN_MSG)
-            click.echo("   Use --token <tok> or 'sinduk sync config set --token <tok>'.")
-            return
-
-        _push_to_server_handler(vault_name, server_url, token, fernet)
+    resolved = _resolve_transport(target_path, server_url, token, s3_url)
+    if resolved is None:
         return
-
-    # Filesystem mode
-    if not target_path:
-        click.echo("❌ Please specify --to <directory_path> or configure a sync server with 'sinduk sync config set'.")
-        return
-
-    _push_to_filesystem_handler(vault_name, target_path, sync_password, fernet)
+    transport, where, status_url = resolved
+    _push_handler(vault_name, transport, where, fernet, status_url)
 
 
 @sync.command("pull")
 @click.argument("vault_name")
-@click.option(
-    "--from", "-f", "source_path", default=None, help="Source directory path containing the .sinduk or .pacli file."
-)
+@click.option("--from", "-f", "source_path", default=None, help="Source directory containing the .sinduk2 file.")
+@_S3_OPTION
 @click.option("--server", "-s", "server_url", default=None, help="Sync server URL (overrides saved config).")
 @click.option("--token", "token", default=None, help="Sync server token (overrides saved config).")
 @click.option(
-    "--password", "-p", "sync_password", default=None, help="Password for file import (not needed for server)."
+    "--password", "-p", "sync_password", default=None, help="Password of a legacy v1 file (folder import only)."
 )
-@click.option("--overwrite", is_flag=True, default=False, help="Overwrite existing secrets (default: skip duplicates).")
+@click.option("--overwrite", is_flag=True, default=False, help="Legacy v1 import: overwrite existing secrets.")
 @master_password_required
-def sync_pull(vault_name, source_path, server_url, token, sync_password, overwrite):
+def sync_pull(vault_name, source_path, s3_url, server_url, token, sync_password, overwrite):
     """
-    Pull and import an encrypted vault backup from a shared path or sync server.
+    Pull a vault's Bundle v2 from a relay, folder or S3, verify it and merge it locally.
+
+    A folder holding only a legacy v1 file (.sinduk) is imported read-only.
 
     Examples:
-        # Pull from server
+        # Pull from the configured relay
         sinduk sync pull team-infra
 
-        # Pull from filesystem folder
+        # Pull from a shared folder or an S3 bucket
         sinduk sync pull team-infra --from ~/Dropbox/sinduk/
+        sinduk sync pull team-infra --s3 s3://my-bucket/sinduk
     """
-    store = SecretStore()
-    store.require_fernet()
-    if store.fernet is None:
-        click.echo(NO_MASTER_KEY_MSG)
+    fernet = _load_fernet()
+    if fernet is None:
         return
-    fernet = store.fernet
-
     server_url, token = resolve_server_params(server_url, token)
-
-    if server_url and not source_path:
-        if not token:
-            click.echo(NO_TOKEN_MSG)
-            return
-        _pull_from_server_handler(vault_name, server_url, token, fernet, overwrite)
+    resolved = _resolve_transport(source_path, server_url, token, s3_url)
+    if resolved is None:
         return
-
-    if not source_path:
-        click.echo(
-            "❌ Please specify --from <directory_path> or configure a sync server with 'sinduk sync config set'."
-        )
-        return
-
-    _pull_from_filesystem_handler(vault_name, source_path, sync_password, fernet, overwrite)
+    transport, where, status_url = resolved
+    legacy_folder = os.path.expanduser(source_path) if source_path else None
+    _pull_handler(vault_name, transport, where, fernet, status_url, legacy_folder, sync_password, overwrite)
 
 
 @sync.command("status")
 @click.argument("vault_name")
 @click.option("--path", "-p", "sync_path", default=None, help="Sync directory path.")
+@_S3_OPTION
 @click.option("--server", "-s", "server_url", default=None, help="Sync server URL.")
 @click.option("--token", "token", default=None, help="Sync server token.")
-def sync_status(vault_name, sync_path, server_url, token):
-    """Check if a vault has updates available at the sync path or server."""
+def sync_status(vault_name, sync_path, s3_url, server_url, token):
+    """Show the shared Bundle v2 for a vault at the relay, folder or S3 location."""
     server_url, token = resolve_server_params(server_url, token)
-
-    # Server mode
-    if server_url and not sync_path:
-        if not token:
-            click.echo(NO_TOKEN_MSG)
-            return
-        _status_server_handler(vault_name, server_url, token)
+    resolved = _resolve_transport(sync_path, server_url, token, s3_url)
+    if resolved is None:
         return
-
-    # Filesystem mode
-    if not sync_path:
-        click.echo(
-            "❌ Please specify --path <directory_path> or configure a sync server with 'sinduk sync config set'."
-        )
-        return
-
-    _status_filesystem_handler(vault_name, sync_path)
+    transport, where, _ = resolved
+    _status_handler(vault_name, transport, where, os.path.expanduser(sync_path) if sync_path else None)

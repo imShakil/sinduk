@@ -173,7 +173,9 @@ Once configured, **all team vault changes are pushed automatically** whenever yo
 - `sinduk team add-member dev-infra ...` ➡️ *Auto-pushed to server*
 
 #### 4. Manual Push, Pull, and Status
-You can also manually synchronize or check remote vault versions at any time:
+You can also manually synchronize or check remote vault versions at any time. Sync moves only
+signed **Bundle v2** files, whose secrets are encrypted under the vault key: the relay (and anyone
+holding a token) cannot read them. Vaults created before v2 need `sinduk migrate <vault>` once.
 ```sh
 # Push local vault updates to the server
 sinduk sync push dev-infra
@@ -192,15 +194,18 @@ When using the browser dashboard (`sinduk web`):
 
 ---
 
-### Option B: Offline / Shared Directory Sync (No Server)
+### Option B: Offline / Shared Directory or S3 Sync (No Server)
 
-Sync encrypted bundles through **Dropbox, Google Drive, NAS, or Git**:
+Sync the same signed bundles (`<vault>.sinduk2`) through **Dropbox, Google Drive, NAS, Git, or S3**:
 ```sh
-# Push encrypted bundle to shared directory
+# Push the signed bundle to a shared directory (or --s3 s3://bucket/prefix, needs the [s3] extra)
 sinduk sync push dev-infra --to ~/Dropbox/TeamSecrets/
 
-# Pull and merge from shared directory (supports both .sinduk and .pacli files)
+# Pull, verify and merge from the shared directory
 sinduk sync pull dev-infra --from ~/Dropbox/TeamSecrets/
+
+# Legacy v1 files (.sinduk / .pacli) can still be imported read-only, with their sync password
+sinduk sync pull dev-infra --from ~/old-share/ --password <sync-password>
 ```
 
 ---

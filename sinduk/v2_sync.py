@@ -1,0 +1,241 @@
+"""
+Bundle v2 sync over any Transport: the relay's /api/v2, a shared folder, or S3 (#146).
+
+This is the only way ``sinduk sync`` and the web UI's auto-sync move a vault. A bundle is signed
+by its author and its records are encrypted under the vault key, which only members' own keys
+unwrap. Whoever stores it, including a relay operator who sees every bearer token, cannot read
+the secrets. v1 vaults must be migrated first (``sinduk migrate``); v1 files can still be
+imported read-only from a folder during the deprecation window.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+from dataclasses import dataclass, field
+from typing import Any
+
+import click
+
+from .core.bundle import BUNDLE_V2_MAGIC, compute_record_digest, encode_bundle_v2
+from .core.folder_sync import FolderPullResult, merge_bundle_v2
+from .core.identity import load_device_keys
+from .core.membership import replay_membership_log
+from .core.transport import Transport, TransportConflictError
+from .core.trust import trust_from_log
+from .trust_store import check_pinned_genesis, trust_from_local_state
+from .v2_vault import V2Vault, is_v2, state_path
+from .vault import VaultManager, get_user_identity, linked_device_id
+
+
+class V1VaultError(ValueError):
+    """The vault still uses the v1 format, which no longer syncs."""
+
+
+class MembershipForkError(click.ClickException):
+    """Local membership changes are unpushed and the shared copy changed too."""
+
+
+@dataclass
+class PullOutcome:
+    bundle_seq: int
+    records: int
+    up_to_date: bool = False
+    conflicts: list[str] = field(default_factory=list)
+    set_aside: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PushOutcome:
+    bundle_seq: int
+    etag: str
+    updated: bool
+    merged_remote: bool = False
+    attempts: int = 1
+
+
+def _sha256(blob: bytes) -> str:
+    return hashlib.sha256(blob).hexdigest()
+
+
+def bundle_header(blob: bytes) -> dict[str, Any]:
+    """The bundle's signed header (unverified; for display and change detection only)."""
+    offset = len(BUNDLE_V2_MAGIC)
+    if not blob.startswith(BUNDLE_V2_MAGIC) or len(blob) < offset + 4:
+        return {}
+    header_len = struct.unpack(">I", blob[offset : offset + 4])[0]
+    try:
+        return json.loads(blob[offset + 4 : offset + 4 + header_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+def _merge_remote(v2: V2Vault, vault_name: str, blob: bytes) -> FolderPullResult | None:
+    """Verify ``blob`` against pinned trust and merge it into the state (caller holds the lock).
+
+    Returns None when there is nothing new and local membership changes are waiting to be pushed.
+    """
+    local_state = v2.state
+    trust = trust_from_local_state(local_state)
+    identity = get_user_identity() or {}
+    res = merge_bundle_v2(
+        blob,
+        local_records=local_state.get("records", []),
+        expected_vault_id=local_state.get("vault_id"),
+        trust=trust,
+        self_user_id=identity.get("user_id"),
+        self_device_id=linked_device_id(identity),
+    )
+    if trust is None:
+        check_pinned_genesis(res.membership_log)
+    unpushed_ops = trust is not None and len(local_state.get("membership_log", [])) > trust.membership_len
+    if unpushed_ops and trust is not None and res.bundle_hash != trust.bundle_hash:
+        raise MembershipForkError(
+            f"Vault '{vault_name}' has membership changes that aren't pushed, and the shared copy changed too. "
+            "Membership forks aren't merged: an admin must redo one side's member changes."
+        )
+    if unpushed_ops:
+        return None
+    # Local records the remote log no longer accepts (e.g. written before a key rotation)
+    # are kept aside instead of being dropped, so their author can re-create them.
+    rejected = [*local_state.get("rejected_records", []), *res.merge.rejected_local]
+    v2.state = {
+        **local_state,
+        "vault_id": local_state.get("vault_id") or res.membership_log[0]["vault_id"],
+        "membership_log": res.membership_log,
+        "records": res.merge.records,
+        "bundle_seq": res.bundle_seq,
+        "last_bundle_hash": res.bundle_hash,
+        "trust": res.trust.to_dict(),
+        "rejected_records": rejected,
+    }
+    return res
+
+
+def pull_v2(
+    vault_name: str, transport: Transport, store_fernet=None, remote_id: str | None = None
+) -> PullOutcome | None:
+    """
+    Fetch the vault's bundle, verify it against what this client trusts, and merge it into the
+    local v2 state, then rebuild the local view. Returns None if the transport has no bundle.
+    """
+    current = transport.read(remote_id or vault_name)
+    if current is None:
+        return None
+    blob = current[0]
+
+    vm = VaultManager()
+    vault_dir = vm._get_vault_dir(vault_name)
+    os.makedirs(vault_dir, mode=0o700, exist_ok=True)
+    first_contact = not is_v2(vault_dir)
+    if first_contact:
+        with open(state_path(vault_dir), "x", encoding="utf-8") as f:
+            f.write("{}")
+    try:
+        with V2Vault.editing(vault_dir) as v2:
+            already_seen = not first_contact and _sha256(blob) == v2.state.get("last_bundle_hash")
+            res = _merge_remote(v2, vault_name, blob)
+            seq = int(v2.state.get("bundle_seq", 0))
+            count = len(v2.state.get("records", []))
+    except BaseException:
+        if first_contact:
+            os.remove(state_path(vault_dir))
+        raise
+    if res is None:
+        return PullOutcome(bundle_seq=seq, records=count, up_to_date=True)
+
+    genesis = res.membership_log[0]
+    vm.adopt_v2_vault(vault_name, genesis["vault_id"], genesis["author"])
+    if store_fernet is not None:
+        vm.refresh_v2_view(vault_name, store_fernet)
+    return PullOutcome(
+        bundle_seq=res.bundle_seq,
+        records=len(res.merge.records),
+        up_to_date=already_seen,
+        conflicts=list(res.merge.conflicts),
+        set_aside=[str(r.get("id")) for r in res.merge.rejected_local],
+    )
+
+
+def _remote_matches_local(blob: bytes, state: dict[str, Any]) -> bool:
+    """The remote bundle is the one this client last synced and carries exactly its current content."""
+    if _sha256(blob) != state.get("last_bundle_hash"):
+        return False
+    header = bundle_header(blob)
+    head = replay_membership_log(state["membership_log"]).head_hash
+    return header.get("membership_head") == head and header.get("record_digest") == compute_record_digest(
+        state.get("records", [])
+    )
+
+
+def push_v2(
+    vault_name: str, transport: Transport, store_fernet, remote_id: str | None = None, max_retries: int = 3
+) -> PushOutcome:
+    """
+    Sign the vault's current state as the next bundle and write it with optimistic concurrency.
+    If the shared copy moved, it is verified and merged first; on a write conflict this repeats.
+    """
+    remote_id = remote_id or vault_name
+    vm = VaultManager()
+    vault_dir = vm._get_vault_dir(vault_name)
+    if not is_v2(vault_dir):
+        raise V1VaultError(
+            f"Vault '{vault_name}' still uses the v1 format, which no longer syncs. "
+            f"Run 'sinduk migrate {vault_name}' first."
+        )
+    identity = get_user_identity()
+    ed_priv, _ = load_device_keys(identity, store_fernet)
+
+    merged = False
+    outcome: PushOutcome | None = None
+    with V2Vault.editing(vault_dir) as v2:
+        for attempt in range(1, max_retries + 2):
+            current = transport.read(remote_id)
+            etag = None
+            if current is not None:
+                blob, etag = current
+                if _remote_matches_local(blob, v2.state):
+                    return PushOutcome(bundle_seq=int(v2.state.get("bundle_seq", 0)), etag=etag, updated=False)
+                if _sha256(blob) != v2.state.get("last_bundle_hash"):
+                    merged = _merge_remote(v2, vault_name, blob) is not None or merged
+
+            state = v2.state
+            next_seq = int(state.get("bundle_seq", 0)) + 1
+            new_blob = encode_bundle_v2(
+                membership_log=state["membership_log"],
+                records=state.get("records", []),
+                bundle_seq=next_seq,
+                prev_bundle_hash=state.get("last_bundle_hash", ""),
+                author_user_id=identity["user_id"],
+                author_device_id=identity["device_id"],
+                author_ed_priv=ed_priv,
+            )
+            try:
+                new_etag = transport.write(
+                    remote_id, new_blob, if_match=etag, if_none_match="*" if current is None else None
+                )
+            except TransportConflictError:
+                if attempt > max_retries:
+                    raise
+                continue
+
+            new_hash = _sha256(new_blob)
+            v2.state = {
+                **state,
+                "bundle_seq": next_seq,
+                "last_bundle_hash": new_hash,
+                "trust": trust_from_log(
+                    state["membership_log"], replay_membership_log(state["membership_log"]), next_seq, new_hash
+                ).to_dict(),
+            }
+            outcome = PushOutcome(
+                bundle_seq=next_seq, etag=new_etag, updated=True, merged_remote=merged, attempts=attempt
+            )
+            break
+    if outcome is None:  # unreachable: the last conflicting attempt re-raises
+        raise TransportConflictError(f"Could not push '{vault_name}': the shared copy kept changing.")
+    if merged and store_fernet is not None:
+        vm.refresh_v2_view(vault_name, store_fernet)
+    return outcome
