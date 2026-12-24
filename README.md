@@ -1,288 +1,245 @@
-# 🔐 sinduk - Secrets Management CLI & Team Vaults
+# 🔐 sinduk
 
-___
-
-[![Build Status](https://github.com/imshakil/sinduk/actions/workflows/release.yml/badge.svg)](https://github.com/imshakil/sinduk/actions)
+[![Tests](https://github.com/imShakil/sinduk/actions/workflows/python-app.yml/badge.svg?branch=main)](https://github.com/imShakil/sinduk/actions/workflows/python-app.yml)
 [![PyPI version](https://img.shields.io/pypi/v/sinduk.svg)](https://pypi.org/project/sinduk/)
 [![PyPI Downloads](https://img.shields.io/pepy/dt/sinduk?style=flat)](https://pepy.tech/projects/sinduk)
-[![Python Versions](https://img.shields.io/pypi/pyversions/sinduk.svg)](https://pypi.org/project/sinduk/)
-[![License](https://img.shields.io/github/license/imshakil/sinduk)](LICENSE)
-[![security:bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/imShakil/sinduk)
+[![License](https://img.shields.io/github/license/imShakil/sinduk)](LICENSE)
 
-**sinduk** (*সিন্দুক* — the traditional Bengali word for a secure treasure chest or heirloom vault) is a secure, local-first secrets manager and team vault system designed for developers and DevOps teams. Store, retrieve, sync, and share passwords, API tokens, and SSH credentials with strong cryptography, master password verification, and role-based permissions.
+**sinduk** (*সিন্দুক*, the Bengali word for a treasure chest) keeps passwords, API tokens and SSH logins encrypted on your
+own computer, and lets a team share them without trusting the server in between.
+
+- **For yourself:** an encrypted store with a CLI and a local web UI. No account, no server.
+- **For a team:** shared vaults with roles. Secrets are encrypted before they leave your computer, and every change is
+  signed.
+- **For CI and apps:** `sinduk run` hands secrets to a command as environment variables, without writing them to disk.
 
 > [!IMPORTANT]
-> **Version 3 is in beta.** Its cryptographic design has not been independently reviewed yet, so keep a separate copy of anything you cannot afford to lose. See the [changelog](CHANGELOG.md) and the [security policy](SECURITY.md).
+> **Version 3 is in beta.** Its cryptographic design has not been independently reviewed yet, so keep a separate copy of
+> anything you cannot afford to lose. See the [changelog](CHANGELOG.md) and the [security policy](SECURITY.md).
 
-> [!NOTE]
-> Formerly known as `pacli` (`pacli-tool`). The `pacli` command remains supported as an alias for seamless backward compatibility with existing workflows and automations.
+**Contents:** [Install](#install) · [Quick start](#quick-start) · [Web UI](#web-ui) · [Share with a team](#share-with-a-team) ·
+[Run a relay](#run-a-relay) · [Environments and CI](#environments-and-ci) · [Backups and recovery](#backups-and-recovery) ·
+[Command reference](#command-reference) · [How it protects your secrets](#how-it-protects-your-secrets) ·
+[Upgrading from version 2](#upgrading-from-version-2)
 
-> [!WARNING]
-> **Vaults from v2.1.0 or earlier are not supported.** This version reads only signed, end-to-end encrypted v2 vaults, and the relay serves only `/api/v2`. To keep the secrets of an old team vault, run `sinduk backup export` with the old version, delete the vault, then `sinduk backup import` with this one and add its members again. Personal secrets are not affected.
+## Install
 
----
+You need macOS or Linux with Python 3.10 or newer. This guide describes the version 3 beta:
 
-## 🌟 Key Features
-
-- 🔒 **Local-First Encryption**: Your master password is stretched with Argon2id, and secrets are encrypted at rest before they are stored.
-- 👥 **Team Vaults & RBAC**: Create isolated team vaults (`dev-infra`, `prod-keys`) with granular roles (`viewer`, `editor`, `admin`) enforced by signatures that every client checks.
-- 🔄 **Multi-Target Vault Sync**: Push and pull encrypted vault bundles across team members using a shared directory (Dropbox, Google Drive, NAS, Git) or via the built-in self-hosted server.
-- 🖥️ **Self-Hosted Relay Server**: Run your own team sync server (`sinduk server start`) with an admin console, per-person access and an audit log. It cannot read your secrets (see the [threat model](docs/phases/README.md#threat-model)).
-- 📦 **Encrypted Backups**: Export and import full encrypted vault backups with master password protection.
-- 💻 **Modern Web UI**: Interactive browser dashboard (`sinduk web`) featuring a Vault Switcher, Secrets CRUD, Team Member Management, Audit Log Viewer, and an in-browser SSH Terminal.
-- 🔑 **SSH Key Management**: Store and auto-connect to SSH servers using credentials or key files.
-- 📋 **Clipboard & Pipeline Integration**: Copy secrets directly to clipboard (`--clip`) or pipe command outputs (`sinduk cc`).
-- 🔗 **LinklyHQ URL Shortening**: Built-in shortlink generator with click tracking.
-
----
-
-## 🚀 Installation
-
-### Recommended: pipx (isolated environment)
 ```sh
-pip install pipx
-pipx ensurepath
-pipx install "sinduk[web]"
+pipx install "sinduk[web]==3.0.0b0"
+sinduk --version
 ```
 
-This installs the latest stable release. To try the version 3 beta: `pipx install "sinduk[web]==3.0.0b1"`. macOS and Linux with Python 3.10 or newer are supported.
+`pip install` works the same way. Without `==3.0.0b0` you get the last stable release, 2.1.0, which works differently.
 
 | Extra | Adds |
 |---|---|
 | `web` | The local web UI, `sinduk web` |
 | `server` | The relay and its admin console, `sinduk server` |
-| `s3` | Sync through S3 |
-| `keychain` | `--remember`, which keeps vaults unlocked through the OS keychain |
+| `s3` | Syncing through an S3 bucket |
+| `keychain` | `sinduk unlock`, which remembers your master password's key in the OS keychain |
+| `all` | Everything above |
 
-### Standard pip
+## Quick start
+
 ```sh
-pip install "sinduk[web]"
+sinduk init                                   # choose a master password
+sinduk add github alice my-password           # a password: label, username, password
+sinduk add stripe-key sk_test_12345           # a token: label, value
+sinduk list
+sinduk get github --clip                      # copy it; the clipboard is cleared after 30 seconds
 ```
 
-### Install from source
+Leave the secret out, as in `sinduk add stripe-key --type token`, and sinduk asks for it, so it stays out of your shell
+history.
+
+Bring secrets from somewhere else. This only shows what would change until you add `--apply`:
+
 ```sh
-git clone https://github.com/imshakil/sinduk.git
-cd sinduk
-pip install -e ".[all]"
+sinduk import .env
+sinduk import export.csv --format bitwarden-csv --apply
 ```
 
-Verify installation:
+It reads `.env` files and exports from 1Password, Bitwarden, Infisical, Doppler and HashiCorp Vault.
+
+To avoid typing the master password for a while, cache its key in the OS keychain (needs the `keychain` extra):
+
 ```sh
-sinduk version
-sinduk --help
+sinduk unlock --remember 1h
+sinduk lock                                   # forget it again
 ```
 
-> 📖 **Full Setup & Hosting Guide:** See [docs/setup-and-hosting.md](docs/setup-and-hosting.md) for VPS/cloud deployment, Relay Admin Console (`/admin`), team onboarding, Local Web UI (`sinduk web`), offboarding runbooks, and CI/CD setup.
+## Web UI
 
----
-
-## 📖 Command Reference
-
-| Command / Group | Description |
-|---|---|
-| `init` | (Optional) Explicitly set or reset the master password |
-| `add` | Add a secret (auto-detects token/password/ssh, or `--type`) with optional `--vault` |
-| `get` | Retrieve secrets by label or ID (`--clip` to copy) |
-| `list` | List all saved secrets (supports `--vault`) |
-| `update` | Update a secret by label or ID |
-| `delete` | Delete a secret by label or ID (`-y` to skip confirmation prompt) |
-| `passwd` | Change the master password without losing secrets (re-encrypts store) |
-| `team` | 👥 Team vault management (create vaults, add members, audit log) |
-| `sync` | 🔄 Sync encrypted vaults with a team relay server or shared directory |
-| `server` | 🖥️ Start, stop, and manage the self-hosted zero-knowledge sync server |
-| `backup` | 📦 Encrypted backup — export and import secrets across devices |
-| `web` | 🌐 Launch and manage the local Web UI dashboard |
-| `ssh` | 🔑 Connect to SSH server using saved credentials |
-| `export` | Export secrets to JSON or CSV format |
-| `short` | Shorten URLs via LinklyHQ |
-| `cc` | 📋 Copy stdin / pipeline output to clipboard |
-| `version` | Show sinduk version and project details |
-
----
-
-## 👥 Team Vaults & Collaboration
-
-### 1. Initialize Your Team Identity
-Each team member initializes their identity once:
 ```sh
-sinduk team init
-# Enter display name: Alice
-# ✅ Identity set!
-```
-
-To share your public identity with a vault admin:
-```sh
-sinduk team id --copy
-# sinduk_id_...
-```
-
-### 2. Create a Team Vault
-```sh
-sinduk team create-vault dev-infra -d "Backend infrastructure & database credentials"
-```
-
-### 3. Add Teammates to the Vault
-Add members using the `sinduk_id_...` they share with you, and compare the safety code it prints with them:
-```sh
-# Add Bob as an editor
-sinduk team add-member dev-infra --id <bob_sinduk_id> --role editor
-
-# Add Charlie as a read-only viewer
-sinduk team add-member dev-infra --id <charlie_sinduk_id> --role viewer
-```
-
-Available roles:
-- `viewer`: Read secrets in the vault
-- `editor`: Read, add, update, and delete secrets
-- `admin`: Full control (manage members, roles, audit log, delete vault)
-
-### 4. Working with Secrets in Team Vaults
-Simply pass `--vault <name>` or `-v <name>` to any secret command:
-```sh
-# Add a secret to the team vault (using --type or auto-detection)
-sinduk add --vault dev-infra --type password postgres_db postgres db_pass_secret
-sinduk add --vault dev-infra --type token stripe_key sk_test_12345
-
-# List secrets in the team vault
-sinduk list --vault dev-infra
-
-# Retrieve a secret from the vault
-sinduk get --vault dev-infra postgres_db --clip
-
-# View immutable audit log of actions taken in the vault
-sinduk team audit-log dev-infra
-```
-
----
-
-## 🔄 Syncing Vaults Across the Team
-
-Sinduk offers seamless zero-knowledge synchronization across team members with **automatic background push**, live server verification, and offline directory fallback.
-
-### Option A: Self-Hosted Zero-Knowledge Relay Server (Recommended)
-
-#### 1. Start the Sync Server (DevOps / Admin)
-Run it on any Linux server. It listens on `127.0.0.1` only; put an HTTPS proxy in front so others can reach it
-(a [five-minute setup](docs/setup-and-hosting.md) covers systemd, Docker, Caddy and Tailscale).
-```sh
-pip install "sinduk[server]"
-
-# Create the org owner (prints their access token once)
-sinduk org bootstrap --name "Alice"
-sinduk server start --daemon
-```
-Then open `https://relay.example.com/admin`, connect with that token and choose **Add**. Enter the person's name and the
-vaults they may sync, and you get a command to send them.
-
-#### 2. Configure Team Members
-Each person runs the command they were sent. Sinduk checks the server and the token before saving:
-```sh
-sinduk sync config set --server https://relay.example.com --token sinduk_tok_...
-```
-To read the secrets, they also need to be a member of the vault: see [Add Teammates](#3-add-teammates-to-the-vault).
-
-*(Tip: Use `--force` to save configuration offline without live network checks).*
-
-#### 3. Automatic Background Sync ⚡
-Once configured, **all team vault changes are pushed automatically** whenever you modify secrets or membership:
-- `sinduk add --vault dev-infra ...` ➡️ *Auto-pushed to server*
-- `sinduk update --vault dev-infra ...` ➡️ *Auto-pushed to server*
-- `sinduk delete --vault dev-infra ...` ➡️ *Auto-pushed to server*
-- `sinduk team add-member dev-infra ...` ➡️ *Auto-pushed to server*
-
-#### 4. Manual Push, Pull, and Status
-You can also manually synchronize or check remote vault versions at any time. Sync moves only
-signed **Bundle v2** files, whose secrets are encrypted under the vault key: the relay (and anyone
-holding a token) cannot read them.
-```sh
-# Push local vault updates to the server
-sinduk sync push dev-infra
-
-# Check status of remote vault vs local vault
-sinduk sync status dev-infra
-
-# Pull and merge latest changes from the server
-sinduk sync pull dev-infra
-```
-
-#### 5. Web UI Sync Controls 🌐
-When using the browser dashboard (`sinduk web`):
-- Follow the checklist on the home screen, or choose **Sync** in the top bar to set the server and token.
-- Open a vault and choose **Sync** to get your team's changes and send yours.
-
----
-
-### Option B: Offline / Shared Directory or S3 Sync (No Server)
-
-Sync the same signed bundles (`<vault>.sinduk2`) through **Dropbox, Google Drive, NAS, Git, or S3**:
-```sh
-# Push the signed bundle to a shared directory (or --s3 s3://bucket/prefix, needs the [s3] extra)
-sinduk sync push dev-infra --to ~/Dropbox/TeamSecrets/
-
-# Pull, verify and merge from the shared directory
-sinduk sync pull dev-infra --from ~/Dropbox/TeamSecrets/
-```
-
----
-
-## 📦 Encrypted Backups
-
-Export and import encrypted backup archives of personal or team vaults:
-```sh
-# Backup personal store
-sinduk backup export --output ~/sinduk_backup.sinduk
-
-# Backup a specific team vault
-sinduk backup export --vault dev-infra --output ~/dev_infra_backup.sinduk
-
-# Restore backup
-sinduk backup import --input ~/dev_infra_backup.sinduk --vault dev-infra
-```
-
----
-
-## 🌐 Web UI
-
-Launch the modern browser-based UI:
-```sh
-# Start and open in default browser
-sinduk web
-
-# Start in background mode (daemon)
-sinduk web start
-
-# Check status / Stop
-sinduk web status
+sinduk web            # opens http://127.0.0.1:58371
+sinduk web start      # or keep it running in the background
 sinduk web stop
 ```
 
----
+It only listens on your own computer, and locks itself after 15 minutes without use. You can manage secrets and vaults,
+add teammates, sync, make backups and open SSH sessions. A checklist on the home screen walks you through sharing your
+first vault.
 
-## 💡 Pro Tips
+## Share with a team
 
-### Session-based Master Password
-Avoid typing your master password repeatedly by exporting it in your current terminal session:
+You can do all of this in the web UI too.
+
+**1. Everyone creates an identity** and sends their Sinduk ID to whoever runs the vault. It contains only public keys, so
+any channel is fine.
+
 ```sh
-export SINDUK_MASTER_PASSWORD="your-master-password"
+sinduk team init
+sinduk team id --copy
 ```
 
-### Pipeline & Clipboard Tools
-```sh
-# Copy SSH public key to clipboard
-cat ~/.ssh/id_rsa.pub | sinduk cc
+**2. One person creates the vault and adds the others.** Compare the safety code it shows with the other person, over a
+call for example. If it matches, nobody swapped their ID on the way.
 
-# Copy command output
-terraform output -json | sinduk cc
+```sh
+sinduk team create-vault team-infra
+sinduk team add-member team-infra --id sinduk_id_... --role editor
+sinduk add --vault team-infra stripe-key sk_test_12345
 ```
 
----
+| Role | Can |
+|---|---|
+| `viewer` | Read secrets |
+| `editor` | Also add, change and delete secrets |
+| `admin` | Also manage members and rotate the vault's key |
 
-## 🤝 Contributing
+**3. Sync it**, in one of three ways:
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+| Through | Send | Receive |
+|---|---|---|
+| A [relay](#run-a-relay) you host | `sinduk sync push team-infra` | `sinduk sync pull team-infra` |
+| A shared folder (Dropbox, NAS, Git) | `sinduk sync push team-infra --to ~/Shared` | `sinduk sync pull team-infra --from ~/Shared` |
+| An S3 bucket | `sinduk sync push team-infra --s3 s3://bucket` | `sinduk sync pull team-infra --s3 s3://bucket` |
 
----
+With a relay set up, changes are sent as you make them, and new ones are fetched when you read a vault.
 
-## 📄 License
+**When someone leaves,** `sinduk team remove-member` rotates the vault's key and lists the secrets they could read. Change
+those at their source: nobody can make a person forget what they already saw.
 
-Distributed under the [MIT License](LICENSE). Built with ❤️ by [imShakil](https://github.com/imShakil).
+## Run a relay
+
+A relay stores your team's encrypted vaults and decides who may sync them. It cannot read them.
+
+```sh
+pip install "sinduk[server]==3.0.0b0"
+sinduk org bootstrap --name "Alice"           # prints the owner's access token once
+sinduk server start --daemon                  # listens on 127.0.0.1:58380
+```
+
+Put an HTTPS proxy in front so others can reach it; clients refuse plain `http://` to another machine. The
+[hosting guide](docs/setup-and-hosting.md) has ready-made setups for systemd, Docker, Caddy and Tailscale, plus backups
+and upgrades.
+
+Then open `https://relay.example.com/admin`, sign in with the owner's token and choose **Add**. Enter a person's name and
+the vaults they may sync, and the console gives you a command to send them:
+
+```sh
+sinduk sync config set --server https://relay.example.com --token sinduk_tok_...
+```
+
+Access to the relay and membership of a vault are separate on purpose. The relay admin decides who may *sync* a vault, and
+only a vault admin can let someone *read* it.
+
+## Environments and CI
+
+Group vaults by project and environment, and run a command with one environment's secrets:
+
+```sh
+sinduk project create app --envs dev,staging,prod
+sinduk add --project app --env dev DB_URL postgres://localhost/app
+sinduk env diff app dev prod                  # which labels are missing where
+sinduk run --project app --env dev -- npm start
+```
+
+For CI, create a machine identity that can read a single environment:
+
+```sh
+sinduk identity create --machine ci-prod --project app --env prod
+sinduk sync push app/prod
+```
+
+Store the printed `SINDUK_IDENTITY` as a secret in your CI system. With a relay, also add a **Machine** in the admin
+console and store its token. In GitHub Actions:
+
+```yaml
+- uses: imShakil/sinduk@v3.0.0-beta
+  with:
+    identity: ${{ secrets.SINDUK_IDENTITY }}
+    server: https://relay.example.com
+    token: ${{ secrets.SINDUK_SYNC_TOKEN }}
+    project: app
+    env: prod
+    command: ./deploy.sh
+```
+
+## Backups and recovery
+
+```sh
+sinduk backup export --output personal.sinduk
+sinduk backup export --vault team-infra --output team-infra.sinduk
+sinduk backup import --input team-infra.sinduk --vault team-infra
+```
+
+> [!WARNING]
+> Nobody can reset your master password, and a vault with a single admin is lost along with that admin. Add a second admin,
+> or create a recovery key and keep it offline: `sinduk recovery create --vault team-infra`.
+
+Undo a change to a vault secret with `sinduk history LABEL --vault NAME` and `sinduk rollback LABEL --vault NAME --rev N`.
+
+## Command reference
+
+Add `--help` to any command for its options. Most secret commands take `--vault NAME`, or `--project NAME --env NAME`.
+
+| Command | What it does |
+|---|---|
+| `add`, `get`, `list`, `update`, `delete` | Manage secrets |
+| `ssh` | Connect with a saved SSH login |
+| `import`, `export` | Move secrets in, or out as JSON, CSV, `.env` or a Kubernetes Secret. Exports are not encrypted. |
+| `cc` | Copy piped input to the clipboard |
+| `init`, `passwd` | Set or change the master password |
+| `unlock`, `lock` | Remember the master password's key in the OS keychain, or forget it |
+| `backup` | Encrypted backups |
+| `web` | The local web UI |
+| `team` | Your identity, vaults, members, invites, key rotation and the audit log |
+| `project`, `env` | Vaults per environment, and the differences between them |
+| `run` | Run a command with secrets in its environment |
+| `identity` | Machine identities for CI |
+| `history`, `rollback`, `compact` | A vault secret's earlier versions |
+| `device` | Link another computer to your account, or revoke a lost one |
+| `recovery` | Offline recovery keys |
+| `sync` | Push, pull and check vaults; set the relay |
+| `server`, `org` | Run a relay, and manage its people and access |
+
+## How it protects your secrets
+
+- Your master password never leaves your computer. It is stretched with Argon2id to encrypt your personal secrets.
+- Each vault has its own key, wrapped separately for every member's public key. A relay, folder or bucket only ever holds
+  encrypted data.
+- Every change is signed, and every client checks the signatures. A server cannot add a member, change a role, forge a
+  secret or bring back an old version unnoticed.
+
+A relay can still see vault names, sizes and who synced when. The [threat model](docs/phases/README.md#threat-model) says
+exactly what is and is not protected. Please report security problems [privately](SECURITY.md).
+
+## Upgrading from version 2
+
+- **Team vaults from 2.1.0 or older cannot be opened.** Before upgrading, run `sinduk backup export --vault NAME` for each
+  one. Afterwards run `sinduk team delete-vault NAME`, import the backup, and add the members again.
+- Personal secrets carry over.
+- Upgrade the relay and all clients together. The [changelog](CHANGELOG.md) lists every breaking change.
+
+sinduk used to be called `pacli`, and the `pacli` command still works.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [developer guide](docs/developer-guidelines.md).
+
+## License
+
+[MIT](LICENSE). Built with ❤️ by [imShakil](https://github.com/imShakil).
