@@ -130,6 +130,7 @@ def _apply_genesis(op: dict[str, Any]) -> MembershipState:
 
     ed_pk, x_pk, name = _decode_member_keys(op.get("public_keys"))
     subject = op["subject"]
+    _require_subject_matches_key(subject, ed_pk)
     state = MembershipState(
         vault_id=op["vault_id"],
         head_hash=op_hash(op),
@@ -169,12 +170,19 @@ def _verify_admin_op(state: MembershipState, op: dict[str, Any]) -> None:
         raise MembershipError(f"Invalid signature on op seq {op.get('seq')}.")
 
 
+def _require_subject_matches_key(subject: str, ed_pk: bytes) -> None:
+    """A member's user_id is the fingerprint of their signing key; keys can't be registered under another ID."""
+    if subject != derive_user_id(ed_pk):
+        raise MembershipError(f"Subject '{subject}' does not match the fingerprint of its Ed25519 key.")
+
+
 def _handle_add_member(state: MembershipState, op: dict[str, Any]) -> None:
     subject = op["subject"]
     role = op.get("role", "viewer")
     if role not in VALID_ROLES:
         raise MembershipError(f"Invalid role: {role}")
     ed_pk, x_pk, name = _decode_member_keys(op.get("public_keys"))
+    _require_subject_matches_key(subject, ed_pk)
     state.members[subject] = MemberRecord(
         user_id=subject,
         name=name,
@@ -202,9 +210,13 @@ def _handle_set_role(state: MembershipState, op: dict[str, Any]) -> None:
 
 
 def _handle_rotate_key(state: MembershipState, op: dict[str, Any]) -> None:
-    state.key_epoch = int(op.get("key_epoch") or (state.key_epoch + 1))
-    if isinstance(op.get("wraps"), dict):
-        state.wrapped_keys = dict(op["wraps"])
+    new_epoch = op.get("key_epoch")
+    if not isinstance(new_epoch, int) or new_epoch != state.key_epoch + 1:
+        raise MembershipError(f"rotate_key must move to epoch {state.key_epoch + 1}, got {new_epoch!r}.")
+    if not isinstance(op.get("wraps"), dict) or not op["wraps"]:
+        raise MembershipError("rotate_key must carry wraps for the remaining members.")
+    state.key_epoch = new_epoch
+    state.wrapped_keys = dict(op["wraps"])
 
 
 def _handle_add_device(state: MembershipState, op: dict[str, Any]) -> None:

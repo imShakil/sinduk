@@ -70,7 +70,13 @@ record = {
 }
 ```
 
-A record is **accepted** only if its author's role, according to the membership log, allows that action (create/update/delete). This enforces write permissions without trusting storage. Fixes D9.
+A record is **accepted** only if, under the **current** membership state, its author is an editor or admin **and** its `key_epoch` equals the current epoch. This enforces write permissions without trusting storage (fixes D9). Admins keep every stored record valid:
+
+- `remove-member` re-signs **all** records, tombstones included, at the new epoch (`rev + 1`, admin as author);
+- demoting a writer to viewer (`change_role`) re-signs that member's records in the same step;
+- `encode_bundle_v2` refuses to sign a bundle containing a record the log no longer accepts.
+
+On merge, remote records must all be valid (otherwise the pull fails). Local records that became invalid, for example offline edits made before a remote rotation, are set aside in `rejected_records` with a warning instead of being dropped.
 
 Environments are separate vaults ([Phase 4](phase-4-environments.md)), so records have no `env` field.
 
@@ -100,6 +106,21 @@ body   = { membership_log: [...], records: [...] }   # records already encrypted
 ```
 
 - `bundle_seq` only increases. Each client stores the **highest `bundle_seq` and `membership_head` it has seen** per vault and **rejects anything older** (rollback protection).
+
+### Trust pinning
+
+Each client keeps a `TrustState` per vault: `genesis_hash`, `membership_head`, `membership_len`, `key_epoch`, `bundle_seq`, `bundle_hash`. It lives in `v2_state.json` for local vaults and in `~/.config/sinduk/trust/<vault>.json` for vaults read only from the relay (e.g. `sinduk run`).
+
+- **First contact** (no pin yet): the log must contain this client's own identity as a member. For an invite, the `add_member` must also come from the expected inviter. Anyone who controls storage can still make up a whole new vault, but not one that already lists you.
+- **Later pulls**, refused unless all of these hold:
+  - same genesis;
+  - the new log **extends** the pinned one (`log[membership_len-1]` hashes to `membership_head`), so a removed member can't replay the pre-removal log;
+  - `key_epoch` doesn't go down;
+  - `bundle_seq` doesn't go down;
+  - the same `bundle_seq` with a different hash counts as equivocation.
+- **CI and fresh runners** have nothing pinned. Set `SINDUK_TRUST_GENESIS=<hash>` (shown by `sinduk team vault-info`) to pin the genesis on the first pull.
+- `add_member` and `genesis` ops are bound to their key: `subject` must equal `derive_user_id(ed25519)`. `rotate_key` must increment `key_epoch` by exactly one.
+- Verification without a pin or identity is refused unless the caller passes `allow_untrusted=True`, which is meant for inspection only.
 - The header is signed by the pushing device, which must be an **editor or admin**. Each record and op is still checked against its own author.
 - No plaintext is ever re-encrypted for transport (fixes D4). The token is never used as key material (fixes D1).
 - **Known limit:** storage can *freeze* a vault (serve the last valid bundle forever). Clients show "last updated by X at T" so staleness is visible.
@@ -131,7 +152,7 @@ The old invite token (D7) is removed. The relay-based invite flow comes in [Phas
 
 | Concern | Plan |
 |---|---|
-| **Existing local vaults** (members wrapped with the master key, random `user_id`) | `sinduk migrate`, per vault: create the device's signing keys and write a `genesis` op by the local admin containing the current members. Members **with** an X25519 key are re-wrapped. Members **without** one are listed as `pending_rekey` and must share a `sinduk_id`. Migration rotates to epoch 1 under AEAD. |
+| **Existing local vaults** (members wrapped with the master key, random `user_id`) | `sinduk migrate`, per vault: create the device's signing keys and write a `genesis` op by the local admin containing the current members. Members **with** an X25519 key are re-wrapped. Members **without** one, or whose stored signing key doesn't match their `user_id`, are listed as `pending_rekey` and must share a `sinduk_id`. Members added by `sinduk_id` keep their real Ed25519 key, so they migrate as signed members. Migration rotates to epoch 1 under AEAD and pins the resulting trust state. |
 | **Existing server blobs** (token-encrypted v1) | Not migrated on the server. An admin re-pushes after `sinduk migrate` (see [Phase 3](phase-3-transports.md#migration-on-the-relay)). |
 | **CLI aliases** | `pacli` stays as an alias. |
 
@@ -148,7 +169,7 @@ The old invite token (D7) is removed. The relay-based invite flow comes in [Phas
 - [ ] Signed, hash-chained membership log; `members` table as a view of it.
 - [ ] AEAD records with associated data; labels and types encrypted.
 - [ ] Signed records, revisions, tombstones and merge rules; local history.
-- [ ] Bundle v2 with `bundle_seq` rollback protection.
+- [ ] Bundle v2 with `bundle_seq` rollback protection, genesis pinning and membership-head checks (#148, #149).
 - [ ] `remove-member` always rotates and prints an exposure report.
 - [ ] Direct public-key onboarding; old invite removed.
 - [ ] Separate local-only key cache table.
@@ -163,6 +184,9 @@ Adversarial tests pass for every row of the [threat model](README.md#threat-mode
 - a viewer's forged write is rejected;
 - a swapped member list is rejected;
 - a replayed old bundle is rejected;
+- a forged genesis for a pinned vault is rejected, and so is a first pull of a vault that doesn't list this client;
+- a removed member replaying the pre-removal membership log is rejected;
+- a demoted or removed member's old records don't make the vault unreadable;
 - swapped ciphertexts fail to decrypt;
 - a removed member can't read anything written after rotation;
 - three simulated clients editing at the same time converge to the same state.

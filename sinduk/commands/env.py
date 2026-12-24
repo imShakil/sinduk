@@ -6,6 +6,7 @@ import os
 import subprocess  # nosec B404
 import click
 from ..core.bundle import decode_and_verify_bundle_v2
+from ..trust_store import check_pinned_genesis, load_trust, save_trust
 from ..core.crypto import decrypt_record_aead, unwrap_vault_key_with_private_key
 from ..core.identity import _b64u_decode, create_machine_identity, get_machine_identity_from_env
 from ..decorators import master_password_required
@@ -186,7 +187,13 @@ def _load_vault_rows_from_relay(
         raise ValueError(f"Vault '{vault_id}' not found on relay '{server_url}'.")
 
     blob, _etag = res
-    verified = decode_and_verify_bundle_v2(blob, expected_vault_id=vault_id)
+    trust = load_trust(vault_id)
+    verified = decode_and_verify_bundle_v2(
+        blob, expected_vault_id=vault_id, trust=trust, self_user_id=identity.get("user_id")
+    )
+    if trust is None:
+        check_pinned_genesis(verified.membership_log)
+    save_trust(verified.next_trust)
     user_id = identity["user_id"]
     wrapped = verified.state.wrapped_keys.get(user_id)
     if not wrapped:
@@ -315,6 +322,7 @@ def identity_create(machine_name, vault_name, project, env_name, role, as_json):
                 role=role,
                 master_fernet=fernet,
                 target_public_key=machine["public_key"],
+                target_signing_key=machine.get("ed25519_pk"),
             )
         except (ValueError, PermissionError, RuntimeError) as e:
             raise click.ClickException(str(e))

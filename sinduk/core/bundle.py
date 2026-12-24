@@ -11,6 +11,7 @@ from .crypto import derive_fernet
 from .identity import canonical_json, sign_bytes, verify_signature
 from .membership import MembershipState, replay_membership_log
 from .records import WRITE_ROLES, RecordError, verify_record
+from .trust import TrustError, TrustState, check_extends_trust, check_first_contact, trust_from_log
 
 BUNDLE_MAGIC = b"SINDUK1"
 BUNDLE_V2_MAGIC = b"SINDUK\x02"
@@ -32,6 +33,7 @@ class VerifiedBundleV2:
     membership_log: list[dict[str, Any]]
     records: list[dict[str, Any]]
     state: MembershipState
+    next_trust: TrustState
 
 
 def encode_bundle(payload: bytes, password: str, salt: bytes | None = None) -> bytes:
@@ -80,6 +82,9 @@ def encode_bundle_v2(
     member = state.members.get(author_user_id)
     if not member or member.role not in WRITE_ROLES:
         raise BundleError(f"Author '{author_user_id}' must be editor or admin to sign a bundle.")
+    invalid = [str(r.get("id")) for r in records if not verify_record(r, state)]
+    if invalid:
+        raise RecordError(f"Refusing to sign a bundle with records invalid under its membership log: {invalid}")
 
     header: dict[str, Any] = {
         "format": 2,
@@ -147,12 +152,30 @@ def decode_and_verify_bundle_v2(
     expected_vault_id: Optional[str] = None,
     last_seen_seq: int = 0,
     last_seen_hash: str = "",
+    trust: Optional[TrustState] = None,
+    self_user_id: Optional[str] = None,
+    expected_inviter: Optional[str] = None,
+    allow_untrusted: bool = False,
 ) -> VerifiedBundleV2:
-    """Parse, cryptographically verify, and check rollback protection on a SINDUK\\x02 bundle."""
+    """
+    Parse and cryptographically verify a SINDUK\\x02 bundle, then check it against what this client trusts.
+
+    - ``trust`` (pinned state for this vault): the bundle must keep the same genesis, extend the
+      pinned membership log, and not roll back the key epoch or bundle_seq (#148, #149).
+    - no ``trust`` but ``self_user_id``: first contact; this identity must be a member, added by
+      ``expected_inviter`` when given.
+    - neither: refused (TrustError), unless ``allow_untrusted=True`` asks for an internal
+      consistency check only, e.g. for inspection. Never act on such a bundle's contents.
+
+    The returned ``next_trust`` is the state to persist after accepting the bundle.
+    """
+    if trust is None and self_user_id is None and not allow_untrusted:
+        raise TrustError("Bundle verification needs the pinned trust state or this client's identity.")
     header, body = _unpack_bundle_v2(blob)
     membership_log = body.get("membership_log", [])
     records = body.get("records", [])
-    state = replay_membership_log(membership_log, expected_vault_id=expected_vault_id or header.get("vault_id"))
+    vault_id = expected_vault_id or (trust.vault_id if trust else None) or header.get("vault_id")
+    state = replay_membership_log(membership_log, expected_vault_id=vault_id)
     _verify_bundle_header_and_records(header, records, state)
 
     bundle_seq = int(header.get("bundle_seq", 0))
@@ -161,10 +184,16 @@ def decode_and_verify_bundle_v2(
     if last_seen_seq > 0 and is_rollback:
         raise RollbackError(f"Rollback rejected: bundle_seq {bundle_seq} < last seen {last_seen_seq}.")
 
+    if trust is not None:
+        check_extends_trust(membership_log, state, trust, bundle_seq=bundle_seq, bundle_hash=bundle_hash)
+    elif self_user_id is not None:
+        check_first_contact(membership_log, state, self_user_id, expected_inviter)
+
     return VerifiedBundleV2(
         header=header,
         bundle_hash=bundle_hash,
         membership_log=membership_log,
         records=records,
         state=state,
+        next_trust=trust_from_log(membership_log, state, bundle_seq=bundle_seq, bundle_hash=bundle_hash),
     )
