@@ -106,6 +106,11 @@ def test_authorizing_a_device_checks_the_code_and_reports_each_vault(isolated_en
     assert linked("one") == [] and linked("two") == []
     assert runner.invoke(cli, ["device", "link", "--pair", "junk", "--all"]).exit_code != 0
 
+    # Access to every vault has to be asked for
+    unscoped = runner.invoke(cli, [*link, "--yes"])
+    assert unscoped.exit_code != 0 and "--all" in unscoped.output
+    assert linked("one") == [] and linked("two") == []
+
     single = runner.invoke(cli, [*link, "--vault", "one"], input="y\n")
     assert single.exit_code == 0, single.output
     assert linked("one") == [pairing["device_id"]] and linked("two") == []

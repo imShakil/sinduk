@@ -13,6 +13,8 @@ First beta of version 3. Try it with test data first: the cryptographic design h
 - The relay's `/api/v1`, `sinduk server token create` and `--disable-v1` are gone. Create access tokens with
   `sinduk org bootstrap` and `sinduk org add-principal`, or in the admin console.
 - `sinduk team add-member` needs the person's Sinduk ID: `--id sinduk_id_…`.
+- `sinduk device link --pair` needs `--vault`, `--project` with `--env`, or `--all`. It used to link every vault if you
+  chose none.
 - `sinduk sync pull` no longer imports `.sinduk` files or takes `--password`. Use `sinduk backup import`.
 - Clients refuse a relay on plain `http://`, except on the same machine. Set `SINDUK_ALLOW_HTTP=1` for an encrypted
   private network.

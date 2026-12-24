@@ -107,14 +107,19 @@ def _authorize_pairing(pairing_code: str, target_vault, all_vaults: bool, as_jso
     store = SecretStore()
     if not store.is_master_set():
         raise click.ClickException("Master password not set. Run 'sinduk init' first.")
+    if not target_vault and not all_vaults:
+        raise click.ClickException(
+            "Choose what the new device may open: --vault <name> (or --project and --env) for one vault, "
+            "or --all for every vault you have."
+        )
     fernet = store.require_fernet()
     device = _confirm_pairing_code(pairing_code, as_json, yes)
 
     vm = VaultManager()
     target_user_id = identity["user_id"]
     vaults_to_link = [target_vault] if target_vault else [v["name"] for v in vm.list_vaults()]
-    if not vaults_to_link and not all_vaults:
-        raise click.ClickException("Specify --vault / --project+--env or create a vault first.")
+    if not vaults_to_link:
+        raise click.ClickException("There are no vaults on this computer to link the device to.")
     linked, skipped = _link_device_in_vaults(vm, vaults_to_link, device, target_user_id, fernet)
     if target_vault and skipped:
         raise click.ClickException(skipped[0]["error"])
