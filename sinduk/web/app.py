@@ -302,7 +302,9 @@ def _register_auth_login_route(app, store):
         wait = throttle.try_after()
         if wait:
             error = f"Too many wrong passwords. Try again in {wait} second{'s' if wait != 1 else ''}."
-            return jsonify({"error": error, "retry_after": wait}), 429, {"Retry-After": str(wait)}
+            response = jsonify({"error": error, "retry_after": wait})
+            response.headers["Retry-After"] = str(wait)
+            return response, 429
         if store.verify_master_password(password):
             throttle.succeeded()
             session.permanent = False
