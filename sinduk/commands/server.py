@@ -113,6 +113,22 @@ def _clear_state():
             pass
 
 
+def _require_writable_data() -> None:
+    """Explain an unwritable data directory, instead of failing with a traceback in a restart loop."""
+    db_path = os.path.join(SERVER_DIR, "server.db")
+    try:
+        os.makedirs(SERVER_DIR, mode=0o700, exist_ok=True)
+        blocked = [p for p in (SERVER_DIR, db_path) if os.path.exists(p) and not os.access(p, os.R_OK | os.W_OK)]
+    except PermissionError:
+        blocked = [SERVER_DIR]
+    if blocked:
+        raise click.ClickException(
+            f"This user can't write to {os.path.realpath(blocked[0])}, so the relay can't start. In Docker, a volume "
+            "made by a version before 3 belongs to root. Fix it once with:\n"
+            "  docker run --rm --user 0 -v <volume>:/data imshakil/sinduk-server chown -R sinduk:sinduk /data"
+        )
+
+
 @click.group()
 def server():
     """🖥️ Self-hosted zero-knowledge sync server for team collaboration."""
@@ -131,6 +147,7 @@ def server():
 @click.option("--daemon/--no-daemon", "-d/-f", default=False, help="Run as background daemon process.")
 def server_start(host, port, daemon):
     """Start the sinduk sync server."""
+    _require_writable_data()
     pid = _get_pid_from_file()
     if pid and _is_pid_running(pid):
         state = _read_state() or {}

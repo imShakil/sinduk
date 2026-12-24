@@ -234,3 +234,17 @@ def test_files_with_tokens_and_secrets_are_owner_only(isolated_pacli_dir, tmp_pa
     relay_db.touch(mode=0o644)
     SyncServerDB(str(relay_db))
     assert (mode(old), mode(db), mode(relay_db)) == (0o700, 0o600, 0o600)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.getuid() == 0, reason="needs file permissions that apply to this user")
+def test_unwritable_data_is_explained_instead_of_crashing(runner, monkeypatch):
+    from sinduk.commands import server as server_cli
+
+    monkeypatch.setattr(server_cli, "_serve_app", lambda *args: pytest.fail("must not start"))
+    os.makedirs(server_cli.SERVER_DIR)
+    os.chmod(server_cli.SERVER_DIR, 0o500)
+    try:
+        res = runner.invoke(cli, ["server", "start"])
+    finally:
+        os.chmod(server_cli.SERVER_DIR, 0o700)
+    assert res.exit_code == 1 and "chown" in res.output and "Traceback" not in res.output
