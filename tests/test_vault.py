@@ -299,7 +299,7 @@ class TestMemberManagement:
     def test_remove_member(self, vault_manager, master_fernet):
         vault_manager.create_vault("rem-mem", master_fernet=master_fernet)
         vault_manager.add_member("rem-mem", "user2", "User Two", "viewer", master_fernet)
-        vault_manager.remove_member("rem-mem", "user2")
+        vault_manager.remove_member("rem-mem", "user2", master_fernet=master_fernet)
 
         members = vault_manager.list_members("rem-mem")
         assert len(members) == 1
