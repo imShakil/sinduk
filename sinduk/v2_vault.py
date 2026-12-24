@@ -19,7 +19,8 @@ import os
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional
+from collections.abc import Generator
+from typing import Any, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
@@ -81,7 +82,7 @@ def state_digest(state: dict[str, Any]) -> str:
 
 
 @contextlib.contextmanager
-def _locked(vault_dir: str) -> Iterator[None]:
+def _locked(vault_dir: str) -> Generator[None, None, None]:
     """Serialize read-modify-write of the state between processes (POSIX only)."""
     try:
         import fcntl
@@ -131,7 +132,7 @@ class V2Vault:
 
     @classmethod
     @contextlib.contextmanager
-    def editing(cls, vault_dir: str) -> Iterator["V2Vault"]:
+    def editing(cls, vault_dir: str) -> Generator["V2Vault", None, None]:
         """Load under an exclusive lock and save on success."""
         with _locked(vault_dir):
             v2 = cls(vault_dir)
