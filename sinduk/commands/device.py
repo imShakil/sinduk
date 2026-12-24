@@ -17,6 +17,7 @@ from ..helpers import resolve_vault_target
 from ..log import get_logger
 from ..store import SecretStore
 from ..sync_client import resolve_server_params
+from .. import vault as vault_mod
 from ..vault import VaultManager, VaultRole, get_user_identity
 
 logger = get_logger("sinduk.commands.device")
@@ -32,37 +33,76 @@ def device():
 @device.command("link")
 @click.option("--name", "device_name", default="", help="Friendly name for the new device (defaults to hostname).")
 @click.option("--pair", "pairing_code", default=None, help="Pairing code from a new device to authorize it.")
+@click.option("--owner", "owner_id", default=None, help="On the new device: the user_id it was linked to.")
+@click.option("--force", is_flag=True, default=False, help="Replace this machine's existing identity.")
+@click.option("--yes", "-y", is_flag=True, default=False, help="With --pair: skip the safety-code confirmation.")
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault to link the device to.")
 @click.option("--project", default=None, help="Project name (use with --env).")
 @click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @click.option("--all", "all_vaults", is_flag=True, default=False, help="Link device to all accessible vaults.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output pairing details as JSON.")
-def device_link(device_name, pairing_code, vault_name, project, env_name, all_vaults, as_json):
-    """Generate a pairing code on a new device, or authorize one with --pair."""
-    target_vault = resolve_vault_target(vault_name, project, env_name)
+def device_link(device_name, pairing_code, owner_id, force, yes, vault_name, project, env_name, all_vaults, as_json):
+    """Link a new device to your account.
 
-    if pairing_code is None:
-        identity = get_user_identity()
-        user_id = identity.get("user_id", "")
-        name = device_name.strip() or socket.gethostname() or "new-device"
-        try:
-            pairing = create_device_pairing_code(name, user_id=user_id)
-        except ValueError as e:
-            raise click.ClickException(str(e))
-
-        if as_json:
-            click.echo(json.dumps(pairing, indent=2))
-            return
-
-        click.echo(f"💻 Device pairing code for '{name}' ({pairing['device_id']}):")
-        click.echo(f"   Safety code:  {pairing['safety_code']}")
-        click.echo(f"\n   Pairing code: {pairing['pairing_code']}")
-        click.echo("\nRun on an existing authorized device:")
-        click.echo(f"   sinduk device link --pair {pairing['pairing_code']} --all")
+    \b
+    1. New device:      sinduk device link --name laptop     (prints a pairing code)
+    2. Existing device: sinduk device link --pair CODE --all (then push the vaults)
+    3. New device:      sinduk device link --owner <user_id> (then pull the vaults)
+    """
+    if owner_id is not None:
+        _set_device_owner(owner_id.strip())
         return
+    if pairing_code is None:
+        _start_pairing(device_name, force, as_json)
+        return
+    _authorize_pairing(pairing_code, resolve_vault_target(vault_name, project, env_name), all_vaults, as_json, yes)
 
-    # Authorizing a pairing code from an existing device
-    if not get_user_identity():
+
+def _start_pairing(device_name: str, force: bool, as_json: bool) -> None:
+    """Create this device's keys (kept encrypted under its master key) and print the pairing code."""
+    store = SecretStore()
+    if not store.is_master_set():
+        raise click.ClickException("Set a master password on this device first: sinduk init")
+    existing = get_user_identity()
+    if existing.get("user_id") and not force:
+        raise click.ClickException(
+            f"This machine already has the identity {existing['user_id']}. Linking it as a device of another "
+            "account replaces that identity; re-run with --force to do so (a backup is kept)."
+        )
+    fernet = store.require_fernet()
+    name = device_name.strip() or socket.gethostname() or "new-device"
+    try:
+        pairing = create_device_pairing_code(name, fernet)
+    except ValueError as e:
+        raise click.ClickException(str(e))
+    vault_mod.save_linked_device_identity(pairing, backup_existing=bool(existing))
+
+    public = {k: pairing[k] for k in ("device_id", "device_name", "safety_code", "pairing_code")}
+    if as_json:
+        click.echo(json.dumps(public, indent=2))
+        return
+    click.echo(f"💻 Device pairing code for '{name}' ({pairing['device_id']}):")
+    click.echo(f"   Safety code:  {pairing['safety_code']}")
+    click.echo(f"\n   Pairing code: {pairing['pairing_code']}")
+    click.echo("\nOn an existing device of your account, check the safety code matches, then run:")
+    click.echo(f"   sinduk device link --pair {pairing['pairing_code']} --all")
+
+
+def _set_device_owner(owner_id: str) -> None:
+    identity = get_user_identity()
+    if not identity.get("linked_device"):
+        raise click.ClickException("This machine isn't waiting to be linked. Run 'sinduk device link' first.")
+    if not owner_id.startswith("sdk_"):
+        raise click.ClickException(f"'{owner_id}' isn't a user_id (expected 'sdk_…', shown by 'sinduk team whoami').")
+    vault_mod.set_linked_device_owner(owner_id)
+    click.echo(f"✅ This device will act for {owner_id}. Pull a vault to finish: sinduk sync pull <vault> --from …")
+    click.echo("   The pull is refused unless that vault lists this device under that account.")
+
+
+def _authorize_pairing(pairing_code: str, target_vault, all_vaults: bool, as_json: bool, yes: bool = False) -> None:
+    """On an existing device: sign add_device for the new device in each vault."""
+    identity = get_user_identity()
+    if not identity:
         raise click.ClickException(_NO_IDENTITY_ERR)
     store = SecretStore()
     if not store.is_master_set():
@@ -73,31 +113,45 @@ def device_link(device_name, pairing_code, vault_name, project, env_name, all_va
         decoded = decode_device_pairing_code(pairing_code)
     except ValueError as e:
         raise click.ClickException(str(e))
+    # The safety code is computed here from the keys in the code, so a swapped code shows a
+    # different number than the new device displays.
+    click.echo(f"🔒 Safety code for '{decoded['device_name']}': {decoded['safety_code']}", err=as_json)
+    if not yes and not click.confirm("Does it match the code shown on the new device?", err=as_json):
+        raise click.ClickException("Not linked.")
 
     vm = VaultManager()
-    target_user_id = decoded.get("user_id") or get_user_identity()["user_id"]
+    target_user_id = identity["user_id"]
     vaults_to_link = [target_vault] if target_vault else [v["name"] for v in vm.list_vaults()]
     if not vaults_to_link and not all_vaults:
         raise click.ClickException("Specify --vault / --project+--env or create a vault first.")
 
-    results = []
+    results, skipped = [], []
     for vname in vaults_to_link:
-        res = vm.link_device(
-            vname,
-            target_user_id=target_user_id,
-            device_id=decoded["device_id"],
-            device_name=decoded["device_name"],
-            ed25519_pk=decoded["ed25519_pk"],
-            x25519_pk=decoded["x25519_pk"],
-            master_fernet=fernet,
-        )
-        results.append(res)
+        try:
+            results.append(
+                vm.link_device(
+                    vname,
+                    target_user_id=target_user_id,
+                    device_id=decoded["device_id"],
+                    device_name=decoded["device_name"],
+                    ed25519_pk=decoded["ed25519_pk"],
+                    x25519_pk=decoded["x25519_pk"],
+                    master_fernet=fernet,
+                )
+            )
+        except (ValueError, PermissionError) as e:
+            if target_vault:
+                raise click.ClickException(str(e))
+            skipped.append({"vault": vname, "error": str(e)})
 
     if as_json:
-        click.echo(json.dumps({"device_id": decoded["device_id"], "linked": results}, indent=2))
+        click.echo(json.dumps({"device_id": decoded["device_id"], "linked": results, "skipped": skipped}, indent=2))
         return
-
     click.echo(f"✅ Linked device '{decoded['device_name']}' ({decoded['device_id']}) in {len(results)} vault(s).")
+    for item in skipped:
+        click.echo(f"   ⏭️  {item['vault']}: {item['error']}")
+    click.echo("\nPush those vaults, then on the new device run:")
+    click.echo(f"   sinduk device link --owner {target_user_id}")
 
 
 def _revoke_device_on_relay(server_url: str, token: str, device_id: str) -> bool:
@@ -122,16 +176,22 @@ def _revoke_device_on_relay(server_url: str, token: str, device_id: str) -> bool
 
 def _revoke_device_in_vaults(
     vm: VaultManager, vault_names: list[str], device_id: str, fernet, strict: bool
-) -> list[dict]:
-    """Revoke device_id in each vault in vault_names, failing if strict and missing."""
-    revoked_in = []
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """
+    Revoke device_id in each vault. Each vault is revoked (and rotated) on its own, so one
+    failure doesn't stop the rest. Returns (revoked, failed[(vault, reason)]). With strict
+    (a single named vault), a failure is an error.
+    """
+    revoked_in: list[dict] = []
+    failed: list[tuple[str, str]] = []
     for vname in vault_names:
         try:
             revoked_in.append(vm.revoke_device(vname, device_id, fernet))
-        except ValueError:
+        except (ValueError, PermissionError) as e:
             if strict:
-                raise click.ClickException(f"Device '{device_id}' not found in vault '{vname}'.")
-    return revoked_in
+                raise click.ClickException(f"Vault '{vname}': {e}")
+            failed.append((vname, str(e)))
+    return revoked_in, failed
 
 
 @device.command("revoke")
@@ -156,7 +216,7 @@ def device_revoke(device_id, vault_name, project, env_name, all_vaults, server_u
     if not vault_names and not all_vaults:
         raise click.ClickException("No vaults found to revoke device from.")
 
-    revoked_in = _revoke_device_in_vaults(vm, vault_names, device_id, fernet, strict=bool(target_vault))
+    revoked_in, failed = _revoke_device_in_vaults(vm, vault_names, device_id, fernet, strict=bool(target_vault))
 
     relay_cut = False
     if server_url or api_token:
@@ -165,8 +225,12 @@ def device_revoke(device_id, vault_name, project, env_name, all_vaults, server_u
             relay_cut = _revoke_device_on_relay(resolved_server, resolved_token, device_id)
 
     click.echo(f"🔒 Revoked device '{device_id}' and rotated keys in {len(revoked_in)} vault(s).")
+    for vname, reason in failed:
+        click.echo(f"   ⏭️  {vname}: {reason}")
     if relay_cut:
         click.echo("☁️ Relay access cut off immediately.")
+    if failed and not revoked_in:
+        raise click.ClickException(f"Device '{device_id}' was not revoked anywhere.")
 
 
 @device.command("list")

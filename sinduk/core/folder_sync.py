@@ -84,6 +84,7 @@ def pull_folder_v2(
     trust: TrustState | None = None,
     self_user_id: str | None = None,
     expected_inviter: str | None = None,
+    self_device_id: str | None = None,
 ) -> FolderPullResult:
     """Read, verify, check rollback protection, and deterministically merge a folder Bundle v2."""
     path = folder_bundle_path(source_dir, vault_name)
@@ -92,7 +93,31 @@ def pull_folder_v2(
 
     with open(path, "rb") as f:
         blob = f.read()
+    return merge_bundle_v2(
+        blob,
+        local_records,
+        expected_vault_id=expected_vault_id,
+        last_seen_seq=last_seen_seq,
+        last_seen_hash=last_seen_hash,
+        trust=trust,
+        self_user_id=self_user_id,
+        expected_inviter=expected_inviter,
+        self_device_id=self_device_id,
+    )
 
+
+def merge_bundle_v2(
+    blob: bytes,
+    local_records: list[dict[str, Any]],
+    expected_vault_id: str | None = None,
+    last_seen_seq: int = 0,
+    last_seen_hash: str = "",
+    trust: TrustState | None = None,
+    self_user_id: str | None = None,
+    expected_inviter: str | None = None,
+    self_device_id: str | None = None,
+) -> FolderPullResult:
+    """Verify a Bundle v2 from any transport against pinned trust and merge it with local records."""
     verified = decode_and_verify_bundle_v2(
         blob,
         expected_vault_id=expected_vault_id,
@@ -101,6 +126,7 @@ def pull_folder_v2(
         trust=trust,
         self_user_id=self_user_id,
         expected_inviter=expected_inviter,
+        self_device_id=self_device_id,
     )
     merged = merge_records(local_records, verified.records, verified.state)
     return FolderPullResult(

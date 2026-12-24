@@ -1,9 +1,10 @@
 """
-Client helper functions for syncing with a self-hosted sinduk server.
+Client helpers for syncing Bundle v2 vaults with a self-hosted sinduk relay (/api/v2).
 """
 
 import os
 import json
+import time
 import urllib.parse
 import requests  # type: ignore
 from .log import get_logger
@@ -89,29 +90,21 @@ def _check_server_connectivity(base_url: str, timeout: int) -> str | None:
 
 def _verify_server_token(base_url: str, token: str, timeout: int) -> tuple[bool, dict | None, str | None]:
     """
-    Verify bearer token validity against the server.
+    Verify the bearer token against the relay's v2 API, which is what sync uses (#146).
     Returns (token_valid, token_info, error_message).
     """
     try:
         auth_resp = requests.get(
-            f"{base_url}/api/v1/auth/verify",
+            f"{base_url}/api/v2/auth/verify",
             headers={"Authorization": f"Bearer {token}"},
             timeout=timeout,
         )
         if auth_resp.status_code == 200:
             return True, auth_resp.json(), None
         if auth_resp.status_code in (401, 403):
-            return False, None, "Server connected, but the provided token was rejected (invalid or revoked)."
+            return False, None, "Server connected, but the relay rejected the token (invalid, revoked, or a v1 token)."
         if auth_resp.status_code == 404:
-            # Fallback check against a protected endpoint on older/running server versions
-            ping_resp = requests.get(
-                f"{base_url}/api/v1/sync/status/_ping_",
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=timeout,
-            )
-            if ping_resp.status_code in (401, 403):
-                return False, None, "Server connected, but the provided token was rejected (invalid or revoked)."
-            return True, None, None
+            return False, None, "Server connected, but it has no Relay v2 API (/api/v2). Upgrade sinduk-server."
         return True, None, None
     except requests.exceptions.RequestException as e:
         logger.debug(f"Auth verify request failed: {e}")
@@ -160,169 +153,75 @@ def validate_sync_server(server_url: str, token: str | None = None, timeout: int
     }
 
 
-def _build_api_url(server_url: str, endpoint: str, vault_name: str) -> str:
-    """Validate server URL and safely construct API endpoint."""
-    parsed = urllib.parse.urlparse(server_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Invalid server URL: '{server_url}'. Must start with http:// or https://")
-    clean_vault = urllib.parse.quote(vault_name, safe="")
-    base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
-    return f"{base}/api/v1/sync/{endpoint}/{clean_vault}"
+def get_relay_bundle_status(vault_name: str, server_url: str, token: str) -> dict | None:
+    """The relay's current Bundle v2 for the vault: its signed header fields (unverified), or None."""
+    from .v2_sync import bundle_header
 
-
-def push_to_server(vault_name: str, blob_bytes: bytes, server_url: str, token: str, user_name: str = "") -> dict:
-    """
-    Push encrypted vault blob to the sync server.
-
-    Returns:
-        {"version": int, "checksum": str, "updated": bool}
-    """
-    url = _build_api_url(server_url, "push", vault_name)
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/octet-stream",
+    current = RelayTransport(server_url, token).read(vault_name)
+    if current is None:
+        return None
+    blob, etag = current
+    header = bundle_header(blob)
+    return {
+        "version": header.get("bundle_seq"),
+        "key_epoch": header.get("key_epoch"),
+        "author": header.get("author"),
+        "size": len(blob),
+        "etag": etag,
     }
-    if user_name:
-        headers["X-Pacli-User"] = user_name
-
-    resp = requests.post(url, data=blob_bytes, headers=headers, timeout=30)
-    if resp.status_code == 200:
-        return resp.json()
-    try:
-        err = resp.json().get("error", resp.text)
-    except Exception:
-        err = resp.text
-    raise RuntimeError(f"Server push failed ({resp.status_code}): {err}")
-
-
-def pull_from_server(
-    vault_name: str, server_url: str, token: str, if_none_match: str = ""
-) -> tuple[bytes | None, dict]:
-    """
-    Pull latest encrypted vault blob from the sync server.
-
-    Returns:
-        (blob_bytes, headers_dict)
-    """
-    url = _build_api_url(server_url, "pull", vault_name)
-    headers = {
-        "Authorization": f"Bearer {token}",
-    }
-    if if_none_match:
-        headers["If-None-Match"] = if_none_match
-
-    resp = requests.get(url, headers=headers, timeout=30)
-    if resp.status_code == 200:
-        meta = {
-            "version": resp.headers.get("X-Vault-Version"),
-            "checksum": resp.headers.get("X-Vault-Checksum"),
-            "updated_by": resp.headers.get("X-Vault-Updated-By"),
-            "updated_at": resp.headers.get("X-Vault-Updated-At"),
-        }
-        return resp.content, meta
-    if resp.status_code == 304:
-        return None, {"not_modified": True}
-
-    try:
-        err = resp.json().get("error", resp.text)
-    except Exception:
-        err = resp.text
-    raise RuntimeError(f"Server pull failed ({resp.status_code}): {err}")
-
-
-def get_server_status(vault_name: str, server_url: str, token: str) -> dict:
-    """Check status of a vault on the sync server."""
-    url = _build_api_url(server_url, "status", vault_name)
-    headers = {
-        "Authorization": f"Bearer {token}",
-    }
-    resp = requests.get(url, headers=headers, timeout=15)
-    if resp.status_code == 200:
-        return resp.json()
-    try:
-        err = resp.json().get("error", resp.text)
-    except Exception:
-        err = resp.text
-    raise RuntimeError(f"Server status check failed ({resp.status_code}): {err}")
 
 
 def auto_push_vault(vault_name: str, store_fernet) -> dict:
     """
-    Attempt to push the vault to the configured sync server automatically in the background.
+    Push the vault's signed Bundle v2 to the configured relay (web UI auto-sync, #146).
 
     Returns:
-        {"synced": True, "version": int, "checksum": str, "updated": bool}
-        or {"synced": False, "reason": "no_config" | "error", "error": str}
+        {"synced": True, "version": int, "updated": bool}
+        or {"synced": False, "reason": "no_config" | "v1" | "error", "error": str}
     """
     server_url, token = resolve_server_params()
     if not server_url or not token:
         return {"synced": False, "reason": "no_config"}
 
-    try:
-        import time
-        from .vault import VaultManager, get_user_identity
+    from .v2_sync import V1VaultError, push_v2
+    from .vault import VaultManager
 
-        vm = VaultManager()
-        blob = vm.export_vault_backup(vault_name, token, store_fernet)
-        identity = get_user_identity()
-        user_name = identity.get("user_name", "")
-        res = push_to_server(vault_name, blob, server_url, token, user_name=user_name)
-        vm.update_sync_status(
-            vault_name,
-            last_push_at=int(time.time()),
-            last_push_version=res.get("version"),
-            last_push_checksum=res.get("checksum"),
-            server_url=server_url,
+    try:
+        res = push_v2(vault_name, RelayTransport(server_url, token), store_fernet)
+        VaultManager().update_sync_status(
+            vault_name, last_push_at=int(time.time()), last_push_version=res.bundle_seq, server_url=server_url
         )
-        return {
-            "synced": True,
-            "version": res.get("version"),
-            "checksum": res.get("checksum"),
-            "updated": res.get("updated", True),
-        }
+        return {"synced": True, "version": res.bundle_seq, "updated": res.updated}
+    except V1VaultError as e:
+        return {"synced": False, "reason": "v1", "error": str(e)}
     except Exception as e:
         logger.warning(f"Auto-push failed for vault '{vault_name}': {e}")
         return {"synced": False, "reason": "error", "error": str(e)}
 
 
-def auto_pull_vault(vault_name: str, store_fernet, overwrite: bool = False) -> dict:
+def auto_pull_vault(vault_name: str, store_fernet) -> dict:
     """
-    Attempt to pull latest changes for the vault from the configured sync server automatically.
+    Pull, verify and merge the vault's Bundle v2 from the configured relay.
 
     Returns:
-        {"synced": True, "imported": int, "skipped": int, "version": int}
-        or {"synced": False, "reason": "no_config" | "up_to_date" | "error", "error": str}
+        {"synced": True, "records": int, "version": int, "up_to_date": bool}
+        or {"synced": False, "reason": "no_config" | "not_found" | "error", "error": str}
     """
     server_url, token = resolve_server_params()
     if not server_url or not token:
         return {"synced": False, "reason": "no_config"}
 
+    from .v2_sync import pull_v2
+    from .vault import VaultManager
+
     try:
-        import time
-        from .vault import VaultManager
-
-        vm = VaultManager()
-        local_st = vm.get_sync_status(vault_name) or {}
-        local_checksum = local_st.get("last_pull_checksum") or local_st.get("last_push_checksum") or ""
-
-        blob, meta = pull_from_server(vault_name, server_url, token, if_none_match=local_checksum)
-        if meta.get("not_modified") or blob is None:
-            return {"synced": True, "up_to_date": True, "version": local_st.get("last_pull_version")}
-
-        stats = vm.import_vault_backup(vault_name, blob, token, store_fernet, merge=not overwrite)
-        vm.update_sync_status(
-            vault_name,
-            last_pull_at=int(time.time()),
-            last_pull_version=meta.get("version"),
-            last_pull_checksum=meta.get("checksum"),
-            server_url=server_url,
+        res = pull_v2(vault_name, RelayTransport(server_url, token), store_fernet)
+        if res is None:
+            return {"synced": False, "reason": "not_found"}
+        VaultManager().update_sync_status(
+            vault_name, last_pull_at=int(time.time()), last_pull_version=res.bundle_seq, server_url=server_url
         )
-        return {
-            "synced": True,
-            "imported": stats.get("imported", 0),
-            "skipped": stats.get("skipped", 0),
-            "version": meta.get("version"),
-        }
+        return {"synced": True, "records": res.records, "version": res.bundle_seq, "up_to_date": res.up_to_date}
     except Exception as e:
         logger.warning(f"Auto-pull failed for vault '{vault_name}': {e}")
         return {"synced": False, "reason": "error", "error": str(e)}

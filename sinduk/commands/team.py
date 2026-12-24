@@ -588,25 +588,94 @@ def team_requests(vault_name: str, server_url: str | None, token: str | None):
         click.echo("No pending join requests.")
         return
     for r in reqs:
+        try:
+            checked = _check_join_request(r)
+        except ValueError as e:
+            click.echo(f"{r.get('id')}  ⛔ unreadable sinduk_id ({e}); don't approve")
+            continue
+        ident = checked["identity"]
         click.echo(
-            f"{r['id']}  {r['requester_name']} ({r['requester_user_id']})  "
-            f"safety_code={r['safety_code']}  sinduk_id={r['sinduk_id']}"
+            f"{r['id']}  {ident.name} ({ident.user_id})  safety_code={ident.safety_code}  "
+            f"fingerprint={checked['fingerprint']}"
         )
+        for problem in checked["problems"]:
+            click.echo(f"   ⛔ {problem}; don't approve this request")
+    click.echo(
+        "\nThe safety code is computed here from each sinduk_id. Compare it with the requester over another "
+        "channel, then: sinduk team approve <vault> <id> --expect <fingerprint>"
+    )
+
+
+def _confirm_join_request(req: dict, expected_fp: str | None, safety_code: str | None):
+    """Return the request's identity once it's verified and confirmed; raise ClickException otherwise."""
+    try:
+        checked = _check_join_request(req)
+    except ValueError as e:
+        raise click.ClickException(f"Request '{req.get('id')}' has an unreadable sinduk_id: {e}")
+    ident = checked["identity"]
+    if checked["problems"]:
+        raise click.ClickException(f"Refusing request '{req['id']}': {'; '.join(checked['problems'])}.")
+    if expected_fp and expected_fp.strip().lower() != checked["fingerprint"]:
+        raise click.ClickException(
+            f"Request '{req['id']}' now carries a different identity (fingerprint {checked['fingerprint']}, "
+            f"expected {expected_fp}). Not approved."
+        )
+    click.echo(f"🔒 {ident.name} ({ident.user_id})  safety code: {ident.safety_code}")
+    if safety_code is not None:
+        if " ".join(safety_code.split()) != ident.safety_code:
+            raise click.ClickException("The safety code you gave doesn't match this request. Not approved.")
+    elif not click.confirm("Does this safety code match the one the requester sees?"):
+        raise click.ClickException("Not approved.")
+    return ident
+
+
+def _check_join_request(req: dict) -> dict:
+    """
+    Decode a relay join request locally (#150). The relay and requester control every field,
+    so the identity, name and safety code come only from the sinduk_id; other fields that
+    disagree with it are reported as problems.
+    """
+    import hashlib
+
+    from ..core.identity import decode_sinduk_id
+
+    ident = decode_sinduk_id(req.get("sinduk_id", ""))
+    problems = []
+    if req.get("safety_code") and req["safety_code"] != ident.safety_code:
+        problems.append("the relay's safety code doesn't match this sinduk_id")
+    if req.get("requester_user_id") and req["requester_user_id"] != ident.user_id:
+        problems.append("the relay's user id doesn't match this sinduk_id")
+    fingerprint = hashlib.sha256(req["sinduk_id"].strip().encode("utf-8")).hexdigest()[:16]
+    return {"identity": ident, "problems": problems, "fingerprint": fingerprint}
 
 
 @team.command("approve")
 @click.argument("vault_name")
 @click.argument("request_id")
 @click.option("--role", type=click.Choice(["viewer", "editor", "admin"]), default="editor", show_default=True)
+@click.option("--expect", "expected_fp", default=None, help="Fingerprint shown by 'team requests' (pins the identity).")
+@click.option("--safety-code", "safety_code", default=None, help="Requester's safety code (skips the confirmation).")
 @click.option("--server", "server_url", default=None, help="Relay v2 server URL.")
 @click.option("--token", default=None, help="Relay bearer token.")
 @master_password_required
-def team_approve(vault_name: str, request_id: str, role: str, server_url: str | None, token: str | None):
-    """Approve a pending join request by signing `add_member` locally."""
+def team_approve(
+    vault_name: str,
+    request_id: str,
+    role: str,
+    expected_fp: str | None,
+    safety_code: str | None,
+    server_url: str | None,
+    token: str | None,
+):
+    """Approve a pending join request by signing `add_member` locally.
+
+    The identity approved is the request's sinduk_id, decoded here: its safety code must be
+    confirmed (or passed with --safety-code), and --expect pins it to the one you listed.
+    """
     import base64
     import urllib.parse
     import requests  # type: ignore
-    from ..core.identity import _b64u_encode, decode_sinduk_id
+    from ..core.identity import _b64u_encode
 
     res_url, res_token = _resolve_team_relay(server_url, token)
 
@@ -629,7 +698,7 @@ def team_approve(vault_name: str, request_id: str, role: str, server_url: str | 
     if not match:
         raise click.ClickException(f"Pending join request '{request_id}' not found.")
 
-    pub_ident = decode_sinduk_id(match["sinduk_id"])
+    pub_ident = _confirm_join_request(match, expected_fp, safety_code)
     pub_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
     vm.add_member(
         vault_name,

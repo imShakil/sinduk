@@ -250,8 +250,13 @@ def get_machine_identity_from_env() -> Optional[dict[str, Any]]:
     return decode_machine_identity(raw)
 
 
-def create_device_pairing_code(device_name: str, user_id: str = "") -> dict[str, Any]:
-    """Generate a new device keypair and encode a pairing code for linking."""
+def create_device_pairing_code(device_name: str, master_fernet: Fernet, user_id: str = "") -> dict[str, Any]:
+    """
+    Generate a new device keypair and encode a pairing code for linking.
+
+    The private keys are returned only encrypted under this device's master key
+    (``encrypted_ed25519_sk`` / ``encrypted_x25519_sk``); the pairing code holds public keys only.
+    """
     clean_name = device_name.strip()
     if not clean_name:
         raise ValueError("Device name cannot be empty.")
@@ -284,8 +289,8 @@ def create_device_pairing_code(device_name: str, user_id: str = "") -> dict[str,
     pairing_code = PAIRING_CODE_PREFIX + _b64u_encode(canonical_json(public_payload))
     return {
         **public_payload,
-        "ed25519_sk": _b64u_encode(ed_priv_raw),
-        "x25519_sk": _b64u_encode(x_priv_raw),
+        "encrypted_ed25519_sk": master_fernet.encrypt(ed_priv_raw).decode("ascii"),
+        "encrypted_x25519_sk": master_fernet.encrypt(x_priv_raw).decode("ascii"),
         "public_key": base64.urlsafe_b64encode(x_pk_raw).decode("ascii"),
         "pairing_code": pairing_code,
     }
@@ -307,6 +312,11 @@ def decode_device_pairing_code(code: str) -> dict[str, Any]:
     x_pk = _b64u_decode(data["x25519_pk"])
     if len(ed_pk) != 32 or len(x_pk) != 32:
         raise ValueError("Invalid device pairing payload: malformed key lengths.")
+    # Derive the id and safety code from the keys; never trust the copies in the payload,
+    # or a forged code could carry the real device's safety code next to other keys.
+    if data["device_id"] != derive_device_id(ed_pk):
+        raise ValueError("Invalid device pairing payload: device_id doesn't match its signing key.")
+    data["safety_code"] = compute_safety_code(ed_pk, x_pk)
     data.setdefault("public_key", base64.urlsafe_b64encode(x_pk).decode("ascii"))
     return data
 

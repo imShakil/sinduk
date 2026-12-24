@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from .crypto import derive_fernet
-from .identity import canonical_json, sign_bytes, verify_signature
+from .identity import canonical_json, sign_bytes
 from .membership import MembershipState, replay_membership_log
-from .records import WRITE_ROLES, RecordError, verify_record
+from .records import WRITE_ROLES, RecordError, verify_member_signature, verify_record
 from .trust import TrustError, TrustState, check_extends_trust, check_first_contact, trust_from_log
 
 BUNDLE_MAGIC = b"SINDUK1"
@@ -136,7 +136,9 @@ def _verify_bundle_header_and_records(
         raise BundleError("Bundle author is not an editor or admin.")
 
     unsigned_header = {k: v for k, v in header.items() if k != "sig"}
-    if not verify_signature(member.ed25519_pk, canonical_json(unsigned_header), header.get("sig", "")):
+    if not verify_member_signature(
+        member, header.get("author_device", ""), canonical_json(unsigned_header), header.get("sig", "")
+    ):
         raise BundleError("Invalid Bundle v2 header signature.")
 
     if header.get("record_digest") != compute_record_digest(records):
@@ -156,6 +158,7 @@ def decode_and_verify_bundle_v2(
     self_user_id: Optional[str] = None,
     expected_inviter: Optional[str] = None,
     allow_untrusted: bool = False,
+    self_device_id: Optional[str] = None,
 ) -> VerifiedBundleV2:
     """
     Parse and cryptographically verify a SINDUK\\x02 bundle, then check it against what this client trusts.
@@ -163,13 +166,14 @@ def decode_and_verify_bundle_v2(
     - ``trust`` (pinned state for this vault): the bundle must keep the same genesis, extend the
       pinned membership log, and not roll back the key epoch or bundle_seq (#148, #149).
     - no ``trust`` but ``self_user_id``: first contact; this identity must be a member, added by
-      ``expected_inviter`` when given.
+      ``expected_inviter`` when given. A newly linked device passes ``self_device_id`` instead and
+      must be listed as a device of some member.
     - neither: refused (TrustError), unless ``allow_untrusted=True`` asks for an internal
       consistency check only, e.g. for inspection. Never act on such a bundle's contents.
 
     The returned ``next_trust`` is the state to persist after accepting the bundle.
     """
-    if trust is None and self_user_id is None and not allow_untrusted:
+    if trust is None and not self_user_id and not self_device_id and not allow_untrusted:
         raise TrustError("Bundle verification needs the pinned trust state or this client's identity.")
     header, body = _unpack_bundle_v2(blob)
     membership_log = body.get("membership_log", [])
@@ -186,8 +190,8 @@ def decode_and_verify_bundle_v2(
 
     if trust is not None:
         check_extends_trust(membership_log, state, trust, bundle_seq=bundle_seq, bundle_hash=bundle_hash)
-    elif self_user_id is not None:
-        check_first_contact(membership_log, state, self_user_id, expected_inviter)
+    elif self_user_id or self_device_id:
+        check_first_contact(membership_log, state, self_user_id, expected_inviter, self_device_id)
 
     return VerifiedBundleV2(
         header=header,

@@ -1292,9 +1292,7 @@ def _register_sync_pull_route(app, store, require_auth):
         from ..sync_client import auto_pull_vault
 
         try:
-            data = request.get_json(silent=True) or {}
-            overwrite = data.get("overwrite", False)
-            res = auto_pull_vault(vault_name, store.fernet, overwrite=overwrite)
+            res = auto_pull_vault(vault_name, store.fernet)
             if res.get("synced"):
                 return jsonify({"success": True, "result": res})
             reason = res.get("reason", "error")
@@ -1308,7 +1306,7 @@ def _register_sync_status_route(app, vault_manager, require_auth):
     @app.route("/api/vaults/<path:vault_name>/sync/status", methods=["GET"])
     @require_auth
     def sync_status_route(vault_name):
-        from ..sync_client import resolve_server_params, get_server_status
+        from ..sync_client import get_relay_bundle_status, resolve_server_params
 
         try:
             local_st = vault_manager.get_sync_status(vault_name) or {}
@@ -1316,7 +1314,7 @@ def _register_sync_status_route(app, vault_manager, require_auth):
             server_st = None
             if server_url and token:
                 try:
-                    server_st = get_server_status(vault_name, server_url, token)
+                    server_st = get_relay_bundle_status(vault_name, server_url, token)
                 except Exception as e:
                     server_st = {"error": str(e)}
             return jsonify({"local": local_st, "server": server_st})

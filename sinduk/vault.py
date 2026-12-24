@@ -179,6 +179,51 @@ def _unwrap_for_identity(wrapped: bytes, master_fernet: Fernet | None) -> bytes:
     raise PermissionError(f"Failed to unwrap vault key: {last}")
 
 
+def save_linked_device_identity(pairing: dict, backup_existing: bool = False) -> dict:
+    """
+    Make this machine a not-yet-confirmed linked device: its own keys (encrypted under this
+    machine's master key) and no user_id until `sinduk device link --owner` sets it.
+    """
+    if backup_existing and os.path.exists(USER_IDENTITY_PATH):
+        backup = f"{USER_IDENTITY_PATH}.bak-{int(time.time())}"
+        os.replace(USER_IDENTITY_PATH, backup)
+        logger.info("Previous identity kept at %s", backup)
+    identity = {
+        "user_id": "",
+        "user_name": pairing["device_name"],
+        "device_id": pairing["device_id"],
+        "device_name": pairing["device_name"],
+        "ed25519_pk": pairing["ed25519_pk"],
+        "x25519_pk": pairing["x25519_pk"],
+        "encrypted_ed25519_sk": pairing["encrypted_ed25519_sk"],
+        "encrypted_x25519_sk": pairing["encrypted_x25519_sk"],
+        "linked_device": True,
+        "created_at": int(time.time()),
+    }
+    _write_identity(identity)
+    return identity
+
+
+def set_linked_device_owner(owner_user_id: str) -> dict:
+    """Record which account a linked device acts for; the first pull checks the log agrees."""
+    identity = get_user_identity()
+    identity["user_id"] = owner_user_id
+    _write_identity(identity)
+    return identity
+
+
+def linked_device_id(identity: dict) -> str | None:
+    """For a linked device, its device_id (first contact must find it in the log); else None."""
+    return identity.get("device_id") if identity.get("linked_device") else None
+
+
+def _write_identity(identity: dict) -> None:
+    os.makedirs(os.path.dirname(USER_IDENTITY_PATH), exist_ok=True)
+    fd = os.open(USER_IDENTITY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(identity, f, indent=2)
+
+
 def identity_user_ids(identity: dict) -> list[str]:
     """
     Every user_id this identity is known by, newest first.
@@ -396,14 +441,6 @@ def _normalize_x25519_pk(public_key: str | None) -> str:
     if not clean:
         return ""
     return _b64u_encode(base64.urlsafe_b64decode(clean + "=" * (-len(clean) % 4)))
-
-
-def _v2_revoke_or_rotate(v2, signer, key, user_id: str, device_id: str):
-    """Revoke a device recorded in the log; a device linked before migration isn't, so just rotate."""
-    member = v2.membership().members.get(user_id)
-    if member is not None and device_id in member.devices:
-        return v2.revoke_device(signer, key, user_id, device_id)
-    return v2.rotate(signer, key)
 
 
 _V1_REMINDED: set[str] = set()
@@ -882,14 +919,19 @@ class VaultManager:
         db_path = os.path.join(vault_dir, VAULT_DB_NAME)
         signer = self._v2_signer(master_fernet)
         v2 = v2_vault.V2Vault(vault_dir)
-        if signer.user_id not in v2.membership().members:
+        if not v2.signer_is_active(signer):
             conn = sqlite3.connect(db_path)
             try:
                 v2_vault.clear_view(conn)
             finally:
                 conn.close()
             self._vault_fernets.pop(vault_name, None)
-            raise PermissionError(f"You are no longer a member of vault '{vault_name}'; its local copy was cleared.")
+            gone = (
+                "This device was revoked from"
+                if signer.user_id in v2.membership().members
+                else "You are no longer a member of"
+            )
+            raise PermissionError(f"{gone} vault '{vault_name}'; its local copy was cleared.")
         key = v2.vault_key(signer)
         conn = sqlite3.connect(db_path)
         try:
@@ -1316,8 +1358,13 @@ class VaultManager:
         x25519_pk: str,
         master_fernet: Fernet,
     ) -> dict:
-        """Link a new device for target_user_id in vault_name and wrap the vault key for it."""
+        """Link a new device for target_user_id: a signed add_device op wrapping the vault key for it."""
         self._check_permission(vault_name, "list_secrets")
+        if not self.is_v2_vault(vault_name):
+            raise ValueError(
+                f"Vault '{vault_name}' uses the v1 format, which can't give a linked device access. "
+                f"Run 'sinduk migrate {vault_name}' first."
+            )
         identity = get_user_identity()
         caller_id = identity["user_id"]
         if caller_id != target_user_id:
@@ -1348,40 +1395,59 @@ class VaultManager:
         return {"vault": vault_name, "device_id": device_id, "user_id": target_user_id, "status": "active"}
 
     def revoke_device(self, vault_name: str, device_id: str, master_fernet: Fernet) -> dict:
-        """Revoke a device in vault_name and rotate the vault key."""
+        """
+        Revoke a device and rotate the vault key, so it can't read anything written afterwards.
+
+        In a migrated vault the device is found in the signed log (any admin can revoke it, not
+        only the one who linked it); the local device table is updated only after the signed
+        revoke_device + rotate_key ops are saved.
+        """
         self._check_permission(vault_name, "rotate_key")
+        if self.is_v2_vault(vault_name):
+            return self._revoke_v2_device(vault_name, device_id, master_fernet)
+
         conn = self._get_vault_conn(vault_name)
         self._ensure_devices_table(conn)
         row = conn.execute(
-            "SELECT user_id, device_name, ed25519_pk, x25519_pk, status FROM vault_devices WHERE device_id = ?",
-            (device_id,),
+            "SELECT user_id, device_name FROM vault_devices WHERE device_id = ?", (device_id,)
         ).fetchone()
         if not row:
             raise ValueError(f"Device '{device_id}' not found in vault '{vault_name}'.")
-
-        target_user_id, device_name, ed_pk, x_pk, _status = row
-        now = int(time.time())
-        conn.execute(
-            "UPDATE vault_devices SET status = 'revoked', wrapped_key = NULL, revoked_at = ? WHERE device_id = ?",
-            (now, device_id),
-        )
-        conn.commit()
-        if self.is_v2_vault(vault_name):
-            res = self._v2_change(
-                vault_name, master_fernet, lambda v2, sg, k: _v2_revoke_or_rotate(v2, sg, k, target_user_id, device_id)
-            )
-            rotation = {
-                "secrets_reencrypted": len(res.exposure_report),
-                "members_rewrapped": len(res.new_state.wrapped_keys),
-            }
-        else:
-            rotation = self.rotate_vault_key(vault_name, master_fernet)
-        caller_id = get_user_identity()["user_id"]
-        self._log_audit(vault_name, caller_id, "revoke_device", device_id, f"Revoked device '{device_name}'")
+        rotation = self.rotate_vault_key(vault_name, master_fernet)
+        self._mark_device_revoked(conn, device_id)
+        self._log_audit(vault_name, get_user_identity()["user_id"], "revoke_device", device_id, f"Revoked '{row[1]}'")
         return {"vault": vault_name, "device_id": device_id, "status": "revoked", "rotation": rotation}
 
+    def _revoke_v2_device(self, vault_name: str, device_id: str, master_fernet: Fernet) -> dict:
+        from .core.trust import device_owner
+
+        owner = device_owner(v2_vault.V2Vault(self._get_vault_dir(vault_name)).membership(), device_id)
+        if owner is None:
+            raise ValueError(f"Device '{device_id}' is not linked in vault '{vault_name}'.")
+        res = self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.revoke_device(sg, k, owner, device_id))
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_devices_table(conn)
+        self._mark_device_revoked(conn, device_id)
+        self._log_audit(vault_name, get_user_identity()["user_id"], "revoke_device", device_id, f"Revoked for {owner}")
+        rotation = {
+            "secrets_reencrypted": len(res.exposure_report),
+            "members_rewrapped": len(res.new_state.wrapped_keys),
+        }
+        return {"vault": vault_name, "device_id": device_id, "status": "revoked", "rotation": rotation}
+
+    @staticmethod
+    def _mark_device_revoked(conn: sqlite3.Connection, device_id: str) -> None:
+        conn.execute(
+            "UPDATE vault_devices SET status = 'revoked', wrapped_key = NULL, revoked_at = ? WHERE device_id = ?",
+            (int(time.time()), device_id),
+        )
+        conn.commit()
+
     def list_devices(self, vault_name: str) -> list[dict]:
-        """List linked and revoked devices in vault_name."""
+        """
+        List linked and revoked devices in vault_name. For a migrated vault the active devices
+        come from the signed log; revoked ones from this machine's local record.
+        """
         self._check_permission(vault_name, "list_secrets")
         conn = self._get_vault_conn(vault_name)
         self._ensure_devices_table(conn)
@@ -1389,8 +1455,8 @@ class VaultManager:
             "SELECT device_id, user_id, device_name, status, added_at, revoked_at "
             "FROM vault_devices ORDER BY added_at DESC"
         ).fetchall()
-        return [
-            {
+        local = {
+            r[0]: {
                 "device_id": r[0],
                 "user_id": r[1],
                 "device_name": r[2],
@@ -1399,7 +1465,23 @@ class VaultManager:
                 "revoked_at": r[5],
             }
             for r in rows
-        ]
+        }
+        if not self.is_v2_vault(vault_name):
+            return list(local.values())
+        ms = v2_vault.V2Vault(self._get_vault_dir(vault_name)).membership()
+        active = {
+            dev_id: {
+                **local.get(dev_id, {"device_name": dev_id, "added_at": None}),
+                "device_id": dev_id,
+                "user_id": uid,
+                "status": "active",
+                "revoked_at": None,
+            }
+            for uid, m in ms.members.items()
+            for dev_id in m.devices
+        }
+        revoked = [{**d, "status": "revoked"} for dev_id, d in local.items() if dev_id not in active]
+        return [*active.values(), *revoked]
 
     # ------------------------------------------------------------------
     # Request Inbox Operations (Phase 5)

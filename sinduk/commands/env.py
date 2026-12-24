@@ -15,7 +15,7 @@ from ..helpers import resolve_vault_target
 from ..log import get_logger
 from ..store import SecretStore
 from ..sync_client import RelayTransport, resolve_server_params
-from ..vault import VaultManager, VaultRole, get_user_identity, get_user_private_key
+from ..vault import VaultManager, VaultRole, get_user_identity, get_user_private_key, linked_device_id
 
 logger = get_logger("sinduk.commands.env")
 NO_IDENTITY_MSG = "❌ No identity set. Run 'sinduk team init' first."
@@ -188,18 +188,27 @@ def _load_vault_rows_from_relay(
 
     blob, _etag = res
     trust = load_trust(vault_id)
+    device_id = linked_device_id(identity)
     verified = decode_and_verify_bundle_v2(
-        blob, expected_vault_id=vault_id, trust=trust, self_user_id=identity.get("user_id")
+        blob, expected_vault_id=vault_id, trust=trust, self_user_id=identity.get("user_id"), self_device_id=device_id
     )
     if trust is None:
         check_pinned_genesis(verified.membership_log)
     save_trust(verified.next_trust)
     user_id = identity["user_id"]
-    wrapped = verified.state.wrapped_keys.get(user_id)
+    member = verified.state.members.get(user_id)
+    if device_id and (member is None or device_id not in member.devices):
+        raise PermissionError(f"This device ({device_id}) is no longer linked in vault '{vault_id}'.")
+    wrapped = verified.state.wrapped_keys.get(device_id or user_id)
     if not wrapped:
         raise PermissionError(f"Identity '{user_id}' has no wrapped key in vault '{vault_id}'.")
 
-    priv = get_user_private_key(fernet)
+    if device_id:
+        from ..core.identity import load_device_keys
+
+        priv = load_device_keys(identity, fernet)[1]
+    else:
+        priv = get_user_private_key(fernet)
     wrapped_bytes = wrapped.encode("utf-8") if wrapped.startswith("x25519_wrap:") else _b64u_decode(wrapped)
     vault_key = unwrap_vault_key_with_private_key(wrapped_bytes, priv)
 

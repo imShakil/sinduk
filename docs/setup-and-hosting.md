@@ -207,11 +207,14 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
 1. **Immediate relay cut-off (Org Admin):**
    In `/admin` click **Offboard**, or via CLI:
    ```bash
-   sinduk org offboard <bob_principal_id> --vaults app/dev,app/prod
+   sinduk org offboard <bob_principal_id> --vaults app/dev,app/prod --user-id <bob_sdk_user_id>
    ```
    Bob's relay tokens are revoked immediately (`HTTP 401`), and offboarding status becomes `offboarding pending`.
+   `--user-id` is Bob's vault identity (`sdk_…`, shown by `sinduk team vault-info <vault>`); the relay needs it to check the removal.
 2. **Cryptographic removal & rotation (Vault Admin):**
-   Open `sinduk web` (or `sinduk team remove-member <vault> <user_id>`), approve the `remove_member` request in the **Request Inbox** (which rotates the vault key), and push (`sinduk sync push <vault>`). Once all affected vaults are resolved, offboarding status automatically becomes `completed`.
+   Open `sinduk web` (or `sinduk team remove-member <vault> <user_id>`), approve the `remove_member` request in the **Request Inbox** (which rotates the vault key), and push (`sinduk sync push <vault>`).
+   The relay marks a vault done only when the pushed Bundle v2 carries a signed `remove_member` for Bob followed by `rotate_key`, in the same vault (same genesis) it held when offboarding started. Approving or rejecting relay requests proves nothing. When every vault is proven, the status becomes `completed`.
+   For vaults that cannot carry that proof (for example v1 vaults not yet migrated), an org admin can force completion; it is then recorded as `completed_unverified`.
 
 ---
 
