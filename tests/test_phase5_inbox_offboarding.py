@@ -135,7 +135,7 @@ def test_local_web_ui_inbox_approve_add_and_reject(local_web_env):
 
 
 def test_end_to_end_offboarding_flow(local_web_env, tmp_path):
-    """Runbook: org offboards Bob -> immediate relay cut-off -> vault admin approves removal + rotation -> completed."""
+    """Runbook: org offboards Bob -> relay cut-off -> local removal + rotation -> relay status stays unproven."""
     # 1. Set up Relay v2 server with Owner and Bob
     srv_db = SyncServerDB(db_path=str(tmp_path / "relay.db"))
     srv_app = create_sync_server_app(db=srv_db)
@@ -233,8 +233,14 @@ def test_end_to_end_offboarding_flow(local_web_env, tmp_path):
     assert not any(m["user_id"] == bob_id for m in vm_fresh.list_members("app/dev"))
     assert not any(m["user_id"] == bob_id for m in vm_fresh.list_members("app/prod"))
 
+    # Approving relay requests proves nothing (#153): these are v1 vaults with no signed removal
+    # on the relay, so offboarding stays pending until an admin explicitly forces it.
     final_off = srv_client.get("/api/v2/org/offboarding", headers=owner_headers).get_json()["offboarding"]
-    assert final_off[0]["status"] == "completed"
+    assert final_off[0]["status"] == "pending"
+    forced = srv_client.post(
+        f"/api/v2/org/principals/{bob_id}/offboard/complete", headers=owner_headers, json={"force": True}
+    )
+    assert forced.get_json()["offboarding"]["status"] == "completed_unverified"
 
 
 def test_inbox_and_relay_request_edge_cases_and_cli_offboard(local_web_env, tmp_path, monkeypatch):

@@ -10,8 +10,8 @@
 
 | Need | Design |
 |---|---|
-| **Multiple devices** | `sinduk device link` shows a pairing code on the new device. An existing device of the same user signs an `add_device` for the new device's keys; vault admins re-wrap vault keys for it on their next sync. |
-| **Lost device** | `sinduk device revoke <id>` (from another device of the same user, or by a vault admin) → `revoke_device` op + key rotation in every affected vault. An org admin can also cut the device's relay access immediately. |
+| **Multiple devices** | Three steps. (1) On the new device, `sinduk device link` creates its keys, stores them encrypted under that device's master key (never printed), and shows a pairing code with public keys only. (2) On an existing device, `sinduk device link --pair CODE --all` shows the safety code, which is derived from the keys in the code, to compare with the new device. It then signs an `add_device` op that wraps the vault key for the new device. (3) On the new device, `sinduk device link --owner <user_id>`, then pull. The first pull requires the log to list this device under exactly that owner, so storage can't make it adopt another account. A device signs records, bundles and ops as its owner, with its own key. Members may link their own devices; admins may link anyone's. Migrated vaults only. |
+| **Lost device** | `sinduk device revoke <id>` by a vault admin, found in the signed log, so any admin can revoke it, not only the one who linked it. It writes `revoke_device` + key rotation in every affected vault. The rotation re-signs the device's records, so the vault stays valid. With `--all`, each vault is revoked on its own and failures are listed. The revoked device's next pull is refused and clears its local copy. On the relay, a device registered with `issue_token` gets a device-bound token. Revoking the device deactivates that token, and auth rejects any token whose device isn't active. |
 | **Forgotten master password / last admin gone** | The CLI warns when a vault has fewer than 2 admins. Optional **recovery key**: an offline Ed25519/X25519 keypair, printed once, added as an admin member named `recovery`. |
 
 Org owners do **not** automatically become admins of every vault; it is opt-in per vault, with the fewer-than-2-admins warning. (Open question 6.)
@@ -27,7 +27,7 @@ Org admin (console/CLI)             Relay                        Vault admin's c
                                     flag Alice in every vault     + rotate_key, pushes
 ```
 
-- Offboarding revokes relay access **immediately** (an org-layer action). Cryptographic removal and key rotation follow when a vault admin's client next syncs. The console shows **"offboarding pending"** until every affected vault has a signed `remove_member`.
+- Offboarding revokes relay access **immediately** (an org-layer action). Cryptographic removal and key rotation follow when a vault admin's client next syncs. The console shows **"offboarding pending"** until every affected vault's bundle on the relay carries a signed `remove_member` for that person followed by `rotate_key` (checked against the vault's genesis pinned when offboarding began). Resolving relay requests never completes it; an admin override is recorded as `completed_unverified`.
 - A relay or org-admin compromise can create bogus *requests* but cannot grant decryption. Requests are only suggestions until a vault admin signs them.
 
 ### Where each part is managed

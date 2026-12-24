@@ -211,7 +211,7 @@ def test_vault_key_rotation(temp_sinduk_home, monkeypatch, tmp_path):
     # Now remove Bob with automatic key rotation
     monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", str(temp_sinduk_home / "user_identity.json"))
     vm_alice = VaultManager()
-    vm_alice.remove_member("app-secrets", bob_id["user_id"], master_fernet=alice_fernet, rotate_key=True)
+    vm_alice.remove_member("app-secrets", bob_id["user_id"], master_fernet=alice_fernet)
 
     members = vm_alice.list_members("app-secrets")
     assert len(members) == 1

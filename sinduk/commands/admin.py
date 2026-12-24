@@ -4,6 +4,7 @@ from getpass import getpass
 from ..decorators import master_password_required
 from ..keychain import clear_cached_key, parse_duration
 from ..store import SecretStore
+from ..master_rekey import RekeyError
 from ..log import get_logger
 from .. import __version__, __metadata__
 
@@ -41,20 +42,6 @@ def init():
 def _execute_change_master_password():
     store = SecretStore()
     store.require_fernet()
-    if store.fernet is None:
-        click.echo("❌ Master key is not loaded. Aborting.")
-        return
-    fernet = store.fernet
-
-    all_secrets = []
-    for row in store.conn.execute("SELECT id, value_encrypted FROM secrets"):
-        try:
-            decrypted = fernet.decrypt(row[1].encode()).decode()
-            all_secrets.append((row[0], decrypted))
-        except Exception as e:
-            logger.error(f"Failed to decrypt secret {row[0]}: {e}")
-            click.echo("❌ Failed to decrypt a secret. Aborting master key change.")
-            return
 
     new_password = getpass("🔐 Enter new master password: ")
     confirm_password = getpass("🔐 Confirm new master password: ")
@@ -62,20 +49,16 @@ def _execute_change_master_password():
         click.echo("❌ Passwords do not match or are empty. Aborting.")
         return
 
-    store.update_master_password(new_password)
-    # Re-derive fernet with new password so re-encryption works
-    from ..store import get_salt
-
-    salt = get_salt()
-    new_fernet = store._derive_fernet(new_password, salt)
-    store.fernet = new_fernet
-
-    for sid, plain in all_secrets:
-        encrypted = new_fernet.encrypt(plain.encode()).decode()
-        store.conn.execute("UPDATE secrets SET value_encrypted = ? WHERE id = ?", (encrypted, sid))
-    store.conn.commit()
-    logger.info("Master password changed and all secrets re-encrypted.")
-    click.echo("✅ Master password changed and all secrets re-encrypted.")
+    try:
+        store.change_master_password(new_password)
+    except RekeyError as e:
+        click.echo(f"❌ {e} Master password not changed.")
+        return
+    except RuntimeError as e:
+        click.echo(f"❌ {e}")
+        return
+    logger.info("Master password changed; secrets, identity keys and vault keys re-encrypted.")
+    click.echo("✅ Master password changed. Secrets, identity keys and vault keys re-encrypted.")
 
 
 @click.command()

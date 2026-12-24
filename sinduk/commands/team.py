@@ -33,13 +33,21 @@ def team_init():
             return
 
     store = SecretStore()
-    fernet = store.fernet if store.is_master_set() and hasattr(store, "fernet") else None
+    # The master key encrypts the identity's private keys and is needed to create the
+    # signing identity (sinduk_id) used by migrated vaults.
+    fernet = store.require_fernet() if store.is_master_set() else None
 
     user_name = click.prompt("Enter your display name (e.g., 'John Doe')")
     identity = set_user_identity(user_name, master_fernet=fernet)
     click.echo("\n✅ Identity set!")
     click.echo(f"   User ID:     {identity['user_id']}")
     click.echo(f"   Name:        {identity['user_name']}")
+    if identity.get("sinduk_id"):
+        click.echo(f"   Sinduk ID:   {identity['sinduk_id']}")
+    else:
+        click.echo(
+            "   ⚠️  No master password set: run 'sinduk init', then 'sinduk team init' again to get a sinduk_id."
+        )
     if identity.get("public_key"):
         click.echo(f"   Public Key:  x25519_pk_{identity['public_key']}")
         click.echo(f"   Fingerprint: {identity.get('fingerprint', '—')}")
@@ -161,15 +169,19 @@ def create_vault(name, description):
 
 
 @team.command("list-vaults")
-def list_vaults():
+@click.option("--all", "include_all", is_flag=True, help="Show vaults from all sync servers.")
+def list_vaults(include_all: bool):
     """List all vaults you have access to."""
     identity = get_user_identity()
     if not identity:
         click.echo(NO_IDENTITY_MSG)
         return
 
+    from ..sync_client import resolve_server_params
+
+    active_server, _ = resolve_server_params()
     vm = VaultManager()
-    vaults = vm.list_vaults()
+    vaults = vm.list_vaults(server_url=active_server, include_all=include_all)
 
     if not vaults:
         click.echo("📭 No vaults found. Create one with 'sinduk team create-vault <name>'.")
@@ -230,9 +242,34 @@ def vault_info(name):
     click.echo(f"   Owner:        {meta['owner']}")
     cstr = datetime.datetime.fromtimestamp(meta.get("created_at", 0)).strftime("%Y-%m-%d %H:%M:%S")
     click.echo(f"   Created:      {cstr}")
+    _display_trust(vm, name)
 
     _display_sync_status(meta.get("sync_status", {}))
     _display_members(vm.list_members(name))
+
+
+def _display_trust(vm: VaultManager, name: str) -> None:
+    """Show a v2 vault's genesis hash (pin it in CI with SINDUK_TRUST_GENESIS), epoch and pending work."""
+    from ..core.membership import op_hash
+    from ..v2_vault import V2Vault, is_v2
+
+    vault_dir = vm._get_vault_dir(name)
+    if not is_v2(vault_dir):
+        click.echo("   Format:       v1 (run 'sinduk migrate' to use signed v2 changes)")
+        return
+    v2 = V2Vault(vault_dir)
+    ms = v2.membership()
+    click.echo("   Format:       v2 (signed)")
+    click.echo(f"   Genesis:      {op_hash(v2.log[0])}")
+    click.echo(f"   Key epoch:    {ms.key_epoch}  (membership ops: {len(v2.log)})")
+    flagged = v2.state.get("needs_rotation", [])
+    if flagged:
+        click.echo(
+            f"   ⚠️  {len(flagged)} secret(s) were readable by a removed member; update them: {', '.join(flagged)}"
+        )
+    pending = v2.state.get("pending_rekey", [])
+    if pending:
+        click.echo(f"   ⚠️  Not carried into v2 (need a sinduk_id to re-add): {', '.join(pending)}")
 
 
 @team.command("add-member")
@@ -253,7 +290,7 @@ def vault_info(name):
 def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
     """Add a member to a vault using their 'sinduk_id_…' or user ID."""
     import base64
-    from ..core.identity import decode_sinduk_id
+    from ..core.identity import _b64u_encode, decode_sinduk_id
 
     if sinduk_id:
         try:
@@ -264,10 +301,13 @@ def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
         user_id = pub_ident.user_id
         user_name = user_name or pub_ident.name
         public_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
+        signing_key = _b64u_encode(pub_ident.ed25519_pk)
         click.echo(f"🔒 Safety code for {user_name} ({user_id}): {pub_ident.safety_code}")
     elif not user_id or not user_name:
         click.echo("❌ Provide '--id sinduk_id_…' or both USER_ID and '--name'.")
         return
+    else:
+        signing_key = None
 
     store = SecretStore()
     store.require_fernet()
@@ -278,7 +318,9 @@ def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
 
     vm = VaultManager()
     try:
-        vm.add_member(vault_name, user_id, user_name, role, fernet, target_public_key=public_key)
+        vm.add_member(
+            vault_name, user_id, user_name, role, fernet, target_public_key=public_key, target_signing_key=signing_key
+        )
         click.echo(f"✅ Added {user_name} ({user_id}) to vault '{vault_name}' as {role}.")
         _try_auto_push(vault_name, fernet)
     except (ValueError, PermissionError, RuntimeError) as e:
@@ -288,10 +330,13 @@ def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
 @team.command("remove-member")
 @click.argument("vault_name")
 @click.argument("user_id")
-@click.option("--rotate-key/--no-rotate-key", default=True, help="Rotate vault key upon removal.")
 @master_password_required
-def remove_member(vault_name, user_id, rotate_key):
-    """Remove a member from a vault and optionally rotate the vault key."""
+def remove_member(vault_name, user_id):
+    """Remove a member from a vault and rotate the vault key.
+
+    Rotation is mandatory: the removed member can't read anything written afterwards.
+    The secrets they could already read are listed, so you can change them at their source.
+    """
     store = SecretStore()
     fernet = store.require_fernet()
 
@@ -300,14 +345,22 @@ def remove_member(vault_name, user_id, rotate_key):
         if not click.confirm(f"Remove user '{user_id}' from vault '{vault_name}'?"):
             click.echo("Cancelled.")
             return
-        vm.remove_member(vault_name, user_id, master_fernet=fernet, rotate_key=rotate_key)
+        res = vm.remove_member(vault_name, user_id, master_fernet=fernet)
         click.echo(f"✅ Removed {user_id} from vault '{vault_name}'.")
-        if rotate_key:
-            click.echo("🔄 Vault encryption key was automatically rotated to revoke removed member's access.")
+        click.echo("🔄 Vault key rotated: they can't read anything written from now on.")
+        _print_exposure(res.get("exposed", []))
         _try_auto_push(vault_name, fernet)
         _warn_if_low_admins(vm, vault_name)
     except (ValueError, PermissionError) as e:
         click.echo(f"❌ {e}")
+
+
+def _print_exposure(labels: list[str]) -> None:
+    if not labels:
+        return
+    click.echo(f"⚠️  They could read {len(labels)} secret(s) before removal; change these at their source:")
+    for label in labels:
+        click.echo(f"   - {label}")
 
 
 @team.command("rotate-key")
@@ -350,7 +403,7 @@ def set_role(vault_name, user_id, role):
 
     vm = VaultManager()
     try:
-        vm.set_member_role(vault_name, user_id, role)
+        vm.set_member_role(vault_name, user_id, role, master_fernet=store.fernet)
         click.echo(f"✅ Updated {user_id}'s role to '{role}' in vault '{vault_name}'.")
         if fernet:
             _try_auto_push(vault_name, fernet)
@@ -535,25 +588,94 @@ def team_requests(vault_name: str, server_url: str | None, token: str | None):
         click.echo("No pending join requests.")
         return
     for r in reqs:
+        try:
+            checked = _check_join_request(r)
+        except ValueError as e:
+            click.echo(f"{r.get('id')}  ⛔ unreadable sinduk_id ({e}); don't approve")
+            continue
+        ident = checked["identity"]
         click.echo(
-            f"{r['id']}  {r['requester_name']} ({r['requester_user_id']})  "
-            f"safety_code={r['safety_code']}  sinduk_id={r['sinduk_id']}"
+            f"{r['id']}  {ident.name} ({ident.user_id})  safety_code={ident.safety_code}  "
+            f"fingerprint={checked['fingerprint']}"
         )
+        for problem in checked["problems"]:
+            click.echo(f"   ⛔ {problem}; don't approve this request")
+    click.echo(
+        "\nThe safety code is computed here from each sinduk_id. Compare it with the requester over another "
+        "channel, then: sinduk team approve <vault> <id> --expect <fingerprint>"
+    )
+
+
+def _confirm_join_request(req: dict, expected_fp: str | None, safety_code: str | None):
+    """Return the request's identity once it's verified and confirmed; raise ClickException otherwise."""
+    try:
+        checked = _check_join_request(req)
+    except ValueError as e:
+        raise click.ClickException(f"Request '{req.get('id')}' has an unreadable sinduk_id: {e}")
+    ident = checked["identity"]
+    if checked["problems"]:
+        raise click.ClickException(f"Refusing request '{req['id']}': {'; '.join(checked['problems'])}.")
+    if expected_fp and expected_fp.strip().lower() != checked["fingerprint"]:
+        raise click.ClickException(
+            f"Request '{req['id']}' now carries a different identity (fingerprint {checked['fingerprint']}, "
+            f"expected {expected_fp}). Not approved."
+        )
+    click.echo(f"🔒 {ident.name} ({ident.user_id})  safety code: {ident.safety_code}")
+    if safety_code is not None:
+        if " ".join(safety_code.split()) != ident.safety_code:
+            raise click.ClickException("The safety code you gave doesn't match this request. Not approved.")
+    elif not click.confirm("Does this safety code match the one the requester sees?"):
+        raise click.ClickException("Not approved.")
+    return ident
+
+
+def _check_join_request(req: dict) -> dict:
+    """
+    Decode a relay join request locally (#150). The relay and requester control every field,
+    so the identity, name and safety code come only from the sinduk_id; other fields that
+    disagree with it are reported as problems.
+    """
+    import hashlib
+
+    from ..core.identity import decode_sinduk_id
+
+    ident = decode_sinduk_id(req.get("sinduk_id", ""))
+    problems = []
+    if req.get("safety_code") and req["safety_code"] != ident.safety_code:
+        problems.append("the relay's safety code doesn't match this sinduk_id")
+    if req.get("requester_user_id") and req["requester_user_id"] != ident.user_id:
+        problems.append("the relay's user id doesn't match this sinduk_id")
+    fingerprint = hashlib.sha256(req["sinduk_id"].strip().encode("utf-8")).hexdigest()[:16]
+    return {"identity": ident, "problems": problems, "fingerprint": fingerprint}
 
 
 @team.command("approve")
 @click.argument("vault_name")
 @click.argument("request_id")
 @click.option("--role", type=click.Choice(["viewer", "editor", "admin"]), default="editor", show_default=True)
+@click.option("--expect", "expected_fp", default=None, help="Fingerprint shown by 'team requests' (pins the identity).")
+@click.option("--safety-code", "safety_code", default=None, help="Requester's safety code (skips the confirmation).")
 @click.option("--server", "server_url", default=None, help="Relay v2 server URL.")
 @click.option("--token", default=None, help="Relay bearer token.")
 @master_password_required
-def team_approve(vault_name: str, request_id: str, role: str, server_url: str | None, token: str | None):
-    """Approve a pending join request by signing `add_member` locally."""
+def team_approve(
+    vault_name: str,
+    request_id: str,
+    role: str,
+    expected_fp: str | None,
+    safety_code: str | None,
+    server_url: str | None,
+    token: str | None,
+):
+    """Approve a pending join request by signing `add_member` locally.
+
+    The identity approved is the request's sinduk_id, decoded here: its safety code must be
+    confirmed (or passed with --safety-code), and --expect pins it to the one you listed.
+    """
     import base64
     import urllib.parse
     import requests  # type: ignore
-    from ..core.identity import decode_sinduk_id
+    from ..core.identity import _b64u_encode
 
     res_url, res_token = _resolve_team_relay(server_url, token)
 
@@ -576,9 +698,17 @@ def team_approve(vault_name: str, request_id: str, role: str, server_url: str | 
     if not match:
         raise click.ClickException(f"Pending join request '{request_id}' not found.")
 
-    pub_ident = decode_sinduk_id(match["sinduk_id"])
+    pub_ident = _confirm_join_request(match, expected_fp, safety_code)
     pub_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
-    vm.add_member(vault_name, pub_ident.user_id, pub_ident.name, role, fernet, target_public_key=pub_key)
+    vm.add_member(
+        vault_name,
+        pub_ident.user_id,
+        pub_ident.name,
+        role,
+        fernet,
+        target_public_key=pub_key,
+        target_signing_key=_b64u_encode(pub_ident.ed25519_pk),
+    )
 
     v_q = urllib.parse.quote(vault_id, safe="")
     r_q = urllib.parse.quote(request_id, safe="")

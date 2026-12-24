@@ -6,6 +6,7 @@ from .commands.secrets import add, get, get_by_id, list, update, update_by_id, d
 from .commands.ssh import ssh
 from .commands.utils import export, import_cmd, short, cc
 from .keychain import parse_duration
+from .store import MasterKeyError
 from .commands.backup import backup
 from .commands.web import web
 from .commands.team import team
@@ -27,6 +28,12 @@ class SindukGroup(click.Group):
                 err=True,
             )
         return super().main(*args, **kwargs)
+
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except MasterKeyError as e:
+            raise click.ClickException(str(e))
 
 
 @click.group(cls=SindukGroup)

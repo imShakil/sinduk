@@ -1927,6 +1927,7 @@ async function saveSyncSettings() {
   if (res?.success) {
     showToast('✅ Sync server settings saved!');
     await loadSyncSettings();
+    await loadVaults();
     setTimeout(closeSyncModal, 800);
   } else {
     showMsg('sync-settings-msg', 'error', res?.error || 'Failed to save settings.');
@@ -1949,8 +1950,8 @@ async function loadVaultSyncStatus() {
   if (server?.error) {
     statusEl.textContent = `⚠️ Server: ${server.error}`;
   } else if (server && server.version) {
-    const pushedStr = local.last_push_at ? ` (Last pushed v${local.last_push_version || '?'})` : '';
-    statusEl.textContent = `🟢 Server version: v${server.version}${pushedStr}`;
+    const pushedStr = local.last_push_at ? ` (last pushed seq ${local.last_push_version || '?'})` : '';
+    statusEl.textContent = `🟢 Relay bundle: seq ${server.version}${pushedStr}`;
   } else if (local.last_push_at) {
     const pDate = new Date(local.last_push_at * 1000).toLocaleString();
     statusEl.textContent = `☁️ Last pushed: ${pDate} (v${local.last_push_version || 1})`;
@@ -1979,7 +1980,7 @@ async function doVaultPull() {
     if (res.result?.up_to_date) {
       showToast(`✅ Vault '${S.currentVault}' is already up-to-date.`);
     } else {
-      showToast(`✅ Pulled vault '${S.currentVault}' (${res.result?.imported || 0} updated)!`);
+      showToast(`✅ Pulled vault '${S.currentVault}' (seq ${res.result?.version ?? '?'}, ${res.result?.records ?? 0} records)!`);
       await loadSecrets();
     }
     await loadVaultSyncStatus();

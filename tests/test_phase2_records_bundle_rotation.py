@@ -3,6 +3,7 @@
 import pytest
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet
+from sinduk.core.trust import BundleRollbackError
 from sinduk.core.bundle import (
     BUNDLE_V2_MAGIC,
     BundleError,
@@ -164,21 +165,30 @@ def test_bundle_v2_verification_and_rollback_protection():
     blob_v1 = encode_bundle_v2(log, [rec], 1, "", alice["user_id"], alice["device_id"], a_ed)
     assert blob_v1.startswith(BUNDLE_V2_MAGIC)
 
-    verified1 = decode_and_verify_bundle_v2(blob_v1, expected_vault_id=vid, last_seen_seq=0)
+    verified1 = decode_and_verify_bundle_v2(
+        blob_v1, expected_vault_id=vid, last_seen_seq=0, self_user_id=alice["user_id"]
+    )
     assert verified1.header["bundle_seq"] == 1
     assert len(verified1.records) == 1
 
     blob_v2 = encode_bundle_v2(log, [rec], 2, verified1.bundle_hash, alice["user_id"], alice["device_id"], a_ed)
     verified2 = decode_and_verify_bundle_v2(
-        blob_v2, expected_vault_id=vid, last_seen_seq=1, last_seen_hash=verified1.bundle_hash
+        blob_v2,
+        expected_vault_id=vid,
+        last_seen_seq=1,
+        last_seen_hash=verified1.bundle_hash,
+        trust=verified1.next_trust,
     )
     assert verified2.header["bundle_seq"] == 2
 
     # Replaying older bundle_seq=1 after seeing seq=2 must raise RollbackError
     with pytest.raises(RollbackError, match="Rollback rejected"):
         decode_and_verify_bundle_v2(
-            blob_v1, expected_vault_id=vid, last_seen_seq=2, last_seen_hash=verified2.bundle_hash
+            blob_v1, expected_vault_id=vid, last_seen_seq=2, last_seen_hash=verified2.bundle_hash, allow_untrusted=True
         )
+    # With pinned trust the same replay is rejected by the trust check
+    with pytest.raises(BundleRollbackError):
+        decode_and_verify_bundle_v2(blob_v1, expected_vault_id=vid, trust=verified2.next_trust)
 
 
 def test_remove_member_and_rotate_atomicity_and_exposure_report():

@@ -17,7 +17,7 @@ def _mark_master_set(store_module):
 def _build_store(store_module, tmp_path, password="master-pass"):
     _mark_master_set(store_module)
     store = store_module.SecretStore(db_path=str(tmp_path / "secrets.db"))
-    store.fernet = store._derive_fernet(password, store_module.get_salt())
+    store._set_key(store_module._derive_key(password, store_module.get_salt(), store_module.get_kdf_params()))
     return store
 
 
@@ -234,7 +234,11 @@ def test_verify_master_password_fallback_no_rows(monkeypatch, tmp_path):
     if os.path.exists(store_module.PASSWORD_HASH_PATH):
         os.remove(store_module.PASSWORD_HASH_PATH)
 
-    assert store.verify_master_password("master") is False
+    # Nothing encrypted anywhere to check against: the first password is accepted and pinned,
+    # instead of locking the user out forever. After that, other passwords are rejected.
+    assert store.verify_master_password("master") is True
+    assert os.path.exists(store_module._get_master_check_path())
+    assert store.verify_master_password("other") is False
 
 
 def test_export_backup_skips_unreadable_records(monkeypatch, tmp_path):
@@ -314,15 +318,15 @@ def test_no_fast_password_hash_file_and_kdf_required(monkeypatch, tmp_path):
             assert fast_hash not in p.read_bytes()
     assert not os.path.exists(store_module.PASSWORD_HASH_PATH)
 
-    # Verification must invoke PBKDF2 key derivation (not a cheap hash check)
+    # Verification must invoke the KDF (not a cheap hash check)
     calls = {"count": 0}
-    orig_derive = store._derive_fernet
+    orig_derive = store_module._derive_key
 
-    def tracked_derive(password, salt):
+    def tracked_derive(password, salt, params):
         calls["count"] += 1
-        return orig_derive(password, salt)
+        return orig_derive(password, salt, params)
 
-    monkeypatch.setattr(store, "_derive_fernet", tracked_derive)
+    monkeypatch.setattr(store_module, "_derive_key", tracked_derive)
     assert store.verify_master_password("strong-pass") is True
     assert store.verify_master_password("wrong-pass") is False
     assert calls["count"] == 2
@@ -391,7 +395,7 @@ def test_pbkdf2_v21_store_auto_migrates_to_argon2id_on_unlock(monkeypatch, tmp_p
     assert reopened.get_secret("db") == ("super-secret-value", "password")
 
 
-def test_interrupted_argon2id_migration_leaves_store_readable(monkeypatch, tmp_path):
+def test_interrupted_argon2id_migration_resumes_on_next_unlock(monkeypatch, tmp_path):
     import pytest
     from sinduk.core.crypto import derive_fernet
 
@@ -404,7 +408,7 @@ def test_interrupted_argon2id_migration_leaves_store_readable(monkeypatch, tmp_p
     legacy_store.save_secret("api", "val-123", "token")
     legacy_store._write_master_check(legacy_store.fernet)
 
-    # Simulate crash/error right before commit during migration
+    # Simulate a crash after secrets were re-encrypted but before the switch completed
     failing_store = store_module.SecretStore(db_path=str(tmp_path / "interrupted.db"))
     monkeypatch.setattr(
         failing_store,
@@ -414,9 +418,11 @@ def test_interrupted_argon2id_migration_leaves_store_readable(monkeypatch, tmp_p
 
     with pytest.raises(RuntimeError, match="disk full"):
         failing_store.require_fernet(password="old-pass", interactive=False)
+    assert os.path.exists(store_module._rekey_marker_path())
 
-    # KDF must still be PBKDF2 and secret must still be readable with old password
-    assert store_module.get_kdf_params()["kdf"] == "pbkdf2"
+    # The next unlock with the same password completes the migration
     recovered = store_module.SecretStore(db_path=str(tmp_path / "interrupted.db"))
-    recovered.fernet = derive_fernet("old-pass", salt)
+    recovered.require_fernet(password="old-pass", interactive=False)
     assert recovered.get_secret("api") == ("val-123", "token")
+    assert store_module.get_kdf_params()["kdf"] == "argon2id"
+    assert not os.path.exists(store_module._rekey_marker_path())

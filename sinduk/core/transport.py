@@ -85,7 +85,7 @@ class FolderTransport:
         if_none_match: str | None = None,
     ) -> str:
         path = self._bundle_path(vault_id)
-        os.makedirs(self.base_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)  # "project/env" ids live in a subfolder
 
         existing_etag: str | None = None
         if os.path.exists(path):
@@ -101,7 +101,7 @@ class FolderTransport:
                     f"ETag mismatch for {vault_id}: expected {if_match!r}, got {existing_etag!r}"
                 )
 
-        fd, tmp_path = tempfile.mkstemp(prefix=".sinduk-tmp-", dir=self.base_dir)
+        fd, tmp_path = tempfile.mkstemp(prefix=".sinduk-tmp-", dir=os.path.dirname(path))
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(blob)

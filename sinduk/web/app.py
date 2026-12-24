@@ -803,7 +803,11 @@ def _register_list_vaults_route(app, vault_manager, require_auth):
     @require_auth
     def list_vaults():
         try:
-            vaults = vault_manager.list_vaults()
+            from ..sync_client import resolve_server_params
+
+            active_server, _ = resolve_server_params()
+            include_all = request.args.get("all") == "1"
+            vaults = vault_manager.list_vaults(server_url=active_server, include_all=include_all)
             return jsonify({"vaults": vaults})
         except Exception as e:
             logger.error(f"Error listing vaults: {e}")
@@ -967,7 +971,7 @@ def _register_delete_vault_secret_route(app, store, vault_manager, require_auth)
     @require_auth
     def delete_vault_secret(vault_name, secret_id):
         try:
-            vault_manager.delete_secret(vault_name, secret_id)
+            vault_manager.delete_secret(vault_name, secret_id, master_fernet=store.fernet)
             if store.fernet:
                 from ..sync_client import auto_push_vault
 
@@ -1043,9 +1047,7 @@ def _register_remove_vault_member_route(app, store, vault_manager, require_auth)
     @require_auth
     def remove_vault_member(vault_name, user_id):
         try:
-            data = request.get_json(silent=True) or {}
-            rotate_key = data.get("rotate_key", True)
-            vault_manager.remove_member(vault_name, user_id, master_fernet=store.fernet, rotate_key=rotate_key)
+            vault_manager.remove_member(vault_name, user_id, master_fernet=store.fernet)
             if store.fernet:
                 from ..sync_client import auto_push_vault
 
@@ -1066,7 +1068,7 @@ def _register_set_vault_member_role_route(app, store, vault_manager, require_aut
             role = data.get("role", "")
             if not role:
                 return jsonify({"error": "Role is required"}), 400
-            vault_manager.set_member_role(vault_name, user_id, role)
+            vault_manager.set_member_role(vault_name, user_id, role, master_fernet=store.fernet)
             if store.fernet:
                 from ..sync_client import auto_push_vault
 
@@ -1290,9 +1292,7 @@ def _register_sync_pull_route(app, store, require_auth):
         from ..sync_client import auto_pull_vault
 
         try:
-            data = request.get_json(silent=True) or {}
-            overwrite = data.get("overwrite", False)
-            res = auto_pull_vault(vault_name, store.fernet, overwrite=overwrite)
+            res = auto_pull_vault(vault_name, store.fernet)
             if res.get("synced"):
                 return jsonify({"success": True, "result": res})
             reason = res.get("reason", "error")
@@ -1306,7 +1306,7 @@ def _register_sync_status_route(app, vault_manager, require_auth):
     @app.route("/api/vaults/<path:vault_name>/sync/status", methods=["GET"])
     @require_auth
     def sync_status_route(vault_name):
-        from ..sync_client import resolve_server_params, get_server_status
+        from ..sync_client import get_relay_bundle_status, resolve_server_params
 
         try:
             local_st = vault_manager.get_sync_status(vault_name) or {}
@@ -1314,7 +1314,7 @@ def _register_sync_status_route(app, vault_manager, require_auth):
             server_st = None
             if server_url and token:
                 try:
-                    server_st = get_server_status(vault_name, server_url, token)
+                    server_st = get_relay_bundle_status(vault_name, server_url, token)
                 except Exception as e:
                     server_st = {"error": str(e)}
             return jsonify({"local": local_st, "server": server_st})
