@@ -784,7 +784,7 @@ def _delete_vault_secret(vault_name, label, store):
         click.echo(DELETION_CANCELLED_MSG)
         return
     try:
-        vm.delete_secret(vault_name, selected["id"])
+        vm.delete_secret(vault_name, selected["id"], master_fernet=fernet)
         click.echo(VAULT_DELETED_MSG)
         _try_auto_push(vault_name, fernet)
     except (PermissionError, ValueError) as e:
@@ -810,7 +810,7 @@ def _delete_vault_secret_by_id(vault_name, secret_id, store, yes=False):
         click.echo(DELETION_CANCELLED_MSG)
         return
     try:
-        vm.delete_secret(vault_name, secret["id"])
+        vm.delete_secret(vault_name, secret["id"], master_fernet=fernet)
         click.echo(VAULT_DELETED_MSG)
         _try_auto_push(vault_name, fernet)
     except (PermissionError, ValueError) as e:
@@ -875,7 +875,7 @@ def _delete_vault_target(vault_name, target, yes, store):
             click.echo(DELETION_CANCELLED_MSG)
             return
         try:
-            vm.delete_secret(vault_name, selected["id"])
+            vm.delete_secret(vault_name, selected["id"], master_fernet=fernet)
             click.echo(VAULT_DELETED_MSG)
             _try_auto_push(vault_name, fernet)
         except (PermissionError, ValueError) as e:

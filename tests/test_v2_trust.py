@@ -298,6 +298,7 @@ def _cli_pull_env(monkeypatch, tmp_path, ident):
     import sinduk.commands.sync as sync_cmd
 
     monkeypatch.setattr("sinduk.vault.VAULTS_DIR", str(tmp_path / "vaults"))
+    monkeypatch.setattr("sinduk.vault.REGISTRY_PATH", str(tmp_path / "vaults" / "vault_registry.json"))
     monkeypatch.setattr(sync_cmd, "get_user_identity", lambda: ident)
     return sync_cmd
 
