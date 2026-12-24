@@ -9,6 +9,7 @@ import os
 
 import pytest
 from click.testing import CliRunner
+from cryptography.fernet import Fernet
 
 import sinduk.store as store_mod
 from sinduk.cli import cli
@@ -85,6 +86,45 @@ def test_device_link_cli_prints_public_data_only_and_guards_identity(isolated_en
     ok = runner.invoke(cli, ["device", "link", "--owner", "sdk_0123456789abcdef"])
     assert ok.exit_code == 0, ok.output
     assert json.loads(open(vault_mod.USER_IDENTITY_PATH, encoding="utf-8").read())["user_id"] == "sdk_0123456789abcdef"
+
+
+def test_authorizing_a_device_checks_the_code_and_reports_each_vault(isolated_env, monkeypatch):
+    from sinduk.core.identity import create_device_pairing_code
+
+    vm = VaultManager()
+    for name in ("one", "two"):
+        vm.create_vault(name, master_fernet=isolated_env["fernet"])
+    pairing = create_device_pairing_code("laptop", Fernet(Fernet.generate_key()))
+    link = ["device", "link", "--pair", pairing["pairing_code"]]
+    runner = CliRunner()
+
+    def linked(vault):
+        return [d["device_id"] for d in VaultManager().list_devices(vault)]
+
+    refused = runner.invoke(cli, [*link, "--all"], input="n\n")
+    assert refused.exit_code != 0 and pairing["safety_code"] in refused.output
+    assert linked("one") == [] and linked("two") == []
+    assert runner.invoke(cli, ["device", "link", "--pair", "junk", "--all"]).exit_code != 0
+
+    single = runner.invoke(cli, [*link, "--vault", "one"], input="y\n")
+    assert single.exit_code == 0, single.output
+    assert linked("one") == [pairing["device_id"]] and linked("two") == []
+
+    # With several vaults, one that fails is reported and the others still go through
+    original = VaultManager.link_device
+
+    def fail_for_one(self, vault_name, **kwargs):
+        if vault_name == "one":
+            raise ValueError("already linked")
+        return original(self, vault_name, **kwargs)
+
+    monkeypatch.setattr(VaultManager, "link_device", fail_for_one)
+    both = runner.invoke(cli, [*link, "--all"], input="y\n")
+    assert both.exit_code == 0 and "in 1 vault(s)" in both.output and "one: already linked" in both.output
+    assert linked("two") == [pairing["device_id"]]
+    # A vault asked for by name must not fail quietly
+    named = runner.invoke(cli, [*link, "--vault", "one"], input="y\n")
+    assert named.exit_code != 0 and "already linked" in named.output
 
 
 # ----------------------------------------------------------------------
