@@ -79,6 +79,8 @@ async function api(path, opts = {}) {
   return data;
 }
 
+const byName = (a, b) => a.localeCompare(b);
+
 function personName(id) {
   return cachedPeople.find((x) => x.id === id)?.name || "";
 }
@@ -115,7 +117,7 @@ function renderPickers(acls) {
     );
     select.value = active.some((x) => x.id === current) ? current : "";
   }
-  const vaults = [...new Set(acls.map((x) => x.vault_id))].sort();
+  const vaults = [...new Set(acls.map((x) => x.vault_id))].sort(byName);
   document.getElementById("knownVaults").replaceChildren(...vaults.map((v) => UI.el("option", { value: v })));
 }
 
@@ -170,7 +172,7 @@ async function refreshAll() {
     const canManage = me.org_role === "owner" || me.org_role === "org_admin";
     document.getElementById("addPrincipalBtn").disabled = !canManage;
     renderPickers(acls);
-    const vaultsOf = (id) => acls.filter((x) => x.principal_id === id).map((x) => x.vault_id).sort().join(", ");
+    const vaultsOf = (id) => acls.filter((x) => x.principal_id === id).map((x) => x.vault_id).sort(byName).join(", ");
     const canOffboard = (x) => canManage && x.active && x.org_role !== "owner" && (x.org_role !== "org_admin" || me.org_role === "owner");
 
     const badge = document.getElementById("connBadge");
@@ -277,7 +279,7 @@ async function offboard(principal) {
   try {
     await api("/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard", { method: "POST" });
     showBanner("ok", "Offboarding started (relay access revoked immediately).");
-    refreshAll();
+    await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 }
 async function completeOffboard(id) {
@@ -298,7 +300,7 @@ async function completeOffboard(id) {
       await api(path, { method: "POST", body: JSON.stringify({ force: true }) });
       showBanner("ok", "Offboarding marked completed_unverified.");
     }
-    refreshAll();
+    await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 }
 async function revokeDevice(device) {
@@ -313,7 +315,7 @@ async function revokeDevice(device) {
   try {
     await api("/api/v2/org/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
     showBanner("ok", "Device revoked.");
-    refreshAll();
+    await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 }
 async function revokeAcl(entry) {
@@ -329,7 +331,7 @@ async function revokeAcl(entry) {
   try {
     await api("/api/v2/vaults/" + encodeURIComponent(v) + "/acl/" + encodeURIComponent(p), { method: "DELETE" });
     showBanner("ok", "Access revoked.");
-    refreshAll();
+    await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -345,9 +347,9 @@ for (const btn of document.querySelectorAll(".nav-btn")) {
 document.getElementById("bannerClose").addEventListener("click", () => {
   document.getElementById("banner").classList.remove("show");
 });
-function connect() {
+async function connect() {
   adminToken = document.getElementById("tokenInput").value.trim();
-  refreshAll();
+  await refreshAll();
 }
 
 UI.renderIcons();
@@ -429,13 +431,13 @@ document.getElementById("addPrincipalBtn").addEventListener("click", async () =>
     for (const { vault, perm } of person.access) {
       await grantAccess(vault, res.principal.id, perm).catch((err) => failed.push(`${vault}: ${err.message}`));
     }
-    refreshAll();
     await UI.showOnce({
       title: `Send this to ${res.principal.name}`,
       message: "Run this on their computer to connect. It contains their personal access token, so send it privately. "
         + "It can't be shown again.",
       value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
     });
+    await refreshAll();
     if (failed.length) showBanner("err", "Some access was not granted. " + failed.join("; "));
     else if (person.role === "member" && person.access.length) {
       showBanner("ok", `${res.principal.name} can now sync. To read secrets, a vault admin must also add their Sinduk ID to the vault.`);
@@ -461,7 +463,7 @@ document.getElementById("registerDeviceBtn").addEventListener("click", async () 
       }),
     });
     showBanner("ok", "Device registered.");
-    refreshAll();
+    await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 });
 
@@ -472,6 +474,6 @@ document.getElementById("grantAclBtn").addEventListener("click", async () => {
     if (!vault || !person) return showBanner("err", "Enter a vault name and choose a person.");
     await grantAccess(vault, person, document.getElementById("aPerm").value);
     showBanner("ok", "Access granted.");
-    refreshAll();
+    await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 });

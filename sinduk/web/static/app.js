@@ -110,7 +110,7 @@ function closeMobileSidebar() {
   if (sidebar) sidebar.classList.remove('mobile-open');
 }
 
-function handleGlobalKeydown(e) {
+async function handleGlobalKeydown(e) {
   if (document.getElementById('app').classList.contains('hidden')) return; // signed out
   // An open dialog handles its own keys
   if (document.querySelector('dialog[open]')) return;
@@ -122,7 +122,7 @@ function handleGlobalKeydown(e) {
       identity: closeIdentityModal,
     };
     for (const [name, close] of Object.entries(open)) {
-      if (!document.getElementById(`${name}-backdrop`).classList.contains('hidden')) { close(); return; }
+      if (!document.getElementById(`${name}-backdrop`).classList.contains('hidden')) { await close(); return; }
     }
   }
   // Ctrl/Cmd+K = search focus
@@ -276,7 +276,7 @@ async function syncFromGuide(vaultName) {
 }
 
 function updateExplorerVisibility() {
-  renderSetupGuide();
+  renderSetupGuide().catch(console.error); // optional extra; never blocks the page
   const folderGrid = document.getElementById('vaults-folder-grid');
   const secretsGrid = document.getElementById('secrets-grid');
   const sep = document.getElementById('breadcrumb-sep');
@@ -374,6 +374,12 @@ async function loadSecrets() {
   populateSSHDropdowns();
 }
 
+const TYPE_ICONS = new Map([['password', 'key-round'], ['token', 'key'], ['ssh', 'server']]);
+
+function typeIconFor(type) {
+  return icon(TYPE_ICONS.get(type) || 'lock');
+}
+
 function renderGrid() {
   const grid = document.getElementById('secrets-grid');
 
@@ -412,7 +418,7 @@ function renderGrid() {
           </thead>
           <tbody>
             ${visible.map(s => {
-              const typeIcon = icon({ password: 'key-round', token: 'key', ssh: 'server' }[s.type] || 'lock');
+              const typeIcon = typeIconFor(s.type);
               return `
                 <tr class="secrets-table-row" data-click="openViewModal($id)" data-id="${esc(s.id)}">
                   <td class="secrets-table-name">${esc(s.label)}</td>
@@ -435,7 +441,7 @@ function renderGrid() {
   }
 
   grid.innerHTML = visible.map(s => {
-    const typeIcon = icon({ password: 'key-round', token: 'key', ssh: 'server' }[s.type] || 'lock');
+    const typeIcon = typeIconFor(s.type);
     return `
     <div class="secret-card" data-click="openViewModal($id)" data-id="${esc(s.id)}">
       <div class="secret-card-top">
@@ -1515,8 +1521,8 @@ function bindSocketEvents() {
 function openEnvModal() { show('env-backdrop'); }
 function closeEnvModal() { hide('env-backdrop'); S.envFile = null; }
 
-function onEnvFileSelected(input) {
-  if (input.files[0]) loadEnvFile(input.files[0]);
+async function onEnvFileSelected(input) {
+  if (input.files[0]) await loadEnvFile(input.files[0]);
 }
 
 async function loadEnvFile(file) {
@@ -1994,7 +2000,10 @@ async function openSyncModal() {
   await loadSyncSettings();
 }
 
-function closeSyncModal() { hide('sync-backdrop'); renderSetupGuide(); }
+function closeSyncModal() {
+  hide('sync-backdrop');
+  return renderSetupGuide();
+}
 
 async function loadSyncSettings() {
   const ind = document.getElementById('sync-server-status-indicator');
@@ -2112,7 +2121,10 @@ async function openIdentityModal() {
   renderIdentity(await api('GET', '/api/identity'));
 }
 
-function closeIdentityModal() { hide('identity-backdrop'); renderSetupGuide(); }
+function closeIdentityModal() {
+  hide('identity-backdrop');
+  return renderSetupGuide();
+}
 
 function renderIdentity(identity) {
   const ready = Boolean(identity?.sinduk_id);

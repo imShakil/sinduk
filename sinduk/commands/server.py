@@ -75,7 +75,8 @@ def _clean_stale_pid():
 
 
 def _format_server_url(host: str, port: int) -> str:
-    return f"http://{host}:{port}"
+    # The relay itself speaks plain http; an HTTPS proxy goes in front of it
+    return f"http://{host}:{port}"  # NOSONAR - python:S5332
 
 
 def _write_state(pid, host, port):

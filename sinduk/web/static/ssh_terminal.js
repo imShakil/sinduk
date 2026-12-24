@@ -212,7 +212,7 @@ function _hideFontControls() {
     const _origClose = globalThis.closeSSHModal;
     globalThis.closeSSHModal = function closeSSHModal() {
         _exitFullscreenIfActive();
-        _origClose?.();
+        return _origClose?.();
     };
 
     /**

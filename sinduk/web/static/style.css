@@ -473,6 +473,7 @@
 }
 
 .type-btn {
+    color: var(--muted2);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1807,9 +1808,6 @@
     font-size: 0.72rem;
     text-transform: uppercase;
     font-weight: 600;
-}
-
-.audit-action-tag {
     background: var(--accent-subtle);
     color: var(--accent);
 }
@@ -2060,10 +2058,6 @@
     .secret-card-actions {
         opacity: 1;
     }
-}
-
-.type-btn {
-    color: var(--muted2);
 }
 
 .type-btn.active .type-icon {

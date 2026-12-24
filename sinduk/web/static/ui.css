@@ -194,7 +194,7 @@ label {
     border: none;
     border-radius: var(--radius);
     cursor: pointer;
-    transition: all .18s;
+    transition: background-color .18s, border-color .18s, color .18s, box-shadow .18s, transform .18s;
     display: inline-flex;
     align-items: center;
     justify-content: center;
