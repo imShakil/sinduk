@@ -303,6 +303,15 @@ def _cli_pull_env(monkeypatch, tmp_path, ident):
     return sync_cmd
 
 
+def _pull(sync_cmd, share):
+    from sinduk.core.transport import FolderTransport
+    from sinduk.v2_sync import pull_v2
+
+    res = pull_v2("team", FolderTransport(share))
+    sync_cmd._report_pull("team", res)
+    return res
+
+
 def _state(tmp_path, name="team"):
     with open(tmp_path / "vaults" / name / "v2_state.json", encoding="utf-8") as f:
         return json.load(f)
@@ -316,14 +325,14 @@ def test_cli_pull_pins_trust_and_refuses_a_replaced_vault(monkeypatch, tmp_path)
     share = str(tmp_path / "share")
 
     _, h1 = push_folder_v2(share, "team", ctx["log"], [], 1, "", alice["user_id"], alice["device_id"], a_ed)
-    assert sync_cmd._pull_v2_folder_if_present("team", share)
+    assert _pull(sync_cmd, share)
     pinned = _state(tmp_path)["trust"]
     assert pinned["genesis_hash"] == op_hash(ctx["log"][0]) and pinned["bundle_seq"] == 1
 
     with open(os.path.join(share, "team.sinduk2"), "wb") as f:
         f.write(_forged_genesis_bundle(ctx["vault_id"], b_x, 2, h1))
     with pytest.raises(GenesisMismatchError):
-        sync_cmd._pull_v2_folder_if_present("team", share)
+        _pull(sync_cmd, share)
     assert _state(tmp_path)["trust"] == pinned  # nothing from the forged bundle was saved
 
 
@@ -335,7 +344,7 @@ def test_cli_first_pull_refuses_vault_this_identity_is_not_in(monkeypatch, tmp_p
     share = str(tmp_path / "share")
     push_folder_v2(share, "team", ctx["log"], [], 1, "", alice["user_id"], alice["device_id"], a_ed)
     with pytest.raises(NotAMemberError):
-        sync_cmd._pull_v2_folder_if_present("team", share)
+        _pull(sync_cmd, share)
 
 
 def test_cli_first_pull_honours_ci_genesis_pin(monkeypatch, tmp_path):
@@ -346,7 +355,7 @@ def test_cli_first_pull_honours_ci_genesis_pin(monkeypatch, tmp_path):
     push_folder_v2(share, "team", ctx["log"], [], 1, "", alice["user_id"], alice["device_id"], a_ed)
     monkeypatch.setenv("SINDUK_TRUST_GENESIS", "f" * 64)
     with pytest.raises(GenesisMismatchError):
-        sync_cmd._pull_v2_folder_if_present("team", share)
+        _pull(sync_cmd, share)
 
 
 def test_cli_pull_sets_aside_local_edits_invalidated_by_rotation(monkeypatch, tmp_path, capsys):
@@ -358,7 +367,7 @@ def test_cli_pull_sets_aside_local_edits_invalidated_by_rotation(monkeypatch, tm
     share = str(tmp_path / "share")
 
     _, h1 = push_folder_v2(share, "team", ctx["log"], [], 1, "", alice["user_id"], alice["device_id"], a_ed)
-    sync_cmd._pull_v2_folder_if_present("team", share)
+    _pull(sync_cmd, share)
 
     # Bob edits offline at epoch 1 while Alice removes Carol and rotates to epoch 2
     state = _state(tmp_path)
@@ -373,7 +382,7 @@ def test_cli_pull_sets_aside_local_edits_invalidated_by_rotation(monkeypatch, tm
     )
     push_folder_v2(share, "team", res.membership_log, [], 2, h1, alice["user_id"], alice["device_id"], a_ed)
 
-    sync_cmd._pull_v2_folder_if_present("team", share)
+    _pull(sync_cmd, share)
     after = _state(tmp_path)
     assert after["records"] == [] and [r["id"] for r in after["rejected_records"]] == ["s9"]
     assert after["trust"]["key_epoch"] == 2

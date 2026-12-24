@@ -148,7 +148,7 @@ The old invite token (D7) is removed. The relay-based invite flow comes in [Phas
 
 `--to` / `--from` use Bundle v2. Folder sync is **single writer, best effort**: there is no compare-and-swap, so concurrent writers are detected through forks in `prev_bundle_hash`, reported, and resolved with the merge rules.
 
-### Local storage of a migrated vault
+### Local storage of a vault
 
 `v2_state.json` (signed log and records) is the source of truth. SQLite is a local view of it:
 
@@ -159,17 +159,9 @@ The old invite token (D7) is removed. The relay-based invite flow comes in [Phas
 - A pull that shows this user was removed clears the local view.
 - A pull refuses a **membership fork**: membership changes here that aren't pushed yet, while the shared copy changed too. Record-only changes merge as usual.
 - Removing a member, or revoking a device, flags every secret they could read as `needs_rotation` (shown in `sinduk team vault-info`) until it is updated. A plain `rotate-key` flags nothing.
-- `team init` creates the v2 device identity (`sinduk_id`) right away. Migration keeps an earlier random `user_id` in `legacy_user_ids`, so vaults not migrated yet stay accessible.
+- `team init` creates the v2 device identity (`sinduk_id`) right away.
 
-v1 vaults are migrated only by `sinduk migrate`, never automatically. Until then, the first unlock in each run prints a one-line reminder (set `SINDUK_NO_MIGRATE_HINT=1` to hide it).
-
-### Migration from v2.x
-
-| Concern | Plan |
-|---|---|
-| **Existing local vaults** (members wrapped with the master key, random `user_id`) | `sinduk migrate`, per vault: create the device's signing keys and write a `genesis` op by the local admin containing the current members. Members **with** an X25519 key are re-wrapped. Members **without** one, or whose stored signing key doesn't match their `user_id`, are listed as `pending_rekey` and must share a `sinduk_id`. Members added by `sinduk_id` keep their real Ed25519 key, so they migrate as signed members. Migration rotates to epoch 1 under AEAD and pins the resulting trust state. |
-| **Existing server blobs** (token-encrypted v1) | Not migrated on the server. An admin re-pushes after `sinduk migrate` (see [Phase 3](phase-3-transports.md#migration-on-the-relay)). |
-| **CLI aliases** | `pacli` stays as an alias. |
+Vaults are always created in the v2 format. The v1 format is not supported: `sinduk migrate` was removed before release, and a v1 vault can only be deleted (its secrets can be carried over with `sinduk backup`).
 
 ### Decisions
 
@@ -188,7 +180,6 @@ v1 vaults are migrated only by `sinduk migrate`, never automatically. Until then
 - [ ] `remove-member` always rotates and prints an exposure report.
 - [ ] Direct public-key onboarding; old invite removed.
 - [ ] Separate local-only key cache table.
-- [ ] `sinduk migrate` for existing vaults.
 - [ ] Folder sync on v2 with fork detection.
 - [ ] **External cryptography review** of the protocol and `core/` before tagging v3.0.
 

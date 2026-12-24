@@ -15,8 +15,6 @@ import pytest
 
 from sinduk.core import Transport, TransportConflictError, TransportForbiddenError, TransportNotFoundError
 from sinduk.s3_transport import S3Transport
-from sinduk.server import SyncServerDB, create_sync_server_app
-from sinduk.server_v2 import SyncServerV2Store
 from sinduk.sync_client import push_with_retry
 
 
@@ -120,28 +118,3 @@ def test_pyproject_extras_and_base_cli_without_flask_or_boto3():
     )
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)  # nosec B603
     assert proc.stdout.strip() == "OK"
-
-
-def test_v1_deprecation_and_disable_v1(tmp_path):
-    db = SyncServerDB(db_path=str(tmp_path / "dep.db"))
-    _, tok = db.create_token("v1-client")
-    headers = {"Authorization": f"Bearer {tok}"}
-
-    # Once a vault has a v2 bundle, v1 push is refused with 409
-    app = create_sync_server_app(db)
-    store = SyncServerV2Store(db)
-    owner = store.bootstrap_owner("Alice")
-    vault_id = str(uuid.uuid4())
-    store.grant_vault_acl(vault_id, owner["principal"]["id"], "owner")
-    store.write_bundle_v2(vault_id, _v2_blob(1), updated_by=owner["principal"]["id"])
-
-    client = app.test_client()
-    r_v1_blocked = client.post(f"/api/v1/sync/push/{vault_id}", data=b"old-v1", headers=headers)
-    assert r_v1_blocked.status_code == 409
-
-    # --disable-v1 returns 410 Gone for /api/v1/sync/*
-    app_no_v1 = create_sync_server_app(db, disable_v1=True)
-    c2 = app_no_v1.test_client()
-    assert c2.post(f"/api/v1/sync/push/{vault_id}", data=b"old-v1", headers=headers).status_code == 410
-    assert c2.get(f"/api/v1/sync/pull/{vault_id}", headers=headers).status_code == 410
-    assert c2.get(f"/api/v1/sync/status/{vault_id}", headers=headers).status_code == 410

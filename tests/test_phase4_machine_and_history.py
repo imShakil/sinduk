@@ -291,7 +291,7 @@ def test_rollback_restores_deleted_secret_and_rejects_tombstone(isolated_env):
     vm.create_project("app", envs=["prod"], master_fernet=fernet)
 
     sid = vm.save_secret("app/prod", "TEMP_KEY", "original-val", "token", fernet)
-    vm.delete_secret("app/prod", sid)
+    vm.delete_secret("app/prod", sid, master_fernet=fernet)
     assert vm.get_secret("app/prod", sid, fernet) is None
 
     # Rolling back to tombstone rev 2 fails
@@ -317,9 +317,9 @@ def test_compaction_caps_revisions_and_prunes_old_tombstones(isolated_env):
 
     # Create an old tombstone (>90 days) and a recent tombstone (<90 days)
     old_sid = vm.save_secret("app/prod", "OLD_DEAD", "x", "token", fernet)
-    vm.delete_secret("app/prod", old_sid)
+    vm.delete_secret("app/prod", old_sid, master_fernet=fernet)
     recent_sid = vm.save_secret("app/prod", "RECENT_DEAD", "y", "token", fernet)
-    vm.delete_secret("app/prod", recent_sid)
+    vm.delete_secret("app/prod", recent_sid, master_fernet=fernet)
 
     conn = vm._get_vault_conn("app/prod")
     old_ts = int(time.time()) - (100 * 86400)

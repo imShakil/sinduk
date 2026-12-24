@@ -12,7 +12,6 @@ lives under one config directory:
 - ``vaults/**/vault.db``               members.wrapped_key,
                                        local_key_cache.wrapped_key,
                                        vault_devices.wrapped_key          (optional)
-- ``vaults/**/vault_key.enc``                                             (optional)
 
 "Required" items must decrypt with the old or the new key, otherwise the rekey
 is refused before anything is written. "Optional" items that decrypt with
@@ -38,7 +37,6 @@ from .core.crypto import X25519_WRAP_PREFIX
 IDENTITY_FILE = "user_identity.json"
 VAULTS_DIRNAME = "vaults"
 VAULT_DB_NAME = "vault.db"
-VAULT_KEY_FILE = "vault_key.enc"
 IDENTITY_FIELDS = ("encrypted_private_key", "encrypted_ed25519_sk", "encrypted_x25519_sk")
 
 # Outcomes of re-encrypting one token
@@ -216,15 +214,6 @@ def _rekey_vault_db(db_path: str, old: Fernet, new: Fernet, dry_run: bool) -> No
         conn.close()
 
 
-def _rekey_vault_key_file(path: str, old: Fernet, new: Fernet, dry_run: bool) -> None:
-    with open(path, "rb") as f:
-        token = f.read().strip()
-    status, new_token = _rekey_token(token, old, new)
-    if status != _REKEYED or dry_run:
-        return
-    _atomic_write(path, new_token)
-
-
 def _vault_items(config_dir: str) -> list[tuple[Callable, str]]:
     items: list[tuple[Callable, str]] = []
     vaults_dir = os.path.join(config_dir, VAULTS_DIRNAME)
@@ -233,8 +222,6 @@ def _vault_items(config_dir: str) -> list[tuple[Callable, str]]:
     for root, _, files in sorted(os.walk(vaults_dir)):
         if VAULT_DB_NAME in files:
             items.append((_rekey_vault_db, os.path.join(root, VAULT_DB_NAME)))
-        if VAULT_KEY_FILE in files:
-            items.append((_rekey_vault_key_file, os.path.join(root, VAULT_KEY_FILE)))
     return items
 
 
@@ -280,27 +267,22 @@ def _probe_identity(config_dir: str, fernet: Fernet) -> bool | None:
     return None
 
 
-def _master_wrapped_tokens(func: Callable, path: str) -> list[bytes]:
-    """Return the master-key-wrapped tokens (not X25519 wraps) held by a vault file."""
-    if func is _rekey_vault_key_file:
-        with open(path, "rb") as f:
-            tokens = [f.read().strip()]
-    else:
-        conn = sqlite3.connect(path)
-        try:
-            if not _table_exists(conn, "members"):
-                return []
-            tokens = [_to_bytes(t) for (t,) in conn.execute("SELECT wrapped_key FROM members") if t is not None]
-        finally:
-            conn.close()
-    return [t for t in tokens if not t.startswith(X25519_WRAP_PREFIX)]
+def _master_wrapped_tokens(path: str) -> list[bytes]:
+    """The vault keys cached in a vault database under the master key."""
+    conn = sqlite3.connect(path)
+    try:
+        if not _table_exists(conn, "local_key_cache"):
+            return []
+        return [_to_bytes(t) for (t,) in conn.execute("SELECT wrapped_key FROM local_key_cache") if t is not None]
+    finally:
+        conn.close()
 
 
 def _probe_vaults(config_dir: str, fernet: Fernet) -> bool | None:
     """True if a master-key vault wrap decrypts, False if wraps exist but none decrypt."""
     found = False
-    for func, path in _vault_items(config_dir):
-        for token in _master_wrapped_tokens(func, path):
+    for _, path in _vault_items(config_dir):
+        for token in _master_wrapped_tokens(path):
             found = True
             if _probe_token(token, fernet):
                 return True

@@ -1,4 +1,5 @@
 import os
+import base64
 import ipaddress
 import time
 import uuid
@@ -7,6 +8,7 @@ from flask_socketio import SocketIO, emit, join_room, leave_room
 from functools import wraps
 from datetime import datetime
 from urllib.parse import urlparse
+from ..core.identity import _b64u_encode, decode_sinduk_id
 from ..store import SecretStore
 from ..vault import VaultManager, get_user_identity
 from ..helpers import parse_secret_payload, generate_secure_password
@@ -1014,19 +1016,20 @@ def _register_add_vault_member_route(app, store, vault_manager, require_auth):
     def add_vault_member(vault_name):
         try:
             data = request.get_json()
-            user_id = data.get("user_id", "").strip()
-            user_name = data.get("user_name", "").strip()
+            sinduk_id = data.get("sinduk_id", "").strip()
+            if not sinduk_id:
+                return jsonify({"error": "sinduk_id is required"}), 400
+            member = decode_sinduk_id(sinduk_id)
+            user_name = data.get("user_name", "").strip() or member.name
             role = data.get("role", "viewer")
-            public_key = data.get("public_key", "").strip() or None
-            if not user_id or not user_name:
-                return jsonify({"error": "user_id and user_name are required"}), 400
             vault_manager.add_member(
                 vault_name,
-                user_id,
+                member.user_id,
                 user_name,
                 role,
                 store.fernet,
-                target_public_key=public_key,
+                target_public_key=base64.urlsafe_b64encode(member.x25519_pk).decode("ascii"),
+                target_signing_key=_b64u_encode(member.ed25519_pk),
             )
             from ..sync_client import auto_push_vault
 
@@ -1097,24 +1100,8 @@ def _register_rotate_vault_key_route(app, store, vault_manager, require_auth):
             return jsonify({"error": str(e)}), 500
 
 
-def _register_create_vault_invite_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<path:vault_name>/invite", methods=["POST"])
-    @require_auth
-    def create_vault_invite_route(vault_name):
-        return jsonify({"error": "Legacy v1 invite tokens have been removed; use direct sinduk_id onboarding."}), 410
-
-
-def _register_accept_vault_invite_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/accept-invite", methods=["POST"])
-    @require_auth
-    def accept_vault_invite_route():
-        return jsonify({"error": "Legacy v1 invite tokens have been removed; use direct sinduk_id onboarding."}), 410
-
-
 def _register_vault_crypto_routes(app, store, vault_manager, require_auth):
     _register_rotate_vault_key_route(app, store, vault_manager, require_auth)
-    _register_create_vault_invite_route(app, store, vault_manager, require_auth)
-    _register_accept_vault_invite_route(app, store, vault_manager, require_auth)
 
 
 def _register_vault_inbox_routes(app, store, vault_manager, require_auth):

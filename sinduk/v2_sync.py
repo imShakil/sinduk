@@ -4,8 +4,7 @@ Bundle v2 sync over any Transport: the relay's /api/v2, a shared folder, or S3 (
 This is the only way ``sinduk sync`` and the web UI's auto-sync move a vault. A bundle is signed
 by its author and its records are encrypted under the vault key, which only members' own keys
 unwrap. Whoever stores it, including a relay operator who sees every bearer token, cannot read
-the secrets. v1 vaults must be migrated first (``sinduk migrate``); v1 files can still be
-imported read-only from a folder during the deprecation window.
+the secrets.
 """
 
 from __future__ import annotations
@@ -28,10 +27,6 @@ from .core.trust import trust_from_log
 from .trust_store import check_pinned_genesis, trust_from_local_state
 from .v2_vault import V2Vault, is_v2, state_path
 from .vault import VaultManager, get_user_identity, linked_device_id
-
-
-class V1VaultError(ValueError):
-    """The vault still uses the v1 format, which no longer syncs."""
 
 
 class MembershipForkError(click.ClickException):
@@ -127,6 +122,8 @@ def pull_v2(
     blob = current[0]
 
     vm = VaultManager()
+    if vm.get_vault(vault_name) is not None:
+        vm._require_v2(vault_name)  # never merge into, or overwrite, an unsupported local vault
     vault_dir = vm._get_vault_dir(vault_name)
     os.makedirs(vault_dir, mode=0o700, exist_ok=True)
     first_contact = not is_v2(vault_dir)
@@ -233,11 +230,7 @@ def push_v2(
     """
     vm = VaultManager()
     vault_dir = vm._get_vault_dir(vault_name)
-    if not is_v2(vault_dir):
-        raise V1VaultError(
-            f"Vault '{vault_name}' still uses the v1 format, which no longer syncs. "
-            f"Run 'sinduk migrate {vault_name}' first."
-        )
+    vm._require_v2(vault_name)
     identity = get_user_identity()
     ed_priv, _ = load_device_keys(identity, store_fernet)
 

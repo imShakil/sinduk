@@ -8,6 +8,7 @@ from flask import Flask
 from cryptography.fernet import Fernet
 
 import sinduk.web.app as web_app
+from sinduk.core.identity import generate_device_identity
 from sinduk.vault import VaultManager, set_user_identity
 from sinduk.store import SecretStore
 
@@ -156,10 +157,22 @@ class TestVaultWebApi:
         client, vm, store = app_client
         vm.create_vault("mem-team", master_fernet=master_fernet)
 
-        # 1. Add member
-        res_add = client.post(
+        bob = generate_device_identity("Bob", Fernet(Fernet.generate_key()))
+
+        # 0. A bare user ID has no signing key, so it can't join a v2 vault
+        res_bare = client.post(
             "/api/vaults/mem-team/members",
             json={"user_id": "usr_bob123", "user_name": "Bob", "role": "editor"},
+            headers=self.HEADERS,
+            base_url=self.BASE_URL,
+        )
+        assert res_bare.status_code == 400
+        assert "sinduk_id" in res_bare.get_json()["error"]
+
+        # 1. Add member by sinduk_id; the display name comes from it
+        res_add = client.post(
+            "/api/vaults/mem-team/members",
+            json={"sinduk_id": bob["sinduk_id"], "role": "editor"},
             headers=self.HEADERS,
             base_url=self.BASE_URL,
         )
@@ -173,7 +186,7 @@ class TestVaultWebApi:
 
         # 3. Update member role
         res_role = client.put(
-            "/api/vaults/mem-team/members/usr_bob123/role",
+            f"/api/vaults/mem-team/members/{bob['user_id']}/role",
             json={"role": "admin"},
             headers=self.HEADERS,
             base_url=self.BASE_URL,
@@ -190,7 +203,9 @@ class TestVaultWebApi:
         assert "add_member" in actions
 
         # 5. Remove member
-        res_rem = client.delete("/api/vaults/mem-team/members/usr_bob123", headers=self.HEADERS, base_url=self.BASE_URL)
+        res_rem = client.delete(
+            f"/api/vaults/mem-team/members/{bob['user_id']}", headers=self.HEADERS, base_url=self.BASE_URL
+        )
         assert res_rem.status_code == 200
 
         # 6. Delete vault

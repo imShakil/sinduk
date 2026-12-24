@@ -123,11 +123,8 @@ def server():
 @click.option("--host", "-h", default=DEFAULT_HOST, show_default=True, help="Host to bind the server to.")
 @click.option("--port", "-p", default=DEFAULT_PORT, show_default=True, type=int, help="Port to listen on.")
 @click.option("--daemon/--no-daemon", "-d/-f", default=False, help="Run as background daemon process.")
-@click.option("--disable-v1", is_flag=True, default=False, help="Return 410 Gone for /api/v1/sync/* endpoints.")
-def server_start(host, port, daemon, disable_v1):
+def server_start(host, port, daemon):
     """Start the sinduk sync server."""
-    if disable_v1:
-        os.environ["SINDUK_DISABLE_V1"] = "1"
     pid = _get_pid_from_file()
     if pid and _is_pid_running(pid):
         state = _read_state() or {}
@@ -161,14 +158,14 @@ def server_start(host, port, daemon, disable_v1):
         click.echo(f"🚀 Sync server started in background (PID: {proc.pid})")
         click.echo(f"   URL:  {_format_server_url(host, port)}")
         click.echo(f"   Logs: {SERVER_LOG_PATH}")
-        click.echo("\n💡 Create a team token with: sinduk server token create --name 'DevTeam'")
+        click.echo("\n💡 First time? Create the org owner and its token with: sinduk org bootstrap --name 'Your Name'")
     else:
         click.echo(f"🚀 Starting sinduk sync server on {_format_server_url(host, port)}")
         click.echo("   Press Ctrl+C to stop.")
         _write_state(os.getpid(), host, port)
         try:
             create_sync_server_app, _ = _get_server_exports()
-            app = create_sync_server_app(disable_v1=disable_v1)
+            app = create_sync_server_app()
             _serve_app(app, host, port)
         finally:
             _clear_state()
@@ -177,12 +174,11 @@ def server_start(host, port, daemon, disable_v1):
 @server.command("_internal_run", hidden=True)
 @click.option("--host", default=DEFAULT_HOST)
 @click.option("--port", default=DEFAULT_PORT, type=int)
-@click.option("--disable-v1", is_flag=True, default=False)
-def internal_run(host, port, disable_v1):
+def internal_run(host, port):
     """Internal runner for daemon mode."""
     _write_state(os.getpid(), host, port)
     create_sync_server_app, _ = _get_server_exports()
-    app = create_sync_server_app(disable_v1=disable_v1 or os.environ.get("SINDUK_DISABLE_V1") == "1")
+    app = create_sync_server_app()
     _serve_app(app, host, port)
 
 
@@ -242,28 +238,6 @@ def server_status():
 def token_group():
     """Manage sync server access tokens."""
     pass
-
-
-@token_group.command("create")
-@click.option("--name", "-n", required=True, help="Display name for token owner (e.g. 'Alice', 'DevOps').")
-@click.option(
-    "--role", "-r", type=click.Choice(["member", "admin"]), default="member", show_default=True, help="Token role."
-)
-def token_create(name, role):
-    """Generate a new team access token."""
-    _, sync_server_db = _get_server_exports()
-    db = sync_server_db()
-    token_id, raw_token = db.create_token(name, role=role)
-
-    click.echo("\n🔑 New Sync Server Token Generated!")
-    click.echo("-" * 60)
-    click.echo(f"Token ID:    {token_id}")
-    click.echo(f"Name:        {name}")
-    click.echo(f"Role:        {role}")
-    click.echo(f"Secret Token:\n\n  {raw_token}\n")
-    click.echo("⚠️  Save this token now! It will not be shown again.")
-    click.echo("   Team members can configure it with:")
-    click.echo(f"   sinduk sync config set --server <server_url> --token {raw_token}")
 
 
 @token_group.command("list")

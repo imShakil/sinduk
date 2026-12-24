@@ -1265,8 +1265,8 @@ sinduk run --project app --env prod -- pytest</pre>
     server: `<span class="c"># Start zero-knowledge sync server:</span><br>
 <span class="p">$</span> sinduk <span class="f">server start</span> <span class="f">--port</span> <span class="v">58380</span> <span class="f">--daemon</span><br>
 <span class="s">✓ Sync server started on http://0.0.0.0:58380</span><br><br>
-<span class="c"># Create team access token:</span><br>
-<span class="p">$</span> sinduk <span class="f">server token create</span> <span class="f">--name</span> <span class="v">"DevTeam"</span><br>
+<span class="c"># Create the org owner and its access token:</span><br>
+<span class="p">$</span> sinduk <span class="f">org bootstrap</span> <span class="f">--name</span> <span class="v">"Alice"</span><br>
 <span class="s">✓ Token: sinduk_tok_84f9a0...</span>`,
 
     backup: `<span class="c"># Export encrypted backup:</span><br>

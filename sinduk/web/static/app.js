@@ -1775,15 +1775,15 @@ function renderTeamMembers(members) {
 }
 
 async function doAddMember() {
-  const userId = val('new-member-id');
+  const sindukId = val('new-member-id');
   const userName = val('new-member-name');
   const role = document.getElementById('new-member-role').value;
 
-  if (!userId || !userName) return showMsg('add-member-error', 'error', 'User ID and Display Name are required.');
+  if (!sindukId) return showMsg('add-member-error', 'error', 'Sinduk ID is required.');
   hide('add-member-error');
 
   const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/members`, {
-    user_id: userId,
+    sinduk_id: sindukId,
     user_name: userName,
     role: role,
   });
@@ -1791,7 +1791,7 @@ async function doAddMember() {
   if (res?.success) {
     toggleAddMemberForm();
     await loadTeamDetails();
-    showToast(`✅ Added ${userName}!`);
+    showToast(`✅ ${res.message}`);
   } else {
     showMsg('add-member-error', 'error', res?.error || 'Failed to add member.');
   }

@@ -250,7 +250,7 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
 2. **Cryptographic removal & rotation (Vault Admin):**
    Open `sinduk web` (or `sinduk team remove-member <vault> <user_id>`), approve the `remove_member` request in the **Request Inbox** (which rotates the vault key), and push (`sinduk sync push <vault>`).
    The relay marks a vault done only when the pushed Bundle v2 carries a signed `remove_member` for Bob followed by `rotate_key`, in the same vault (same genesis) it held when offboarding started. Approving or rejecting relay requests proves nothing. When every vault is proven, the status becomes `completed`.
-   For vaults that cannot carry that proof (for example v1 vaults not yet migrated), an org admin can force completion; it is then recorded as `completed_unverified`.
+   For vaults that cannot carry that proof (for example a vault that was never pushed), an org admin can force completion; it is then recorded as `completed_unverified`.
 
 ---
 

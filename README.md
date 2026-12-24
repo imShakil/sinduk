@@ -15,7 +15,7 @@ ___
 > Formerly known as `pacli` (`pacli-tool`). The `pacli` command remains supported as an alias for seamless backward compatibility with existing workflows and automations.
 
 > [!WARNING]
-> **v2.x Sync Security Notice (D1):** In v2.x, `sinduk sync` encrypts server relay bundles with a key derived from the bearer token, meaning the relay operator can decrypt v1 server blobs. Full client-signed, end-to-end zero-knowledge team sync ships in **v3.0** (see the [Threat Model & Roadmap](docs/phases/README.md#threat-model)).
+> **Vaults from v2.1.0 or earlier are not supported.** This version reads only signed, end-to-end encrypted v2 vaults, and the relay serves only `/api/v2`. To keep the secrets of an old team vault, run `sinduk backup export` with the old version, delete the vault, then `sinduk backup import` with this one and add its members again. Personal secrets are not affected.
 
 ---
 
@@ -95,12 +95,13 @@ Each team member initializes their identity once:
 ```sh
 sinduk team init
 # Enter display name: Alice
-# ✅ Identity set! User ID: d164fe8724cb
+# ✅ Identity set!
 ```
 
-To see your identity anytime:
+To share your public identity with a vault admin:
 ```sh
-sinduk team whoami
+sinduk team id --copy
+# sinduk_id_...
 ```
 
 ### 2. Create a Team Vault
@@ -109,13 +110,13 @@ sinduk team create-vault dev-infra -d "Backend infrastructure & database credent
 ```
 
 ### 3. Add Teammates to the Vault
-Add members using their unique User ID:
+Add members using the `sinduk_id_...` they share with you, and compare the safety code it prints with them:
 ```sh
 # Add Bob as an editor
-sinduk team add-member dev-infra a8f910e1234 --name "Bob" --role editor
+sinduk team add-member dev-infra --id <bob_sinduk_id> --role editor
 
 # Add Charlie as a read-only viewer
-sinduk team add-member dev-infra b7c821f9876 --name "Charlie" --role viewer
+sinduk team add-member dev-infra --id <charlie_sinduk_id> --role viewer
 ```
 
 Available roles:
@@ -154,8 +155,11 @@ Run on any Linux server, VPS, or cloud container:
 # Start the server daemon on port 58380
 sinduk server start --host 0.0.0.0 --port 58380 --daemon
 
-# Generate a team token
-sinduk server token create --name "DevTeam" --role admin
+# Create the org owner (prints their bearer token once)
+sinduk org bootstrap --name "Alice"
+
+# Give each teammate their own token
+sinduk org add-principal --name "Bob" --server http://127.0.0.1:58380 --token <owner_token>
 ```
 
 #### 2. Configure Team Members
@@ -175,7 +179,7 @@ Once configured, **all team vault changes are pushed automatically** whenever yo
 #### 4. Manual Push, Pull, and Status
 You can also manually synchronize or check remote vault versions at any time. Sync moves only
 signed **Bundle v2** files, whose secrets are encrypted under the vault key: the relay (and anyone
-holding a token) cannot read them. Vaults created before v2 need `sinduk migrate <vault>` once.
+holding a token) cannot read them.
 ```sh
 # Push local vault updates to the server
 sinduk sync push dev-infra
@@ -203,9 +207,6 @@ sinduk sync push dev-infra --to ~/Dropbox/TeamSecrets/
 
 # Pull, verify and merge from the shared directory
 sinduk sync pull dev-infra --from ~/Dropbox/TeamSecrets/
-
-# Legacy v1 files (.sinduk / .pacli) can still be imported read-only, with their sync password
-sinduk sync pull dev-infra --from ~/old-share/ --password <sync-password>
 ```
 
 ---

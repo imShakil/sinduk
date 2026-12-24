@@ -102,7 +102,7 @@ def _verify_server_token(base_url: str, token: str, timeout: int) -> tuple[bool,
         if auth_resp.status_code == 200:
             return True, auth_resp.json(), None
         if auth_resp.status_code in (401, 403):
-            return False, None, "Server connected, but the relay rejected the token (invalid, revoked, or a v1 token)."
+            return False, None, "Server connected, but the relay rejected the token (invalid or revoked)."
         if auth_resp.status_code == 404:
             return False, None, "Server connected, but it has no Relay v2 API (/api/v2). Upgrade sinduk-server."
         return True, None, None
@@ -177,13 +177,13 @@ def auto_push_vault(vault_name: str, store_fernet) -> dict:
 
     Returns:
         {"synced": True, "version": int, "updated": bool}
-        or {"synced": False, "reason": "no_config" | "v1" | "error", "error": str}
+        or {"synced": False, "reason": "no_config" | "error", "error": str}
     """
     server_url, token = resolve_server_params()
     if not server_url or not token:
         return {"synced": False, "reason": "no_config"}
 
-    from .v2_sync import V1VaultError, push_v2
+    from .v2_sync import push_v2
     from .vault import VaultManager
 
     try:
@@ -192,8 +192,6 @@ def auto_push_vault(vault_name: str, store_fernet) -> dict:
             vault_name, last_push_at=int(time.time()), last_push_version=res.bundle_seq, server_url=server_url
         )
         return {"synced": True, "version": res.bundle_seq, "updated": res.updated}
-    except V1VaultError as e:
-        return {"synced": False, "reason": "v1", "error": str(e)}
     except Exception as e:
         logger.warning(f"Auto-push failed for vault '{vault_name}': {e}")
         return {"synced": False, "reason": "error", "error": str(e)}

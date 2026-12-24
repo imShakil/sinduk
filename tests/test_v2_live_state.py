@@ -1,5 +1,5 @@
 """
-Acceptance tests for #147 (v2 state is the live store of a migrated vault) and the
+Acceptance tests for #147 (v2 state is the live store of a vault) and the
 removal/rotation part of #151.
 
 Two clients, Alice and Bob, each with their own config dir, share a folder. Every change
@@ -20,6 +20,8 @@ import sinduk.vault as vault_mod
 from sinduk.core.crypto import decrypt_record_aead, unwrap_vault_key_with_private_key
 from sinduk.core.identity import _b64u_decode, load_device_keys
 from sinduk.core.membership import replay_membership_log
+from sinduk.core.transport import FolderTransport
+from sinduk.v2_sync import pull_v2, push_v2
 from sinduk.v2_vault import V2Vault, V2VaultError, state_digest
 
 
@@ -55,16 +57,12 @@ class Client:
             return json.load(f)
 
     def push(self, vault, share):
-        from sinduk.commands.sync import _push_v2_folder_if_migrated
-
         with self.active():
-            assert _push_v2_folder_if_migrated(vault, str(share), self.fernet)
+            push_v2(vault, FolderTransport(str(share)), self.fernet)
 
     def pull(self, vault, share):
-        from sinduk.commands.sync import _pull_v2_folder_if_present
-
         with self.active():
-            assert _pull_v2_folder_if_present(vault, str(share), self.fernet)
+            assert pull_v2(vault, FolderTransport(str(share)), self.fernet)
 
     def secrets(self, vault):
         with self.active() as vm:
@@ -83,13 +81,10 @@ class Client:
 
 @pytest.fixture
 def team(tmp_path, monkeypatch):
-    monkeypatch.setenv("SINDUK_NO_MIGRATE_HINT", "1")
-    vault_mod._V1_REMINDED.clear()
     alice, bob, carol = (Client(tmp_path, n) for n in ("alice", "bob", "carol"))
     with alice.active() as vm:
         vm.create_vault("prod", master_fernet=alice.fernet)
         vm.save_secret("prod", "DB_URL", "postgres://v1", "token", alice.fernet)
-        vm.migrate_vault_to_v2("prod", alice.fernet)
     return alice, bob, carol, tmp_path / "share"
 
 
@@ -117,32 +112,10 @@ def _members_match_log(client, vault):
 # ----------------------------------------------------------------------
 
 
-def test_admin_keeps_access_after_migrate(team):
+def test_creator_can_read_a_new_vault(team):
     alice, *_ = team
     assert alice.secrets("prod") == {"DB_URL": "postgres://v1"}
     _members_match_log(alice, "prod")
-
-
-def test_legacy_user_keeps_access_to_every_vault_after_migrate(tmp_path, monkeypatch):
-    """Before #147, migrate replaced user_id and locked the admin out of all vaults."""
-    monkeypatch.setenv("SINDUK_NO_MIGRATE_HINT", "1")
-    old = Client.__new__(Client)
-    old.name, old.dir, old.fernet = "old", tmp_path / "old", Fernet(Fernet.generate_key())
-    with old.active() as vm:
-        legacy = vault_mod.set_user_identity("old", master_fernet=None)  # v2.x identity: random id, no keys
-        assert "sinduk_id" not in legacy
-        for name in ("prod", "staging"):
-            vm.create_vault(name, master_fernet=old.fernet)
-            vm.save_secret(name, "K", name, "token", old.fernet)
-        vm.migrate_vault_to_v2("prod", old.fernet)
-    ident = old.identity
-    assert ident["user_id"] != legacy["user_id"] and ident["legacy_user_ids"] == [legacy["user_id"]]
-    assert old.secrets("prod") == {"K": "prod"}
-    assert old.secrets("staging") == {"K": "staging"}  # not migrated, still listed under the old id
-    with old.active() as vm:
-        vm.save_secret("staging", "K2", "s2", "token", old.fernet)
-        vm.migrate_vault_to_v2("staging", old.fernet)
-    assert old.secrets("staging") == {"K": "staging", "K2": "s2"}
 
 
 def test_every_change_on_a_reaches_b(team):
@@ -213,7 +186,7 @@ def test_view_is_rebuilt_after_an_interrupted_change(team):
         )
 
 
-def test_history_and_rollback_survive_migration_and_rotation(team):
+def test_history_and_rollback_survive_rotation(team):
     alice, *_ = team
     with alice.active() as vm:
         db_id = vm.get_secrets_by_label("prod", "DB_URL", alice.fernet)[0]["id"]
@@ -241,6 +214,21 @@ def test_pull_refuses_membership_fork(team):
         bob.pull("prod", share)
 
 
+def test_pull_never_overwrites_an_unsupported_local_vault(team):
+    alice, bob, _, share = team
+    _add(alice, "prod", bob, "editor")
+    alice.push("prod", share)
+    with bob.active() as vm:
+        vm.create_vault("prod", master_fernet=bob.fernet)
+        vm.save_secret("prod", "MINE", "local", "token", bob.fernet)
+        vault_dir = vm._get_vault_dir("prod")
+        os.remove(os.path.join(vault_dir, "v2_state.json"))  # what a v2.1.0 vault looks like
+    with pytest.raises(ValueError, match="no longer supported"):
+        bob.pull("prod", share)
+    conn = sqlite3.connect(os.path.join(vault_dir, "vault.db"))
+    assert conn.execute("SELECT label FROM secrets").fetchall() == [("MINE",)]
+
+
 def test_failed_first_pull_leaves_no_state_behind(team):
     alice, bob, _, share = team
     alice.push("prod", share)  # Bob was never added
@@ -259,7 +247,7 @@ def test_new_identity_has_a_sinduk_id_and_one_encryption_key(tmp_path):
     assert base64.urlsafe_b64decode(ident["public_key"]) == _b64u_decode(ident["x25519_pk"])
 
 
-def test_add_member_to_migrated_vault_needs_a_signing_key(team):
+def test_add_member_needs_a_signing_key(team):
     alice, *_ = team
     with alice.active() as vm, pytest.raises(V2VaultError, match="sinduk_id"):
         vm.add_member("prod", "legacy-user", "Legacy", "viewer", alice.fernet, target_public_key=None)
