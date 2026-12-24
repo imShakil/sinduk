@@ -1,11 +1,12 @@
 import os
 import logging
+from .private_files import ensure_private_dir
 
 
 def get_logger(name):
     """Get a logger with the specified name."""
     LOG_PATH = os.path.expanduser("~/.config/sinduk/sinduk.log")
-    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    ensure_private_dir(os.path.dirname(LOG_PATH))
     if not os.access(os.path.dirname(LOG_PATH), os.W_OK):
         raise PermissionError(f"Cannot write to log file directory: {os.path.dirname(LOG_PATH)}")
 

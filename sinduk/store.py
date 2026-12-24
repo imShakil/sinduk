@@ -19,6 +19,7 @@ from .keychain import load_cached_key, store_cached_key, clear_cached_key
 from .master_rekey import RekeyError, probe_master_key, rekey_all
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
 from .log import get_logger
+from .private_files import ensure_private_file
 
 CONFIG_DIR = os.path.expanduser("~/.config/sinduk")
 LEGACY_CONFIG_DIR = os.path.expanduser("~/.config/pacli")
@@ -178,7 +179,8 @@ class SecretStore:
         if db_path is None:
             db_path = os.path.join(CONFIG_DIR, "sqlite3.db")
         self.db_path = os.path.expanduser(db_path)
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        os.makedirs(os.path.dirname(self.db_path), mode=0o700, exist_ok=True)
+        ensure_private_file(self.db_path)
         self._local = threading.local()
         self.fernet: Optional[Fernet] = None
         self._raw_key: Optional[bytes] = None

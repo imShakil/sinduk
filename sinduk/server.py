@@ -1,5 +1,5 @@
 """
-Self-hosted zero-knowledge relay/sync server for pacli teams.
+Self-hosted zero-knowledge relay/sync server for sinduk teams.
 
 The server only stores and routes encrypted blobs. It has no key derivation material,
 passwords, or access to plaintext secrets.
@@ -10,6 +10,7 @@ import sqlite3
 from contextlib import contextmanager
 from flask import Flask, jsonify
 from .log import get_logger
+from .private_files import ensure_private_file
 
 logger = get_logger("sinduk.server")
 
@@ -28,7 +29,8 @@ class SyncServerDB:
     def __init__(self, db_path: str | None = None):
         # Resolved here, not in the signature, so tests that redirect SERVER_DB_PATH are honoured.
         self.db_path = os.path.expanduser(db_path or SERVER_DB_PATH)
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        os.makedirs(os.path.dirname(self.db_path), mode=0o700, exist_ok=True)
+        ensure_private_file(self.db_path)  # token hashes, names and access rules
         self._init_db()
 
     @contextmanager

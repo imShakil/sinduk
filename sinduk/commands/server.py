@@ -17,7 +17,7 @@ SERVER_DIR = os.path.expanduser("~/.config/sinduk/server")
 SERVER_PID_PATH = os.path.join(SERVER_DIR, "server.pid")
 SERVER_STATE_PATH = os.path.join(SERVER_DIR, "server_state.json")
 SERVER_LOG_PATH = os.path.join(SERVER_DIR, "server.log")
-DEFAULT_HOST = "0.0.0.0"  # nosec B104
+DEFAULT_HOST = "127.0.0.1"
 
 
 def _get_server_exports():
@@ -75,8 +75,7 @@ def _clean_stale_pid():
 
 
 def _format_server_url(host: str, port: int) -> str:
-    scheme = "https" if port in (443, 8443) else "http"
-    return f"{scheme}://{host}:{port}"
+    return f"http://{host}:{port}"
 
 
 def _write_state(pid, host, port):
@@ -120,7 +119,13 @@ def server():
 
 
 @server.command("start")
-@click.option("--host", "-h", default=DEFAULT_HOST, show_default=True, help="Host to bind the server to.")
+@click.option(
+    "--host",
+    "-h",
+    default=DEFAULT_HOST,
+    show_default=True,
+    help="Address to listen on. Other machines should reach the relay through an HTTPS proxy.",
+)
 @click.option("--port", "-p", default=DEFAULT_PORT, show_default=True, type=int, help="Port to listen on.")
 @click.option("--daemon/--no-daemon", "-d/-f", default=False, help="Run as background daemon process.")
 def server_start(host, port, daemon):
@@ -133,6 +138,12 @@ def server_start(host, port, daemon):
         return
 
     _clean_stale_pid()
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        click.echo(
+            f"⚠️  Listening on {host} without encryption. Put an HTTPS proxy in front before anyone connects over a "
+            "network: clients refuse plain http:// to other machines.",
+            err=True,
+        )
 
     if daemon:
         os.makedirs(SERVER_DIR, exist_ok=True)

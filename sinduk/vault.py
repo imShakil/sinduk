@@ -34,6 +34,7 @@ from .core.identity import (
     get_machine_identity_from_env,
 )
 from .log import get_logger
+from .private_files import write_private
 from . import v2_vault
 
 logger = get_logger("sinduk.vault")
@@ -316,7 +317,7 @@ class VaultManager:
     """
 
     def __init__(self):
-        os.makedirs(VAULTS_DIR, exist_ok=True)
+        os.makedirs(VAULTS_DIR, mode=0o700, exist_ok=True)
         self._registry = self._load_registry()
         self._vault_fernets: dict[str, Fernet] = {}
         self._local = threading.local()
@@ -334,8 +335,7 @@ class VaultManager:
 
     def _save_registry(self):
         """Persist the vault registry to disk."""
-        with open(REGISTRY_PATH, "w") as f:
-            json.dump(self._registry, f, indent=2)
+        write_private(REGISTRY_PATH, json.dumps(self._registry, indent=2))
 
     @staticmethod
     def parse_project_vault(name: str) -> tuple[str | None, str | None]:

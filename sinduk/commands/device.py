@@ -16,7 +16,7 @@ from ..decorators import master_password_required
 from ..helpers import resolve_vault_target
 from ..log import get_logger
 from ..store import SecretStore
-from ..sync_client import resolve_server_params
+from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
 from .. import vault as vault_mod
 from ..vault import VaultManager, VaultRole, get_user_identity
 
@@ -158,14 +158,10 @@ def _revoke_device_on_relay(server_url: str, token: str, device_id: str) -> bool
     """Validate relay URL and device_id, then revoke the device on the Relay v2 API."""
     if not _SAFE_DEVICE_ID_RE.fullmatch(device_id):
         raise click.ClickException(f"Invalid device ID: '{device_id}'.")
-    parsed = urllib.parse.urlparse(server_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise click.ClickException(f"Invalid relay server URL: '{server_url}'.")
-    base_path = parsed.path.rstrip("/")
-    safe_dev = urllib.parse.quote(device_id, safe="")
-    url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, f"{base_path}/api/v2/org/devices/{safe_dev}/revoke", "", "")
-    )
+    base_url, err = _normalize_and_validate_server_url(server_url.strip())
+    if err or not base_url:
+        raise click.ClickException(err or f"Invalid relay server URL: '{server_url}'.")
+    url = f"{base_url}/api/v2/org/devices/{urllib.parse.quote(device_id, safe='')}/revoke"
     try:
         resp = requests.post(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)  # NOSONAR
         return resp.status_code == 200

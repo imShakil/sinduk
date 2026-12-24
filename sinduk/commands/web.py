@@ -96,24 +96,30 @@ def _get_pid_from_file():
     return pid
 
 
-def _is_pid_owned_by_current_user(pid):
-    proc_path = f"/proc/{pid}"
-    if not os.path.exists(proc_path):
-        return False
+def _process_info(pid) -> tuple[int, str] | None:
+    """(owner uid, command line) of a process, or None if it can't be read."""
     try:
-        return os.stat(proc_path).st_uid == os.getuid()
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return os.stat(f"/proc/{pid}").st_uid, f.read().decode("utf-8", errors="ignore")
     except OSError:
-        return False
+        pass  # no /proc, as on macOS
+    try:
+        cmd = ["ps", "-ww", "-o", "uid=,command=", "-p", str(int(pid))]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=True).stdout  # nosec B603 B607
+        uid, command = out.strip().split(None, 1)
+        return int(uid), command
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _is_pid_owned_by_current_user(pid):
+    info = _process_info(pid)
+    return info is not None and info[0] == os.getuid()
 
 
 def _is_expected_web_process(pid):
-    cmdline_path = f"/proc/{pid}/cmdline"
-    try:
-        with open(cmdline_path, "rb") as f:
-            cmdline = f.read().decode("utf-8", errors="ignore")
-    except OSError:
-        return False
-    return ("sinduk.commands.web" in cmdline or "pacli.commands.web" in cmdline) and "_run_server" in cmdline
+    info = _process_info(pid)
+    return info is not None and "sinduk.commands.web" in info[1] and "_run_server" in info[1]
 
 
 def _load_state():

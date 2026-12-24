@@ -21,7 +21,7 @@ from sinduk.server import SyncServerDB, create_sync_server_app
 from sinduk.server_storage import SQLiteMetaStore
 from tests.test_v2_live_state import Client, _add
 
-RELAY = "http://relay.test"
+RELAY = "https://relay.test"
 
 
 class _RelayRequests:

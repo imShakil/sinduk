@@ -3,11 +3,13 @@ Client helpers for syncing Bundle v2 vaults with a self-hosted sinduk relay (/ap
 """
 
 import os
+import ipaddress
 import json
 import time
 import urllib.parse
 import requests  # type: ignore
 from .log import get_logger
+from .private_files import write_private
 
 logger = get_logger("sinduk.sync_client")
 
@@ -33,9 +35,7 @@ def set_sync_config(server_url: str | None = None, token: str | None = None) -> 
     if token is not None:
         config["token"] = token
 
-    os.makedirs(os.path.dirname(SYNC_CONFIG_PATH), exist_ok=True)
-    with open(SYNC_CONFIG_PATH, "w") as f:
-        json.dump(config, f, indent=2)
+    write_private(SYNC_CONFIG_PATH, json.dumps(config, indent=2))  # holds the relay token
     return config
 
 
@@ -64,6 +64,19 @@ def resolve_server_params(server_url: str | None = None, token: str | None = Non
     return res_server, res_token
 
 
+def _http_allowed() -> bool:
+    return os.environ.get("SINDUK_ALLOW_HTTP") == "1"
+
+
+def _is_local_host(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _normalize_and_validate_server_url(server_url: str) -> tuple[str | None, str | None]:
     """Validate server URL format and return the normalized base URL or an error message."""
     if not server_url:
@@ -72,7 +85,13 @@ def _normalize_and_validate_server_url(server_url: str) -> tuple[str | None, str
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return (
             None,
-            f"Invalid URL format: '{server_url}'.Must start with http:// or https:// (e.g. http://sinduk.example.com)",
+            f"Invalid URL format: '{server_url}'. It must look like https://sinduk.example.com",
+        )
+    if parsed.scheme == "http" and not _is_local_host(parsed.hostname or "") and not _http_allowed():
+        return (
+            None,
+            f"Refusing to use {server_url}: over plain http:// anyone on the network can read your access token. "
+            "Put the relay behind HTTPS, or set SINDUK_ALLOW_HTTP=1 if the network itself is encrypted (e.g. a VPN).",
         )
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}", None
 

@@ -224,8 +224,9 @@ class TestVaultWebApi:
         assert data["user_name"] == "WebUser"
         assert data["role"] == "admin"
 
-    def test_sync_endpoints(self, app_client, master_fernet):
+    def test_sync_endpoints(self, app_client, master_fernet, monkeypatch):
         client, vm, store = app_client
+        monkeypatch.setattr("sinduk.sync_client.validate_sync_server", lambda *a, **k: {"ok": True, "error": None})
         vm.create_vault("sync-web-vault", master_fernet=master_fernet)
 
         # 1. Get sync config (empty by default)
@@ -341,3 +342,58 @@ def test_every_icon_used_exists():
         used |= set(re.findall(r'data-icon="([\w-]+)"', read(TEMPLATES, name)))
     used |= set(re.findall(r"icon\('([\w-]+)'\)", read(STATIC, "app.js")))
     assert used and used <= known
+
+
+def test_login_throttle_doubles_the_wait_and_resets_on_success():
+    now = [100.0]
+    throttle = web_app.LoginThrottle(clock=lambda: now[0])
+    for _ in range(4):
+        throttle.failed()
+    assert throttle.try_after() == 0
+    waits = []
+    for _ in range(12):
+        throttle.failed()
+        waits.append(throttle.try_after())
+        now[0] += waits[-1]
+        assert throttle.try_after() == 0
+    assert waits[:4] == [1, 2, 4, 8] and waits[-1] == throttle.MAX_WAIT
+    throttle.succeeded()
+    throttle.failed()
+    assert throttle.try_after() == 0
+
+
+def test_login_is_refused_while_throttled_even_with_the_right_password(monkeypatch):
+    checked = []
+
+    class Store:
+        fernet = None
+
+        def is_master_set(self):
+            return True
+
+        def verify_master_password(self, password):
+            checked.append(password)
+            return password == "right"
+
+        def require_fernet(self, password):
+            self.fernet = object()
+
+    app = Flask(__name__)
+    app.secret_key = "x"
+    web_app._register_auth_login_route(app, Store())
+    client = app.test_client()
+    for _ in range(5):
+        assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+    res = client.post("/api/auth/login", json={"password": "right"})
+    assert res.status_code == 429 and int(res.headers["Retry-After"]) >= 1
+    assert "right" not in checked
+
+
+def test_sync_settings_are_saved_only_if_the_server_answers(app_client):
+    from sinduk.sync_client import get_sync_config
+
+    client, _, _ = app_client
+    kwargs = {"headers": TestVaultWebApi.HEADERS, "base_url": TestVaultWebApi.BASE_URL}
+    res = client.post("/api/sync/config", json={"server_url": "http://relay.example.com", "token": "t"}, **kwargs)
+    assert res.status_code == 400 and "plain http" in res.get_json()["error"]
+    assert get_sync_config() == {}

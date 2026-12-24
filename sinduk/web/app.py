@@ -1,6 +1,8 @@
 import os
 import base64
 import ipaddress
+import math
+import threading
 import time
 import uuid
 from flask import Flask, render_template, request, jsonify, session
@@ -256,7 +258,39 @@ def _register_auth_check_route(app, store):
         )
 
 
+class LoginThrottle:
+    """Slow down password guessing: after a few failures each new try waits twice as long."""
+
+    FREE_TRIES = 5
+    MAX_WAIT = 300
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._failures = 0
+        self._blocked_until = 0.0
+        self._lock = threading.Lock()
+
+    def try_after(self) -> int:
+        """Seconds until another attempt is allowed (0 = now)."""
+        with self._lock:
+            return max(0, math.ceil(self._blocked_until - self._clock()))
+
+    def failed(self) -> None:
+        with self._lock:
+            self._failures += 1
+            extra = self._failures - self.FREE_TRIES
+            if extra >= 0:
+                self._blocked_until = self._clock() + min(2 ** min(extra, 10), self.MAX_WAIT)
+
+    def succeeded(self) -> None:
+        with self._lock:
+            self._failures, self._blocked_until = 0, 0.0
+
+
 def _register_auth_login_route(app, store):
+    # One counter for the whole app: it guards a single password, whoever is guessing.
+    throttle = LoginThrottle()
+
     @app.route("/api/auth/login", methods=["POST"])
     def login():
         data = request.get_json()
@@ -265,12 +299,18 @@ def _register_auth_login_route(app, store):
             return jsonify({"error": "Password required"}), 400
         if not store.is_master_set():
             return jsonify({"error": "Not configured", "configured": False}), 400
+        wait = throttle.try_after()
+        if wait:
+            error = f"Too many wrong passwords. Try again in {wait} second{'s' if wait != 1 else ''}."
+            return jsonify({"error": error, "retry_after": wait}), 429, {"Retry-After": str(wait)}
         if store.verify_master_password(password):
+            throttle.succeeded()
             session.permanent = False
             session["authenticated"] = True
             store.require_fernet(password)
             store._last_activity = time.monotonic()
             return jsonify({"success": True})
+        throttle.failed()
         return jsonify({"error": "Invalid master password"}), 401
 
 
@@ -1283,11 +1323,15 @@ def _register_set_sync_config_route(app, require_auth):
     @app.route("/api/sync/config", methods=["POST"])
     @require_auth
     def set_sync_config_route():
-        from ..sync_client import set_sync_config
+        from ..sync_client import resolve_server_params, set_sync_config, validate_sync_server
 
         data = request.get_json() or {}
         server_url = data.get("server_url", "").strip() or None
         token = data.get("token", "").strip() or None
+        saved_url, saved_token = resolve_server_params(server_url, token)
+        test = validate_sync_server(saved_url or "", saved_token)
+        if not test["ok"]:
+            return jsonify({"error": test["error"]}), 400
         cfg = set_sync_config(server_url=server_url, token=token)
         return jsonify({"success": True, "config": {"server_url": cfg.get("server_url", "")}})
 

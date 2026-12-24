@@ -171,3 +171,66 @@ def test_is_pid_running_ignores_current_pid():
     from sinduk.commands.server import _is_pid_running
 
     assert _is_pid_running(os.getpid()) is False
+
+
+def test_relay_listens_only_locally_by_default_and_warns_otherwise(runner, monkeypatch):
+    from sinduk.commands import server as server_cli
+
+    served = []
+    monkeypatch.setattr(server_cli, "_serve_app", lambda app, host, port: served.append(host))
+    res = runner.invoke(cli, ["server", "start"])
+    assert res.exit_code == 0 and "without encryption" not in res.output
+    res = runner.invoke(cli, ["server", "start", "--host", "0.0.0.0"])
+    assert "without encryption" in res.output
+    assert served == ["127.0.0.1", "0.0.0.0"]
+
+
+@pytest.mark.parametrize(
+    "url,allowed",
+    [
+        ("https://relay.example.com", True),
+        ("http://127.0.0.1:58380", True),
+        ("http://[::1]:58380", True),
+        ("http://localhost:58380", True),
+        ("http://relay.example.com", False),
+        ("http://192.168.1.5:58380", False),
+        ("http://127.0.0.1.evil.com", False),
+        ("http://localhost@evil.com", False),
+    ],
+)
+def test_token_is_never_sent_over_plain_http_to_another_machine(url, allowed, monkeypatch):
+    from sinduk.sync_client import RelayTransport
+
+    if allowed:
+        RelayTransport(url, "tok")
+        return
+    with pytest.raises(ValueError, match="plain http"):
+        RelayTransport(url, "tok")
+    monkeypatch.setenv("SINDUK_ALLOW_HTTP", "1")
+    RelayTransport(url, "tok")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_files_with_tokens_and_secrets_are_owner_only(isolated_pacli_dir, tmp_path):
+    import stat
+
+    from sinduk import sync_client
+    from sinduk.private_files import ensure_private_dir
+    from sinduk.store import SecretStore
+
+    def mode(path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    sync_client.set_sync_config(server_url="https://relay.example.com", token="t")
+    assert mode(sync_client.SYNC_CONFIG_PATH) == 0o600
+
+    old = tmp_path / "old"
+    old.mkdir(mode=0o755)
+    db = old / "sqlite3.db"
+    db.touch(mode=0o644)
+    ensure_private_dir(str(old))
+    SecretStore(db_path=str(db))
+    relay_db = old / "server.db"
+    relay_db.touch(mode=0o644)
+    SyncServerDB(str(relay_db))
+    assert (mode(old), mode(db), mode(relay_db)) == (0o700, 0o600, 0o600)
