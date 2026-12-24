@@ -74,18 +74,54 @@ Complete guide to setting up the **Sinduk Relay Server** on a VPS/cloud host, ma
 
    *(Using Nginx instead? Proxy `https://relay.example.com` to `http://127.0.0.1:58380` with Let's Encrypt / Certbot TLS.)*
 
-### Option B: Docker
+### Option B: Docker & Docker Compose
+
+#### Using Docker Compose (Recommended)
 
 ```bash
-docker build -t sinduk-relay .
+# Start using Docker Hub image (or build locally)
+docker compose up -d
+docker compose up -d --build
+
+# Expose on all interfaces (default binds 127.0.0.1:8742)
+SINDUK_BIND_ADDR=0.0.0.0:8742 docker compose up -d
+
+# Start with built-in Caddy HTTPS reverse proxy profile
+docker compose --profile tls up -d
+
+# View logs, check status, or stop (keeps sinduk_server_data volume)
+docker compose logs -f sinduk-server
+docker compose ps
+docker compose down
+```
+
+#### Using `docker run` directly
+
+```bash
+docker pull imshakil/sinduk-server:latest
+
 docker run -d \
   --name sinduk-relay \
-  -p 127.0.0.1:58380:58380 \
+  -p 127.0.0.1:8742:8742 \
   -v sinduk_server_data:/root/.config/sinduk/server \
-  sinduk-relay
+  imshakil/sinduk-server:latest
+```
 
-# Bootstrap org owner inside the container
-docker exec -it sinduk-relay sinduk org bootstrap --name "Alice Owner"
+#### Container Admin & Health Commands
+
+```bash
+# First-time org owner bootstrap (prints bearer token once)
+docker compose exec sinduk-server sinduk org bootstrap --name "Alice Owner"
+
+# Recover a new bearer token if lost (without losing org data)
+docker compose exec sinduk-server sinduk org recover-owner
+
+# Add a team member or CI machine principal
+docker compose exec sinduk-server sinduk org add-principal --name "Bob" --kind person --role member
+
+# Check server status & health
+docker compose exec sinduk-server sinduk-server status
+curl -fsS http://127.0.0.1:8742/api/v2/health
 ```
 
 ### Option C: Private Tailscale Mesh (Zero Public Ports)
