@@ -190,7 +190,11 @@ class MetaStore(Protocol):
         ...
 
     def revoke_device(self, device_id: str) -> dict[str, Any]:
-        """Revoke a device by ID."""
+        """Revoke a device by ID and deactivate the tokens bound to it."""
+        ...
+
+    def issue_device_token(self, device_id: str) -> str:
+        """Issue a bearer token bound to an active device; it stops working once the device is revoked."""
         ...
 
     def list_all_vault_acl(self) -> list[dict[str, Any]]:
@@ -324,6 +328,9 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             token_cols = {r[1] for r in conn.execute("PRAGMA table_info(tokens)").fetchall()}
             if "principal_id" not in token_cols:
                 conn.execute("ALTER TABLE tokens ADD COLUMN principal_id TEXT")
+            if "device_id" not in token_cols:
+                # A device-bound token stops working when its device is revoked (#152).
+                conn.execute("ALTER TABLE tokens ADD COLUMN device_id TEXT")
 
             audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(server_audit)").fetchall()}
             if "principal_id" not in audit_cols:
@@ -427,18 +434,31 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 """)
             conn.commit()
 
-    def _issue_token_for_principal(self, conn, principal_id: str, label: str, role: str = "member") -> str:
+    def _issue_token_for_principal(
+        self, conn, principal_id: str, label: str, role: str = "member", device_id: str | None = None
+    ) -> str:
         raw_token = f"sinduk_tok_{secrets.token_urlsafe(32)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         token_id = uuid.uuid4().hex[:8]
         conn.execute(
             """
-            INSERT INTO tokens (id, name, token_hash, role, created_at, active, principal_id)
-            VALUES (?, ?, ?, ?, ?, 1, ?)
+            INSERT INTO tokens (id, name, token_hash, role, created_at, active, principal_id, device_id)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
             """,
-            (token_id, label, token_hash, role, int(time.time()), principal_id),
+            (token_id, label, token_hash, role, int(time.time()), principal_id, device_id),
         )
         return raw_token
+
+    def issue_device_token(self, device_id: str) -> str:
+        with self._conn() as conn:
+            row = conn.execute("SELECT principal_id, status FROM devices WHERE id = ?", (device_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"Device not found: {device_id}")
+            if row[1] != "active":
+                raise ValueError(f"Device {device_id} is {row[1]}")
+            token = self._issue_token_for_principal(conn, row[0], f"device:{device_id}", device_id=device_id)
+            conn.commit()
+            return token
 
     def bootstrap_owner(self, name: str, token_label: str | None = None) -> dict[str, Any]:
         resolved_label = token_label or "bootstrap-owner"
@@ -868,9 +888,11 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     def revoke_device(self, device_id: str) -> dict[str, Any]:
         with self._conn() as conn:
             cur = conn.execute("UPDATE devices SET status = 'revoked' WHERE id = ?", (device_id,))
-            conn.commit()
             if cur.rowcount == 0:
+                conn.rollback()
                 raise LookupError(f"Device not found: {device_id}")
+            conn.execute("UPDATE tokens SET active = 0 WHERE device_id = ?", (device_id,))
+            conn.commit()
             row = conn.execute(
                 "SELECT id, principal_id, fingerprint, status, created_at FROM devices WHERE id = ?",
                 (device_id,),

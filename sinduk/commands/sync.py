@@ -7,7 +7,7 @@ import time
 import click
 from getpass import getpass
 from ..store import SecretStore
-from ..vault import VaultManager, get_user_identity
+from ..vault import VaultManager, get_user_identity, linked_device_id
 from ..sync_client import (
     get_sync_config,
     set_sync_config,
@@ -193,6 +193,7 @@ def _merge_pulled_bundle(vault_name: str, source_path: str, vault_dir: str):
             expected_vault_id=local_state.get("vault_id"),
             trust=trust,
             self_user_id=(get_user_identity() or {}).get("user_id"),
+            self_device_id=linked_device_id(get_user_identity() or {}),
         )
         if trust is None:
             check_pinned_genesis(res.membership_log)

@@ -84,6 +84,7 @@ def pull_folder_v2(
     trust: TrustState | None = None,
     self_user_id: str | None = None,
     expected_inviter: str | None = None,
+    self_device_id: str | None = None,
 ) -> FolderPullResult:
     """Read, verify, check rollback protection, and deterministically merge a folder Bundle v2."""
     path = folder_bundle_path(source_dir, vault_name)
@@ -101,6 +102,7 @@ def pull_folder_v2(
         trust=trust,
         self_user_id=self_user_id,
         expected_inviter=expected_inviter,
+        self_device_id=self_device_id,
     )
     merged = merge_records(local_records, verified.records, verified.state)
     return FolderPullResult(

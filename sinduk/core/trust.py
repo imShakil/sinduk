@@ -105,8 +105,20 @@ def check_first_contact(
     state: MembershipState,
     self_user_id: Optional[str],
     expected_inviter: Optional[str] = None,
+    self_device_id: Optional[str] = None,
 ) -> None:
-    """Checks for a vault with nothing pinned yet: this client must be a member, added by the inviter."""
+    """
+    Checks for a vault with nothing pinned yet: this client must be a member, added by the
+    inviter. A linked device (self_device_id) must be listed as a device of exactly the account
+    it was told it belongs to (self_user_id), so storage can't make it adopt another owner.
+    """
+    if self_device_id:
+        owner = device_owner(state, self_device_id)
+        if not self_user_id or owner != self_user_id:
+            raise NotAMemberError(
+                f"This device ({self_device_id}) is not linked to '{self_user_id or '?'}' in vault '{state.vault_id}'."
+            )
+        return
     if not self_user_id:
         raise NotAMemberError("No local identity to check membership against; refusing an unpinned vault.")
     if self_user_id not in state.members:
@@ -118,6 +130,11 @@ def check_first_contact(
                 f"Membership in vault '{state.vault_id}' was granted by '{adder}', not the expected inviter "
                 f"'{expected_inviter}'."
             )
+
+
+def device_owner(state: MembershipState, device_id: str) -> Optional[str]:
+    """The member a linked device belongs to, or None."""
+    return next((uid for uid, m in state.members.items() if device_id in m.devices), None)
 
 
 def check_extends_trust(

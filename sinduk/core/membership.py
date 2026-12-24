@@ -160,14 +160,31 @@ def _verify_admin_op(state: MembershipState, op: dict[str, Any]) -> None:
 
     author = op.get("author", "")
     author_member = state.members.get(author)
-    if not author_member or author_member.role != "admin":
+    if not author_member:
+        raise MembershipError(f"Author '{author}' is not a member at seq {op.get('seq')}.")
+    # Members may link their own devices; everything else (including revoking a device,
+    # which must rotate the key) needs an admin.
+    self_link = op.get("type") == "add_device" and op.get("subject") == author
+    if author_member.role != "admin" and not self_link:
         raise MembershipError(f"Author '{author}' is not an admin at seq {op.get('seq')}.")
 
     author_pk = _b64u_decode(op["author_pk"])
-    if author_pk != author_member.ed25519_pk:
-        raise MembershipError("Op author_pk does not match registered admin key.")
+    if author_pk not in member_signing_keys(author_member):
+        raise MembershipError("Op author_pk is not a registered key of its author.")
     if not verify_signature(author_pk, _signable_op_bytes(op), op.get("sig", "")):
         raise MembershipError(f"Invalid signature on op seq {op.get('seq')}.")
+
+
+def member_signing_keys(member: MemberRecord) -> list[bytes]:
+    """Ed25519 keys that may sign for a member: their identity key and each active linked device."""
+    return [member.ed25519_pk, *(dev["ed25519"] for dev in member.devices.values())]
+
+
+def device_signing_key(member: MemberRecord, device_id: str) -> Optional[bytes]:
+    """The key a record or bundle signed by device_id must verify with, or None if unknown."""
+    if device_id in member.devices:
+        return member.devices[device_id]["ed25519"]
+    return None
 
 
 def _require_subject_matches_key(subject: str, ed_pk: bytes) -> None:

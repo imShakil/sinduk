@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -138,10 +138,21 @@ class V2Vault:
             yield v2
             v2.save()
 
+    def signer_is_active(self, signer: Signer) -> bool:
+        """The signer is a current member, using their identity key or a device still linked to them."""
+        member = self.membership().members.get(signer.user_id)
+        if member is None:
+            return False
+        own_pk = signer.ed_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        return own_pk == member.ed25519_pk or signer.device_id in member.devices
+
     def vault_key(self, signer: Signer) -> bytes:
         """Open this device's wrap of the current vault key."""
         ms = self.membership()
-        wrapped = ms.wrapped_keys.get(signer.device_id) or ms.wrapped_keys.get(signer.user_id)
+        member = ms.members.get(signer.user_id)
+        linked = member is not None and signer.device_id in member.devices
+        # A linked device opens only its own wrap; the identity key's wrap is for the primary device.
+        wrapped = ms.wrapped_keys.get(signer.device_id) if linked else ms.wrapped_keys.get(signer.user_id)
         if not wrapped:
             raise PermissionError(f"No key for '{signer.user_id}' in vault '{ms.vault_id}' at epoch {ms.key_epoch}.")
         blob = wrapped.encode() if wrapped.startswith(_X25519_WRAP_PREFIX) else _b64u_decode(wrapped)
@@ -253,8 +264,12 @@ class V2Vault:
         return res.resigned
 
     def add_device(self, signer: Signer, key: bytes, user_id: str, device_id: str, ed25519_pk: str, x25519_pk: str):
+        """Link a device for user_id: allowed for an admin, or for the user themselves."""
         ms = self.membership()
-        self._require_role(ms, signer, {"admin"}, "link devices")
+        if signer.user_id != user_id:
+            self._require_role(ms, signer, {"admin"}, "link devices for other members")
+        elif signer.user_id not in ms.members:
+            raise V2VaultError(f"'{signer.user_id}' isn't a member of vault '{ms.vault_id}'.")
         x_pub = x25519.X25519PublicKey.from_public_bytes(_b64u_decode(x25519_pk))
         self._append_op(
             signer,

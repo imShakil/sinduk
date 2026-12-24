@@ -62,44 +62,29 @@ def isolated_env(tmp_path, monkeypatch):
 # ----------------------------------------------------------------------
 
 
-def test_device_link_and_revoke_rotates_vault_key(isolated_env):
-    vm = VaultManager()
-    fernet = isolated_env["fernet"]
-    vm.create_project("app", envs=["prod"], master_fernet=fernet)
-    sid = vm.save_secret("app/prod", "DB_PASS", "super-secret", "token", fernet)
-    key_before = vm.get_raw_vault_key("app/prod", fernet)
+def test_device_link_cli_prints_public_data_only_and_guards_identity(isolated_env):
+    """Two-machine linking is covered in test_device_link.py; this checks the CLI surface (#152)."""
+    import sinduk.vault as vault_mod
 
     runner = CliRunner()
-    res_code = runner.invoke(cli, ["device", "link", "--name", "macbook-pro", "--json"])
-    assert res_code.exit_code == 0, res_code.output
-    pairing = json.loads(res_code.output)
-    assert pairing["pairing_code"].startswith("sinduk_pair_")
-    dev_id = pairing["device_id"]
+    # This machine already has Alice's identity: becoming someone's device needs --force
+    refused = runner.invoke(cli, ["device", "link", "--name", "desktop"])
+    assert refused.exit_code != 0 and "--force" in refused.output
 
-    res_pair = runner.invoke(
-        cli,
-        ["device", "link", "--pair", pairing["pairing_code"], "--project", "app", "--env", "prod"],
-    )
-    assert res_pair.exit_code == 0, res_pair.output
+    res = runner.invoke(cli, ["device", "link", "--name", "desktop", "--json", "--force"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.output)
+    assert set(out) == {"device_id", "device_name", "safety_code", "pairing_code"}
+    stored = json.loads(open(vault_mod.USER_IDENTITY_PATH, encoding="utf-8").read())
+    assert stored["linked_device"] and stored["user_id"] == ""
+    assert isolated_env["fernet"].decrypt(stored["encrypted_ed25519_sk"].encode())
+    assert stored["encrypted_ed25519_sk"] not in res.output and stored["encrypted_x25519_sk"] not in res.output
+    assert any(p.name.startswith("user_identity.json.bak-") for p in isolated_env["config_dir"].iterdir())
 
-    res_list = runner.invoke(cli, ["device", "list", "--project", "app", "--env", "prod", "--json"])
-    assert res_list.exit_code == 0
-    devices = json.loads(res_list.output)
-    assert len(devices) == 1
-    assert devices[0]["device_id"] == dev_id
-    assert devices[0]["status"] == "active"
-
-    res_rev = runner.invoke(cli, ["device", "revoke", dev_id, "--project", "app", "--env", "prod"])
-    assert res_rev.exit_code == 0, res_rev.output
-
-    vm_fresh = VaultManager()
-    key_after = vm_fresh.get_raw_vault_key("app/prod", fernet)
-    assert key_after != key_before
-    secret = vm_fresh.get_secret("app/prod", sid, fernet)
-    assert secret is not None and secret["secret"] == "super-secret"
-
-    devices_after = vm_fresh.list_devices("app/prod")
-    assert devices_after[0]["status"] == "revoked"
+    assert runner.invoke(cli, ["device", "link", "--owner", "not-a-user"]).exit_code != 0
+    ok = runner.invoke(cli, ["device", "link", "--owner", "sdk_0123456789abcdef"])
+    assert ok.exit_code == 0, ok.output
+    assert json.loads(open(vault_mod.USER_IDENTITY_PATH, encoding="utf-8").read())["user_id"] == "sdk_0123456789abcdef"
 
 
 # ----------------------------------------------------------------------

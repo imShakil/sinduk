@@ -7,7 +7,7 @@ from typing import Any, Optional
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from .crypto import encrypt_record_aead
 from .identity import canonical_json, sign_bytes, verify_signature
-from .membership import MembershipState
+from .membership import MembershipState, device_signing_key
 
 WRITE_ROLES = {"editor", "admin"}
 DEFAULT_RECORD_TYPE = "token"
@@ -83,7 +83,20 @@ def verify_record(record: dict[str, Any], state: MembershipState) -> bool:
         return False
     if int(record.get("key_epoch", -1)) != state.key_epoch:
         return False
-    return verify_signature(member.ed25519_pk, _signable_record_bytes(record), record.get("sig", ""))
+    return verify_member_signature(
+        member, record.get("author_device", ""), _signable_record_bytes(record), record.get("sig", "")
+    )
+
+
+def verify_member_signature(member, author_device: str, payload: bytes, sig: str) -> bool:
+    """
+    A member signs with their identity key, or with a linked device's key. A record or bundle
+    names the device in author_device; a linked device's signature must use that device's key.
+    """
+    device_key = device_signing_key(member, author_device)
+    if device_key is not None:
+        return verify_signature(device_key, payload, sig)
+    return verify_signature(member.ed25519_pk, payload, sig)
 
 
 def _sig_tiebreak(record: dict[str, Any]) -> str:

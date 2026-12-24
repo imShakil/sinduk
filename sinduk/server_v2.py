@@ -85,7 +85,9 @@ class BearerTokenAuthProvider:
                        p.kind, p.name, p.org_role, p.active AS principal_active
                 FROM tokens t
                 LEFT JOIN principals p ON p.id = t.principal_id
+                LEFT JOIN devices d ON d.id = t.device_id
                 WHERE t.active = 1
+                  AND (t.device_id IS NULL OR d.status = 'active')
                 """).fetchall()
 
         matched = None
@@ -263,6 +265,9 @@ class SyncServerV2Store:
 
     def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict:
         return self.meta.register_device(device_id, principal_id, fingerprint)
+
+    def issue_device_token(self, device_id: str) -> str:
+        return self.meta.issue_device_token(device_id)
 
     def list_devices(self) -> list[dict]:
         return self.meta.list_devices()
@@ -724,6 +729,8 @@ def _handle_register_device(store: SyncServerV2Store):
         return jsonify({"error": "device_id, principal_id, and fingerprint are required"}), 400
     try:
         dev = store.register_device(device_id, principal_id, fingerprint)
+        # A device-bound token is cut off as soon as the device is revoked.
+        token = store.issue_device_token(device_id) if body.get("issue_token") else None
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
     store.log_audit(
@@ -733,7 +740,10 @@ def _handle_register_device(store: SyncServerV2Store):
         principal_id=identity.principal_id,
         detail=device_id,
     )
-    return jsonify({"device": dev}), 201
+    payload: dict = {"device": dev}
+    if token:
+        payload["token"] = token
+    return jsonify(payload), 201
 
 
 def _handle_revoke_device(store: SyncServerV2Store, device_id: str):
