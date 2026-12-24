@@ -109,3 +109,15 @@ jobs:
           done
           docker exec relay sinduk org bootstrap --name CI
           test "$(docker exec relay id -u)" != 0
+      - name: Upgrade a volume made by an older image, owned by root
+        run: |
+          docker exec relay python -c "import sqlite3; sqlite3.connect('/data/server.db').execute('PRAGMA wal_checkpoint(TRUNCATE)')"
+          docker rm -f relay
+          docker run --rm --user 0 -v relay_data:/data sinduk-server chown -R root:root /data
+          if docker run --rm -v relay_data:/data sinduk-server > out.txt 2>&1; then exit 1; fi
+          grep "belongs to root" out.txt
+          docker volume create pacli_check && docker run --rm --user 0 -v relay_data:/from -v pacli_check:/data sinduk-server cp -a /from/. /data/
+          docker tag sinduk-server imshakil/sinduk-server:latest
+          sed -i 's/^  sinduk_server_data:$/  sinduk_server_data: { external: true, name: pacli_check }/' docker-compose.yml
+          docker compose up -d --no-build --wait
+          docker compose exec -T sinduk-server python -c "import sqlite3; assert sqlite3.connect('/data/server.db').execute('SELECT name FROM principals').fetchall() == [('CI',)]"

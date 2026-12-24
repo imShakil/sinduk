@@ -19,7 +19,8 @@ First beta of version 3. Try it with test data first: the cryptographic design h
 - Clients refuse a relay on plain `http://`, except on the same machine. Set `SINDUK_ALLOW_HTTP=1` for an encrypted
   private network.
 - `sinduk server start` listens on `127.0.0.1` unless you pass `--host`.
-- The Docker image runs as an ordinary user and stores its data in `/data`.
+- The Docker image runs as an ordinary user and stores its data in `/data`. Compose adopts an
+  existing volume by itself; see the [hosting guide](docs/setup-and-hosting.md#backing-up-and-upgrading-the-relay) otherwise.
 
 ### Added
 

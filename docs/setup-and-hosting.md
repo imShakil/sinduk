@@ -136,7 +136,7 @@ Clients use `https://<machine>.<tailnet>.ts.net` as their sync server URL.
 
 ### Backing up and upgrading the relay
 
-Everything the relay keeps is in one SQLite file, `server.db`: in `/data/.config/sinduk/server/` with Docker, and in
+Everything the relay keeps is in one SQLite file, `server.db`: in `/data/` with Docker, and in
 `.config/sinduk/server/` under the service's home directory otherwise. It holds encrypted vaults, names, access rules
 and token hashes, but nothing that can decrypt a secret.
 
@@ -155,6 +155,13 @@ sinduk sync push app/prod --replace-older
 
 To upgrade, back up first, then install the new version and restart the service, or pull the new image and run
 `docker compose up -d`.
+
+**From a Docker image before version 3:** the relay no longer runs as root, so the old volume's files need a new owner.
+Compose does this on start. With plain `docker run`, do it once, and mount the volume at `/data`:
+
+```bash
+docker run --rm --user 0 -v sinduk_server_data:/data imshakil/sinduk-server chown -R sinduk:sinduk /data
+```
 
 ---
 
