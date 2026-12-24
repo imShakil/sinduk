@@ -1,6 +1,13 @@
-def test_state_file_save_load_and_clear(monkeypatch, tmp_path):
-    from sinduk.commands import web as web_cmd
+import os
+import subprocess
+import sys
 
+import pytest
+
+from sinduk.commands import web as web_cmd
+
+
+def test_state_file_save_load_and_clear(monkeypatch, tmp_path):
     monkeypatch.setattr(web_cmd, "WEB_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(web_cmd, "WEB_PID_PATH", str(tmp_path / "webui.pid"))
     monkeypatch.setattr(web_cmd, "WEB_STATE_PATH", str(tmp_path / "webui_state.json"))
@@ -18,8 +25,6 @@ def test_state_file_save_load_and_clear(monkeypatch, tmp_path):
 
 
 def test_get_pid_from_file_invalid_values(monkeypatch, tmp_path):
-    from sinduk.commands import web as web_cmd
-
     monkeypatch.setattr(web_cmd, "WEB_PID_PATH", str(tmp_path / "webui.pid"))
 
     assert web_cmd._get_pid_from_file() is None
@@ -32,51 +37,21 @@ def test_get_pid_from_file_invalid_values(monkeypatch, tmp_path):
 
 
 def test_load_state_invalid_json(monkeypatch, tmp_path):
-    from sinduk.commands import web as web_cmd
-
     monkeypatch.setattr(web_cmd, "WEB_STATE_PATH", str(tmp_path / "webui_state.json"))
     (tmp_path / "webui_state.json").write_text("{broken", encoding="utf-8")
 
     assert web_cmd._load_state() == {}
 
 
-def test_pid_owned_by_current_user(monkeypatch):
-    from sinduk.commands import web as web_cmd
-
-    monkeypatch.setattr(web_cmd.os.path, "exists", lambda p: True)
-
-    class StatObj:
-        st_uid = 1000
-
-    monkeypatch.setattr(web_cmd.os, "stat", lambda p: StatObj())
-    monkeypatch.setattr(web_cmd.os, "getuid", lambda: 1000)
-    assert web_cmd._is_pid_owned_by_current_user(5) is True
-
-    monkeypatch.setattr(web_cmd.os, "getuid", lambda: 1001)
-    assert web_cmd._is_pid_owned_by_current_user(5) is False
-
-
-def test_is_expected_web_process(monkeypatch, tmp_path):
-    from sinduk.commands import web as web_cmd
-
-    cmdline_file = tmp_path / "cmdline"
-    cmdline_file.write_bytes(b"python\x00-m\x00pacli.commands.web\x00_run_server\x00")
-
-    def fake_open(path, mode="r", *args, **kwargs):
-        if path.endswith("/cmdline") and "b" in mode:
-            return cmdline_file.open("rb")
-        raise OSError("missing")
-
-    monkeypatch.setattr(web_cmd, "open", fake_open, raising=False)
-    assert web_cmd._is_expected_web_process(999) is True
-
-    cmdline_file.write_bytes(b"python\x00other.module\x00")
-    assert web_cmd._is_expected_web_process(999) is False
+def test_stop_only_touches_our_own_web_process(monkeypatch):
+    info = {5: (os.getuid(), "python -c from sinduk.commands.web import _run_server"), 6: (os.getuid() + 1, "vim")}
+    monkeypatch.setattr(web_cmd, "_process_info", info.get)
+    assert web_cmd._is_pid_owned_by_current_user(5) and web_cmd._is_expected_web_process(5)
+    assert not web_cmd._is_pid_owned_by_current_user(6) and not web_cmd._is_expected_web_process(6)
+    assert not web_cmd._is_pid_owned_by_current_user(7) and not web_cmd._is_expected_web_process(7)
 
 
 def test_start_already_running_uses_state(monkeypatch, tmp_path, capsys):
-    from sinduk.commands import web as web_cmd
-
     pid_file = tmp_path / "webui.pid"
     pid_file.write_text("777", encoding="utf-8")
 
@@ -111,8 +86,6 @@ def test_start_process_exits_immediately(monkeypatch, tmp_path):
 
 
 def test_status_paths(monkeypatch, tmp_path, capsys):
-    from sinduk.commands import web as web_cmd
-
     monkeypatch.setattr(web_cmd, "WEB_PID_PATH", str(tmp_path / "webui.pid"))
 
     web_cmd.status.callback()
@@ -131,8 +104,6 @@ def test_status_paths(monkeypatch, tmp_path, capsys):
 
 
 def test_stop_rejects_non_owned_process(monkeypatch, tmp_path, capsys):
-    from sinduk.commands import web as web_cmd
-
     pid_file = tmp_path / "webui.pid"
     pid_file.write_text("123", encoding="utf-8")
     monkeypatch.setattr(web_cmd, "WEB_PID_PATH", str(pid_file))
@@ -146,8 +117,6 @@ def test_stop_rejects_non_owned_process(monkeypatch, tmp_path, capsys):
 
 
 def test_run_server_no_browser(monkeypatch, capsys):
-    from sinduk.commands import web as web_cmd
-
     class FakeSocket:
         def run(self, app, host, port, debug, allow_unsafe_werkzeug):
             assert host == "127.0.0.1"
@@ -164,7 +133,6 @@ def test_run_server_no_browser(monkeypatch, capsys):
 def test_non_loopback_bind_refused_without_flag_and_warns_with_flag(monkeypatch, capsys):
     import click
     import pytest
-    from sinduk.commands import web as web_cmd
 
     with pytest.raises(click.ClickException, match="non-loopback"):
         web_cmd._run_server("0.0.0.0", 58371, True, i_know_this_is_exposed=False)
@@ -180,3 +148,19 @@ def test_non_loopback_bind_refused_without_flag_and_warns_with_flag(monkeypatch,
     web_cmd._run_server("0.0.0.0", 58371, True, i_know_this_is_exposed=True)
     err = capsys.readouterr().err
     assert "warning" in err.lower()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs ps or /proc")
+def test_process_checks_work_without_proc():
+    """macOS has no /proc, so 'sinduk web stop' used to refuse to stop its own server."""
+    code = "import time  # sinduk.commands.web _run_server\nprint('up', flush=True)\ntime.sleep(30)"
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+    try:
+        proc.stdout.readline()
+        assert web_cmd._is_pid_owned_by_current_user(proc.pid) is True
+        assert web_cmd._is_expected_web_process(proc.pid) is True
+        assert web_cmd._is_expected_web_process(os.getpid()) is False
+    finally:
+        proc.kill()
+        proc.wait()
+    assert web_cmd._process_info(proc.pid) is None

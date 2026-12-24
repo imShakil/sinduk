@@ -1,5 +1,8 @@
 import os
+import base64
 import ipaddress
+import math
+import threading
 import time
 import uuid
 from flask import Flask, render_template, request, jsonify, session
@@ -7,10 +10,12 @@ from flask_socketio import SocketIO, emit, join_room, leave_room
 from functools import wraps
 from datetime import datetime
 from urllib.parse import urlparse
+from ..core.identity import _b64u_encode, decode_sinduk_id
 from ..store import SecretStore
-from ..vault import VaultManager, get_user_identity
+from ..vault import VaultManager, get_user_identity, set_user_identity
 from ..helpers import parse_secret_payload, generate_secure_password
 from ..log import get_logger
+from .csp import CONTENT_SECURITY_POLICY
 from .ssh_handler import SSHConnectionManager
 
 logger = get_logger("sinduk.web")
@@ -79,6 +84,7 @@ def create_app():
 
     _register_host_allowlist(app, allowed_hosts)
     _register_csrf_same_origin_protection(app)
+    _register_security_headers(app)
     require_auth = _build_require_auth(store, app)
 
     _register_page_routes(app)
@@ -183,6 +189,17 @@ def _serialize_vault_secret_row(s):
     }
 
 
+def _register_security_headers(app):
+    """Only this app's own scripts may run, so text from a synced vault can never execute."""
+
+    @app.after_request
+    def _security_headers(resp):
+        resp.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        return resp
+
+
 def _register_page_routes(app):
     @app.route("/", methods=["GET"])
     def index():
@@ -241,7 +258,39 @@ def _register_auth_check_route(app, store):
         )
 
 
+class LoginThrottle:
+    """Slow down password guessing: after a few failures each new try waits twice as long."""
+
+    FREE_TRIES = 5
+    MAX_WAIT = 300
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._failures = 0
+        self._blocked_until = 0.0
+        self._lock = threading.Lock()
+
+    def try_after(self) -> int:
+        """Seconds until another attempt is allowed (0 = now)."""
+        with self._lock:
+            return max(0, math.ceil(self._blocked_until - self._clock()))
+
+    def failed(self) -> None:
+        with self._lock:
+            self._failures += 1
+            extra = self._failures - self.FREE_TRIES
+            if extra >= 0:
+                self._blocked_until = self._clock() + min(2 ** min(extra, 10), self.MAX_WAIT)
+
+    def succeeded(self) -> None:
+        with self._lock:
+            self._failures, self._blocked_until = 0, 0.0
+
+
 def _register_auth_login_route(app, store):
+    # One counter for the whole app: it guards a single password, whoever is guessing.
+    throttle = LoginThrottle()
+
     @app.route("/api/auth/login", methods=["POST"])
     def login():
         data = request.get_json()
@@ -250,12 +299,20 @@ def _register_auth_login_route(app, store):
             return jsonify({"error": "Password required"}), 400
         if not store.is_master_set():
             return jsonify({"error": "Not configured", "configured": False}), 400
+        wait = throttle.try_after()
+        if wait:
+            error = f"Too many wrong passwords. Try again in {wait} second{'s' if wait != 1 else ''}."
+            response = jsonify({"error": error, "retry_after": wait})
+            response.headers["Retry-After"] = str(wait)
+            return response, 429
         if store.verify_master_password(password):
+            throttle.succeeded()
             session.permanent = False
             session["authenticated"] = True
             store.require_fernet(password)
             store._last_activity = time.monotonic()
             return jsonify({"success": True})
+        throttle.failed()
         return jsonify({"error": "Invalid master password"}), 401
 
 
@@ -791,6 +848,7 @@ def _start_output_streaming(socketio, ssh_manager, connection_id):
 
 def _register_vault_routes(app, store, vault_manager, require_auth):
     """Register all vault/team API endpoints."""
+    _register_identity_routes(app, store, require_auth)
     _register_vault_crud_routes(app, store, vault_manager, require_auth)
     _register_vault_secrets_routes(app, store, vault_manager, require_auth)
     _register_vault_members_routes(app, store, vault_manager, require_auth)
@@ -824,6 +882,8 @@ def _register_create_vault_route(app, store, vault_manager, require_auth):
             description = data.get("description", "").strip()
             if not name:
                 return jsonify({"error": "Vault name is required"}), 400
+            if not get_user_identity():
+                return jsonify({"reason": "no_identity", "error": "Create your identity first."}), 400
             meta = vault_manager.create_vault(name, description=description, master_fernet=store.fernet)
             from ..sync_client import auto_push_vault
 
@@ -854,15 +914,19 @@ def _register_delete_vault_route(app, vault_manager, require_auth):
     @app.route("/api/vaults/<path:vault_name>", methods=["DELETE"])
     @require_auth
     def delete_vault(vault_name):
+        """Remove this computer's copy; ?lose_unsynced=1 is needed when nothing else has its content."""
+        from ..v2_sync import local_sync_state
+
         try:
+            if vault_manager.get_vault(vault_name) is None:
+                return jsonify({"error": f"Vault '{vault_name}' not found"}), 404
+            state = local_sync_state(vault_manager._get_vault_dir(vault_name))
+            if state != "synced" and request.args.get("lose_unsynced") != "1":
+                return jsonify({"error": "This vault has content that isn't synced", "sync_state": state}), 409
             vault_manager.delete_vault(vault_name)
-            return jsonify({"success": True, "message": f"Vault '{vault_name}' deleted"})
-        except PermissionError as e:
-            return jsonify({"error": str(e)}), 403
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 404
+            return jsonify({"success": True, "message": f"Vault '{vault_name}' removed from this computer"})
         except Exception as e:
-            logger.error(f"Error deleting vault: {e}")
+            logger.error(f"Error removing vault: {e}")
             return jsonify({"error": str(e)}), 500
 
 
@@ -1014,19 +1078,20 @@ def _register_add_vault_member_route(app, store, vault_manager, require_auth):
     def add_vault_member(vault_name):
         try:
             data = request.get_json()
-            user_id = data.get("user_id", "").strip()
-            user_name = data.get("user_name", "").strip()
+            sinduk_id = data.get("sinduk_id", "").strip()
+            if not sinduk_id:
+                return jsonify({"error": "sinduk_id is required"}), 400
+            member = decode_sinduk_id(sinduk_id)
+            user_name = data.get("user_name", "").strip() or member.name
             role = data.get("role", "viewer")
-            public_key = data.get("public_key", "").strip() or None
-            if not user_id or not user_name:
-                return jsonify({"error": "user_id and user_name are required"}), 400
             vault_manager.add_member(
                 vault_name,
-                user_id,
+                member.user_id,
                 user_name,
                 role,
                 store.fernet,
-                target_public_key=public_key,
+                target_public_key=base64.urlsafe_b64encode(member.x25519_pk).decode("ascii"),
+                target_signing_key=_b64u_encode(member.ed25519_pk),
             )
             from ..sync_client import auto_push_vault
 
@@ -1097,24 +1162,8 @@ def _register_rotate_vault_key_route(app, store, vault_manager, require_auth):
             return jsonify({"error": str(e)}), 500
 
 
-def _register_create_vault_invite_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/<path:vault_name>/invite", methods=["POST"])
-    @require_auth
-    def create_vault_invite_route(vault_name):
-        return jsonify({"error": "Legacy v1 invite tokens have been removed; use direct sinduk_id onboarding."}), 410
-
-
-def _register_accept_vault_invite_route(app, store, vault_manager, require_auth):
-    @app.route("/api/vaults/accept-invite", methods=["POST"])
-    @require_auth
-    def accept_vault_invite_route():
-        return jsonify({"error": "Legacy v1 invite tokens have been removed; use direct sinduk_id onboarding."}), 410
-
-
 def _register_vault_crypto_routes(app, store, vault_manager, require_auth):
     _register_rotate_vault_key_route(app, store, vault_manager, require_auth)
-    _register_create_vault_invite_route(app, store, vault_manager, require_auth)
-    _register_accept_vault_invite_route(app, store, vault_manager, require_auth)
 
 
 def _register_vault_inbox_routes(app, store, vault_manager, require_auth):
@@ -1209,6 +1258,27 @@ def _register_vault_identity_route(app, vault_manager, require_auth):
         )
 
 
+def _register_identity_routes(app, store, require_auth):
+    def _public(identity: dict) -> dict:
+        return {k: identity.get(k, "") for k in ("user_id", "user_name", "sinduk_id", "safety_code")}
+
+    @app.route("/api/identity", methods=["GET"])
+    @require_auth
+    def get_identity_route():
+        """The public identity to send to a vault admin (empty fields if not created yet)."""
+        return jsonify(_public(get_user_identity()))
+
+    @app.route("/api/identity", methods=["POST"])
+    @require_auth
+    def create_identity_route():
+        name = str((request.get_json(silent=True) or {}).get("user_name", "")).strip()
+        if not name:
+            return jsonify({"error": "Name is required"}), 400
+        if get_user_identity().get("sinduk_id"):
+            return jsonify({"error": "This computer already has an identity"}), 409
+        return jsonify(_public(set_user_identity(name, master_fernet=store.fernet))), 201
+
+
 def _register_vault_audit_routes(app, vault_manager, require_auth):
     """Register vault audit and identity endpoints."""
     _register_vault_audit_log_route(app, vault_manager, require_auth)
@@ -1259,13 +1329,58 @@ def _register_set_sync_config_route(app, require_auth):
     @app.route("/api/sync/config", methods=["POST"])
     @require_auth
     def set_sync_config_route():
-        from ..sync_client import set_sync_config
+        from ..sync_client import resolve_server_params, set_sync_config, validate_sync_server
 
         data = request.get_json() or {}
         server_url = data.get("server_url", "").strip() or None
         token = data.get("token", "").strip() or None
+        saved_url, saved_token = resolve_server_params(server_url, token)
+        test = validate_sync_server(saved_url or "", saved_token)
+        if not test["ok"]:
+            return jsonify({"error": test["error"]}), 400
         cfg = set_sync_config(server_url=server_url, token=token)
         return jsonify({"success": True, "config": {"server_url": cfg.get("server_url", "")}})
+
+
+_SYNC_ERRORS = {
+    "no_config": "No sync server is set up yet.",
+    "not_found": (
+        "This vault isn't on the sync server yet, or your token has no access to it. "
+        "Push it first, or ask your org admin to grant you access to this vault."
+    ),
+}
+
+
+def _sync_failure(res: dict):
+    reason = res.get("reason", "error")
+    error = res.get("error") or _SYNC_ERRORS.get(reason, "The sync server did not respond.")
+    return jsonify({"success": False, "reason": reason, "error": error}), 400
+
+
+def _register_sync_both_route(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/sync", methods=["POST"])
+    @require_auth
+    def sync_both_route(vault_name):
+        """Pull the team's changes, then send ours if this member may write."""
+        from ..sync_client import auto_pull_vault, auto_push_vault
+
+        try:
+            pull = auto_pull_vault(vault_name, store.fernet)
+            if not pull.get("synced") and pull.get("reason") != "not_found":
+                return _sync_failure(pull)
+            pulled = bool(pull.get("synced")) and not pull.get("up_to_date")
+            pushed = False
+            if vault_manager.can_write(vault_name):
+                push = auto_push_vault(vault_name, store.fernet)
+                if not push.get("synced"):
+                    return _sync_failure(push)
+                pushed = bool(push.get("updated"))
+            elif not pull.get("synced"):
+                return _sync_failure(pull)
+            return jsonify({"success": True, "result": {"pulled": pulled, "pushed": pushed}})
+        except Exception as e:
+            logger.error(f"Sync failed for vault: {e}")
+            return jsonify({"error": str(e)}), 500
 
 
 def _register_sync_push_route(app, store, require_auth):
@@ -1278,9 +1393,7 @@ def _register_sync_push_route(app, store, require_auth):
             res = auto_push_vault(vault_name, store.fernet)
             if res.get("synced"):
                 return jsonify({"success": True, "result": res})
-            reason = res.get("reason", "error")
-            err = res.get("error", "Sync server not configured or unreachable")
-            return jsonify({"success": False, "reason": reason, "error": err}), 400
+            return _sync_failure(res)
         except Exception as e:
             return jsonify({"error": str(e)}), 500
 
@@ -1295,9 +1408,7 @@ def _register_sync_pull_route(app, store, require_auth):
             res = auto_pull_vault(vault_name, store.fernet)
             if res.get("synced"):
                 return jsonify({"success": True, "result": res})
-            reason = res.get("reason", "error")
-            err = res.get("error", "Sync server not configured or unreachable")
-            return jsonify({"success": False, "reason": reason, "error": err}), 400
+            return _sync_failure(res)
         except Exception as e:
             return jsonify({"error": str(e)}), 500
 
@@ -1326,6 +1437,7 @@ def _register_sync_routes(app, store, vault_manager, require_auth):
     """Register sync configuration and manual sync trigger endpoints."""
     _register_get_sync_config_route(app, require_auth)
     _register_set_sync_config_route(app, require_auth)
+    _register_sync_both_route(app, store, vault_manager, require_auth)
     _register_sync_push_route(app, store, require_auth)
     _register_sync_pull_route(app, store, require_auth)
     _register_sync_status_route(app, vault_manager, require_auth)

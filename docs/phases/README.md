@@ -1,6 +1,6 @@
 # Sinduk Plan: Overview
 
-> **Status:** Draft for review · **Last updated:** 2026-12-17 · **Current release:** v2.1.0
+> **Last updated:** 2026-12-24 · Phases 0 to 5 are built and ship together as **v3.0.0-beta.1**. The independent cryptography review is still to come, before v3.0.0.
 
 > [!NOTE]
 > This plan turns **sinduk** from a single-user local CLI into a local-first secrets tool for solo users and teams, where nobody can read secrets without the right keys, including the server operator. It keeps backward compatibility (`pacli` / `sinduk` CLI aliases).
@@ -27,26 +27,26 @@ This folder holds one file per phase. Each file has the phase's goal, its design
 
 | Goal | Delivered in |
 |---|---|
-| Solo use on a workstation | [Phase 0](phase-0-security-fixes.md), [Phase 1](phase-1-solo-foundation.md) |
-| Teams on a local server or VPS | [Phase 2](phase-2-signed-protocol.md), [Phase 3](phase-3-transports.md) |
-| Cloud backup on S3 or an S3-compatible bucket | [Phase 3](phase-3-transports.md) |
-| Remote database | [Phase 3](phase-3-transports.md) (`MetaStore` interface); Postgres only when needed ([Later](#later-only-when-needed)) |
-| Import / export | [Phase 1](phase-1-solo-foundation.md) |
-| Credentials per environment (dev, staging, prod) | [Phase 4](phase-4-environments.md) |
-| RBAC | [Phase 2](phase-2-signed-protocol.md) (vault roles, signed), [Phase 3](phase-3-transports.md) (org roles on the relay) |
+| Solo use on a workstation | Phase 0, Phase 1 |
+| Teams on a local server or VPS | [Phase 2](phase-2-signed-protocol.md), Phase 3 |
+| Cloud backup on S3 or an S3-compatible bucket | Phase 3 |
+| Remote database | Phase 3 (`MetaStore` interface); Postgres only when needed ([Later](#later-only-when-needed)) |
+| Import / export | Phase 1 |
+| Credentials per environment (dev, staging, prod) | Phase 4 |
+| RBAC | [Phase 2](phase-2-signed-protocol.md) (vault roles, signed), Phase 3 (org roles on the relay) |
 | SSO (OIDC / SAML) | [Phase 6](phase-6-sso.md) |
 
 ## Phases
 
 | Phase | Release | Goal | Size | Progress |
 |---|---|---|---|---|
-| [0. Security fixes](phase-0-security-fixes.md) | v2.2 | No known way to read a user's secrets; honest docs | M | 1 / 10 |
-| [1. Solo foundation](phase-1-solo-foundation.md) | v2.3 | Best single-user experience; import/export | M | 0 |
-| [2. Signed team protocol](phase-2-signed-protocol.md) | v3.0 (breaking) | Multi-user sync that is correct on hostile storage; sets the wire format | XL | 0 |
-| [3. Transports](phase-3-transports.md) | v3.1 | Relay v2 and S3 on the Phase 2 format | L | ~0 |
-| [4. Environments & CI](phase-4-environments.md) | v3.2 | Per-environment credentials, `sinduk run`, machine identities | M | 0 |
-| [5. Lifecycle & admin](phase-5-lifecycle-admin.md) | v3.3 | Devices, recovery, console, offboarding | L | 0 |
-| [6. SSO](phase-6-sso.md) | v3.4+ | OIDC then SAML; the IdP never holds keys | L | 0 |
+| 0. Security fixes | v2.2 | No known way to read a user's secrets; honest docs | M | Done |
+| 1. Solo foundation | v2.3 | Best single-user experience; import/export | M | Done |
+| [2. Signed team protocol](phase-2-signed-protocol.md) | v3.0 (breaking) | Multi-user sync that is correct on hostile storage; sets the wire format | XL | Built; review pending |
+| 3. Transports | v3.1 | Relay v2 and S3 on the Phase 2 format | L | Done |
+| 4. Environments & CI | v3.2 | Per-environment credentials, `sinduk run`, machine identities | M | Done |
+| [5. Lifecycle & admin](phase-5-lifecycle-admin.md) | v3.3 | Devices, recovery, console, offboarding | L | Done |
+| [6. SSO](phase-6-sso.md) | v3.4+ | OIDC then SAML; the IdP never holds keys | L | Not started |
 
 Sizes are relative (S < M < L < XL), not dates.
 
@@ -78,7 +78,7 @@ Phase 1 and Phase 2 can run at the same time; Phase 1 doesn't touch the team pro
 
 ## Where we are today
 
-These defects were checked against the code and shape the plan.
+These defects in v2.1.0 shaped the plan.
 
 | # | Defect | Location | Impact | Fixed in |
 |---|---|---|---|---|
@@ -95,8 +95,7 @@ These defects were checked against the code and shape the plan.
 | D11 | The master password is also stored as an **unsalted single SHA-256** in `password_hash.bin` | `store.py` `setup_first_run` / `verify_master_password` | Offline brute force skips the 390k PBKDF2 rounds entirely, so a stolen laptop is far weaker than the threat model assumes. | Phase 0 |
 | D12 | Web UI falls back to a **hard-coded session secret**; login is a signed `authenticated` flag while the decryption key stays in process memory; no `Host` check | `web/app.py` `create_app` | Once unlocked, a forged cookie gives full access to secrets and the SSH terminal: from other local users, the LAN with `--host 0.0.0.0`, or any website through DNS rebinding. | Phase 0 |
 
-> [!WARNING]
-> Until Phase 2 ships, the README's "zero-knowledge relay" claim is **not true** for server sync (D1). Phase 0 corrects the docs.
+All of these are fixed in v3.
 
 ---
 
@@ -192,7 +191,7 @@ sinduk/
 |---|---|
 | Postgres `MetaStore` (remote DB for the relay) | Running several relay instances or hosting many teams |
 | Bundles in filesystem or S3 behind the relay | Relay DB over a few hundred MB, or slow backups |
-| Delta sync: the client sends "I have up to `bundle_seq` N", the relay returns only ops and records changed since then. Each signed record can be verified on its own, so a partial download stays verifiable. Full bundles remain the fallback and the shared-folder format. | Vaults regularly above ~5,000 secrets (see [Phase 4 sizing](phase-4-environments.md#vault-size-and-sync-cost)) |
+| Delta sync: the client sends "I have up to `bundle_seq` N", the relay returns only ops and records changed since then. Each signed record can be verified on its own, so a partial download stays verifiable. Full bundles remain the fallback and the shared-folder format. | Vaults regularly above ~5,000 secrets (see Phase 4 sizing) |
 | Write-only role (CI pushes a rotated credential without reading the vault). Needs submissions sealed to a vault public key and accepted by an admin; doesn't fit the shared-key model. | Concrete user demand |
 
 ## Non-goals

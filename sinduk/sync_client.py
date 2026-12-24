@@ -3,11 +3,13 @@ Client helpers for syncing Bundle v2 vaults with a self-hosted sinduk relay (/ap
 """
 
 import os
+import ipaddress
 import json
 import time
 import urllib.parse
 import requests  # type: ignore
 from .log import get_logger
+from .private_files import write_private
 
 logger = get_logger("sinduk.sync_client")
 
@@ -33,9 +35,7 @@ def set_sync_config(server_url: str | None = None, token: str | None = None) -> 
     if token is not None:
         config["token"] = token
 
-    os.makedirs(os.path.dirname(SYNC_CONFIG_PATH), exist_ok=True)
-    with open(SYNC_CONFIG_PATH, "w") as f:
-        json.dump(config, f, indent=2)
+    write_private(SYNC_CONFIG_PATH, json.dumps(config, indent=2))  # holds the relay token
     return config
 
 
@@ -64,6 +64,19 @@ def resolve_server_params(server_url: str | None = None, token: str | None = Non
     return res_server, res_token
 
 
+def _http_allowed() -> bool:
+    return os.environ.get("SINDUK_ALLOW_HTTP") == "1"
+
+
+def _is_local_host(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _normalize_and_validate_server_url(server_url: str) -> tuple[str | None, str | None]:
     """Validate server URL format and return the normalized base URL or an error message."""
     if not server_url:
@@ -72,7 +85,13 @@ def _normalize_and_validate_server_url(server_url: str) -> tuple[str | None, str
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return (
             None,
-            f"Invalid URL format: '{server_url}'.Must start with http:// or https:// (e.g. http://sinduk.example.com)",
+            f"Invalid URL format: '{server_url}'. It must look like https://sinduk.example.com",
+        )
+    if parsed.scheme == "http" and not _is_local_host(parsed.hostname or "") and not _http_allowed():
+        return (
+            None,
+            f"Refusing to use {server_url}: over plain http:// anyone on the network can read your access token. "
+            "Put the relay behind HTTPS, or set SINDUK_ALLOW_HTTP=1 if the network itself is encrypted (e.g. a VPN).",
         )
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}", None
 
@@ -102,7 +121,7 @@ def _verify_server_token(base_url: str, token: str, timeout: int) -> tuple[bool,
         if auth_resp.status_code == 200:
             return True, auth_resp.json(), None
         if auth_resp.status_code in (401, 403):
-            return False, None, "Server connected, but the relay rejected the token (invalid, revoked, or a v1 token)."
+            return False, None, "Server connected, but the relay rejected the token (invalid or revoked)."
         if auth_resp.status_code == 404:
             return False, None, "Server connected, but it has no Relay v2 API (/api/v2). Upgrade sinduk-server."
         return True, None, None
@@ -177,13 +196,13 @@ def auto_push_vault(vault_name: str, store_fernet) -> dict:
 
     Returns:
         {"synced": True, "version": int, "updated": bool}
-        or {"synced": False, "reason": "no_config" | "v1" | "error", "error": str}
+        or {"synced": False, "reason": "no_config" | "error", "error": str}
     """
     server_url, token = resolve_server_params()
     if not server_url or not token:
         return {"synced": False, "reason": "no_config"}
 
-    from .v2_sync import V1VaultError, push_v2
+    from .v2_sync import push_v2
     from .vault import VaultManager
 
     try:
@@ -192,8 +211,6 @@ def auto_push_vault(vault_name: str, store_fernet) -> dict:
             vault_name, last_push_at=int(time.time()), last_push_version=res.bundle_seq, server_url=server_url
         )
         return {"synced": True, "version": res.bundle_seq, "updated": res.updated}
-    except V1VaultError as e:
-        return {"synced": False, "reason": "v1", "error": str(e)}
     except Exception as e:
         logger.warning(f"Auto-push failed for vault '{vault_name}': {e}")
         return {"synced": False, "reason": "error", "error": str(e)}

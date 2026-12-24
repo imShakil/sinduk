@@ -26,16 +26,17 @@ Complete guide to setting up the **Sinduk Relay Server** on a VPS/cloud host, ma
    /opt/sinduk-venv/bin/pip install "sinduk[server]"
    ```
 
-2. **Bootstrap the first Organization Owner** (run once):
+2. **Create the service user and the organization owner** (run once, as the user the service runs as):
    ```bash
-   /opt/sinduk-venv/bin/sinduk org bootstrap --name "Alice Owner" --label "owner-laptop"
+   sudo useradd --system --create-home --home-dir /var/lib/sinduk sinduk
+   sudo -u sinduk HOME=/var/lib/sinduk /opt/sinduk-venv/bin/sinduk org bootstrap --name "Alice Owner"
    ```
-   Save the printed bearer token (`sinduk_tok_...`) securely — you will use it for `sinduk org ...` CLI commands and the **Relay Admin Console**.
+   Save the printed access token (`sinduk_tok_...`): you need it for the **Relay Admin Console** and `sinduk org ...`.
 
 3. **Create a `systemd` service** (`/etc/systemd/system/sinduk-relay.service`):
    ```ini
    [Unit]
-   Description=Sinduk Relay v2 Server
+   Description=Sinduk Relay
    After=network.target
 
    [Service]
@@ -44,7 +45,7 @@ Complete guide to setting up the **Sinduk Relay Server** on a VPS/cloud host, ma
    Group=sinduk
    WorkingDirectory=/var/lib/sinduk
    Environment="HOME=/var/lib/sinduk"
-   ExecStart=/opt/sinduk-venv/bin/sinduk-server --host 127.0.0.1 --port 58380
+   ExecStart=/opt/sinduk-venv/bin/sinduk-server start --host 127.0.0.1 --port 58380
    Restart=on-failure
    RestartSec=5
 
@@ -52,9 +53,8 @@ Complete guide to setting up the **Sinduk Relay Server** on a VPS/cloud host, ma
    WantedBy=multi-user.target
    ```
 
-   Create the service user and start the relay:
+   Start it:
    ```bash
-   sudo useradd --system --create-home --home-dir /var/lib/sinduk sinduk
    sudo systemctl daemon-reload
    sudo systemctl enable --now sinduk-relay
    ```
@@ -103,7 +103,7 @@ docker pull imshakil/sinduk-server:latest
 docker run -d \
   --name sinduk-relay \
   -p 127.0.0.1:8742:8742 \
-  -v sinduk_server_data:/root/.config/sinduk/server \
+  -v sinduk_server_data:/data \
   imshakil/sinduk-server:latest
 ```
 
@@ -134,6 +134,30 @@ Clients use `https://<machine>.<tailnet>.ts.net` as their sync server URL.
 
 ---
 
+### Backing up and upgrading the relay
+
+Everything the relay keeps is in one SQLite file, `server.db`: in `/data/.config/sinduk/server/` with Docker, and in
+`.config/sinduk/server/` under the service's home directory otherwise. It holds encrypted vaults, names, access rules
+and token hashes, but nothing that can decrypt a secret.
+
+```bash
+# Back up while it runs (copying the file directly can miss recent writes)
+sqlite3 server.db ".backup 'sinduk-relay-backup.db'"
+```
+
+To restore, stop the relay, replace `server.db` with the backup, remove `server.db-wal` and `server.db-shm`, and start it.
+Clients that synced after the backup was taken refuse the older copy, because it looks like a rollback attack. For each
+such vault, someone with write access and the newest copy puts it back:
+
+```bash
+sinduk sync push app/prod --replace-older
+```
+
+To upgrade, back up first, then install the new version and restart the service, or pull the new image and run
+`docker compose up -d`.
+
+---
+
 ## 2. Using the Relay Admin Console (`/admin`)
 
 Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/admin`):
@@ -144,7 +168,7 @@ Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/ad
    - **People:** Add human (`person`) or CI (`machine`) principals (save the one-time bearer token shown in the banner), or click **Offboard** to immediately revoke a user's relay tokens.
    - **Offboarding:** Track `offboarding pending` status until vault admins have signed `remove_member` + key rotation in all affected vaults.
    - **Devices:** Register or immediately revoke a lost laptop's relay access.
-   - **Vault ACLs:** Grant or revoke `read` / `write` / `admin` transport ACLs per vault (`app/dev`, `app/prod`).
+   - **Vault access:** Grant or revoke `read` / `write` / `owner` access per vault (`app/dev`, `app/prod`).
    - **Audit Log:** Filter and inspect server ciphertext access and admin events.
 
 > **Security note:** Org admins on the Relay Admin Console control *who can talk to the relay*, **not** who can decrypt secrets. Only a **vault admin** on their local client can cryptographically add/remove vault members or rotate vault keys.
@@ -189,15 +213,12 @@ Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/ad
    sinduk team id --copy
    # Outputs: sinduk_id_...
    ```
-2. **Org Admin** adds Bob on the relay (via `/admin` or `sinduk org add-principal`) and grants him a vault ACL:
-   ```bash
-   sinduk org add-principal --name "Bob" --kind person --role member
-   sinduk org grant-acl app/prod <bob_principal_id> --perm read
-   ```
-   Give Bob his relay bearer token (`sinduk_tok_...`), and Bob configures his client:
+2. **Org Admin** opens `/admin`, chooses **Add**, enters Bob's name and gives them access to `app/prod`. The console shows
+   a command with Bob's token once; send it to Bob privately, and Bob runs it:
    ```bash
    sinduk sync config set --server https://relay.example.com --token <bob-sinduk_tok>
    ```
+   (From a terminal: `sinduk org add-principal`, then `sinduk org grant-acl app/prod <bob_principal_id> write`.)
 3. **Vault Admin** adds Bob cryptographically (verifying his safety code):
    ```bash
    sinduk team add-member app/prod --id <bob_sinduk_id> --role editor
@@ -250,7 +271,7 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
 2. **Cryptographic removal & rotation (Vault Admin):**
    Open `sinduk web` (or `sinduk team remove-member <vault> <user_id>`), approve the `remove_member` request in the **Request Inbox** (which rotates the vault key), and push (`sinduk sync push <vault>`).
    The relay marks a vault done only when the pushed Bundle v2 carries a signed `remove_member` for Bob followed by `rotate_key`, in the same vault (same genesis) it held when offboarding started. Approving or rejecting relay requests proves nothing. When every vault is proven, the status becomes `completed`.
-   For vaults that cannot carry that proof (for example v1 vaults not yet migrated), an org admin can force completion; it is then recorded as `completed_unverified`.
+   For vaults that cannot carry that proof (for example a vault that was never pushed), an org admin can force completion; it is then recorded as `completed_unverified`.
 
 ---
 

@@ -67,7 +67,8 @@ def backup_export(output, vault_name):
             blob = store.export_encrypted_backup(pw1)
 
         output = os.path.expanduser(output)
-        with open(output, "wb") as f:
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
             f.write(blob)
         source = f"vault '{vault_name}'" if vault_name else "personal secrets"
         click.echo(f"✅ Backup of {source} saved to: {output}")

@@ -1,5 +1,5 @@
 """
-Live v2 state of a migrated vault (#147).
+Live v2 state of a vault (#147).
 
 For a vault with ``v2_state.json`` the signed membership log and signed records are the
 source of truth. Every change appends a signed op or record, saves the state atomically,
@@ -239,7 +239,7 @@ class V2Vault:
     ) -> None:
         if not ed25519_pk or not x25519_pk:
             raise V2VaultError(
-                f"'{user_id}' has no signing key on record. In a migrated vault members join by sinduk_id "
+                f"'{user_id}' has no signing key on record. Members join by sinduk_id "
                 "(sinduk team id), so ask them for it."
             )
         ms = self.membership()
@@ -319,7 +319,7 @@ class V2Vault:
         Rebuild members, secrets and revision history from the state, in one transaction.
 
         previous_view is the Fernet the existing local history is encrypted under, when it
-        differs from the current view key (after a rotation, or the v1 key during migration).
+        differs from the current view key (after a rotation).
         History entries are re-encrypted to the current view key.
         """
         ms = self.membership()

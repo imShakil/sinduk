@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 import pytest
 
 import sinduk.store as store_mod
-from sinduk.core.identity import encode_sinduk_id
+from sinduk.core.identity import _b64u_encode, derive_user_id, encode_sinduk_id
 from sinduk.server import SyncServerDB, create_sync_server_app
 from sinduk.server_storage import SQLiteMetaStore
 from sinduk.vault import VaultManager, set_user_identity
@@ -75,6 +75,8 @@ def _make_bob_keys():
         "sinduk_id": sinduk_id,
         "public_key": base64.urlsafe_b64encode(x_pk).decode("ascii"),
         "bob_x": bob_x,
+        "user_id": derive_user_id(ed_pk),
+        "signing_key": _b64u_encode(ed_pk),
     }
 
 
@@ -174,11 +176,12 @@ def test_end_to_end_offboarding_flow(local_web_env, tmp_path):
         vm.save_secret(vname, "SECRET", f"{vname}-val", "token", fernet)
         vm.add_member(
             vname,
-            bob_id,
+            bob_keys["user_id"],
             "Bob",
             role="editor",
             master_fernet=fernet,
             target_public_key="x25519_pk_" + bob_keys["public_key"],
+            target_signing_key=bob_keys["signing_key"],
         )
 
     key_dev_before = vm.get_raw_vault_key("app/dev", fernet)
@@ -211,7 +214,7 @@ def test_end_to_end_offboarding_flow(local_web_env, tmp_path):
             headers=web_headers,
             json={
                 "action": "remove_member",
-                "subject_user_id": bob_id,
+                "subject_user_id": bob_keys["user_id"],
                 "subject_name": "Bob",
             },
         ).get_json()["request"]
@@ -230,11 +233,11 @@ def test_end_to_end_offboarding_flow(local_web_env, tmp_path):
     vm_fresh = VaultManager()
     assert vm_fresh.get_raw_vault_key("app/dev", fernet) != key_dev_before
     assert vm_fresh.get_raw_vault_key("app/prod", fernet) != key_prod_before
-    assert not any(m["user_id"] == bob_id for m in vm_fresh.list_members("app/dev"))
-    assert not any(m["user_id"] == bob_id for m in vm_fresh.list_members("app/prod"))
+    assert not any(m["user_id"] == bob_keys["user_id"] for m in vm_fresh.list_members("app/dev"))
+    assert not any(m["user_id"] == bob_keys["user_id"] for m in vm_fresh.list_members("app/prod"))
 
-    # Approving relay requests proves nothing (#153): these are v1 vaults with no signed removal
-    # on the relay, so offboarding stays pending until an admin explicitly forces it.
+    # Approving relay requests proves nothing (#153): neither vault was pushed, so there is no signed
+    # removal on the relay, so offboarding stays pending until an admin explicitly forces it.
     final_off = srv_client.get("/api/v2/org/offboarding", headers=owner_headers).get_json()["offboarding"]
     assert final_off[0]["status"] == "pending"
     forced = srv_client.post(

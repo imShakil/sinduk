@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Protocol
 
-from flask import Flask, Response, g, jsonify, request
+from flask import Flask, Response, g, jsonify, request, send_from_directory
 
 from .core.offboarding import bundle_genesis_hash, removal_verified
 from .core.transport import TransportError, validate_vault_id
@@ -306,20 +306,26 @@ class SyncServerV2Store:
         ]
 
     def _refresh_offboarding(self, only_vault: str | None = None) -> None:
+        """Check pending offboardings against the stored bundles, and complete the proven ones."""
         for off in self.meta.list_offboarding():
-            if off["status"] != "pending":
+            if off["status"] == "pending":
+                self._refresh_pending_offboarding(off["principal_id"], only_vault)
+
+    def _refresh_pending_offboarding(self, principal_id: str, only_vault: str | None) -> None:
+        principal = self.meta.get_principal(principal_id) or {}
+        subject = principal.get("sinduk_user_id") or ""
+        for req in self.meta.list_offboarding_vault_requests(principal_id):
+            if only_vault and req["vault_id"] != only_vault:
                 continue
-            principal = self.meta.get_principal(off["principal_id"]) or {}
-            subject = principal.get("sinduk_user_id") or ""
-            requests = self.meta.list_offboarding_vault_requests(off["principal_id"])
-            for req in requests:
-                if req["removal_verified_at"] is not None or (only_vault and req["vault_id"] != only_vault):
-                    continue
-                current = self.blobs.get_blob(req["vault_id"])
-                if current is not None and removal_verified(current[0], subject, req["genesis_hash"] or None):
-                    self.meta.mark_vault_request_verified(req["id"])
-            if subject and self._all_removals_verified(off["principal_id"]):
-                self.meta.complete_offboarding(off["principal_id"])
+            if req["removal_verified_at"] is None and self._bundle_proves_removal(req, subject):
+                self.meta.mark_vault_request_verified(req["id"])
+        if subject and self._all_removals_verified(principal_id):
+            self.meta.complete_offboarding(principal_id)
+
+    def _bundle_proves_removal(self, req: dict, subject: str) -> bool:
+        """The vault's stored bundle has a signed removal of the subject, followed by a key rotation."""
+        current = self.blobs.get_blob(req["vault_id"])
+        return current is not None and removal_verified(current[0], subject, req["genesis_hash"] or None)
 
     def _all_removals_verified(self, principal_id: str) -> bool:
         steps = self.offboarding_progress(principal_id)
@@ -459,6 +465,16 @@ def _handle_get_bundle_v2(store: SyncServerV2Store, vault_id: str):
     )
 
 
+def _may_claim_new_vault(store: SyncServerV2Store, vault_id: str, identity: AuthIdentity) -> bool:
+    """
+    Let an org owner or admin push a vault the relay has never seen, without granting themselves
+    access first. They may grant it anyway, so this adds no power; other people still need a grant.
+    """
+    if identity.org_role not in ("owner", "org_admin") or not identity.principal_id:
+        return False
+    return store.read_bundle_v2(vault_id) is None and not store.list_vault_acl(vault_id)
+
+
 def _handle_put_bundle_v2(store: SyncServerV2Store, vault_id: str):
     safe_vault, err = _validate_vault_or_error(vault_id)
     if err is not None or safe_vault is None:
@@ -466,6 +482,9 @@ def _handle_put_bundle_v2(store: SyncServerV2Store, vault_id: str):
 
     identity: AuthIdentity = g.v2_identity
     perm = store.get_vault_acl_perm(safe_vault, identity.principal_id)
+    claiming = perm is None and _may_claim_new_vault(store, safe_vault, identity)
+    if claiming:
+        perm = "owner"  # granted below, once a valid bundle is stored
     if perm is None:
         store.log_audit("bundle.write.not_found", safe_vault, identity.token_label, identity.principal_id)
         return jsonify({"error": _ERR_VAULT_NOT_FOUND}), 404
@@ -492,6 +511,9 @@ def _handle_put_bundle_v2(store: SyncServerV2Store, vault_id: str):
         store.log_audit("bundle.write.conflict", safe_vault, identity.token_label, identity.principal_id, str(e))
         return jsonify({"error": str(e), "etag": store.current_etag(safe_vault)}), 409
 
+    if claiming and identity.principal_id:
+        store.grant_vault_acl(safe_vault, identity.principal_id, "owner")
+        store.log_audit("acl.claim", safe_vault, identity.token_label, identity.principal_id, "first push")
     store.log_audit("bundle.write", safe_vault, identity.token_label, identity.principal_id, f"v{version}")
     resp = jsonify({"status": "ok", "vault_id": safe_vault, "version": version, "etag": etag})
     resp.headers["ETag"] = f'"{etag}"'
@@ -746,6 +768,13 @@ def _handle_update_principal_role(store: SyncServerV2Store, principal_id: str):
     org_role = str(data.get("org_role", "")).strip()
     if org_role in ("owner", "org_admin") and identity.org_role != "owner":
         return jsonify({"error": _ERR_OWNER_ONLY_ROLE}), 403
+    target = store.get_principal(principal_id)
+    if target is not None and target["org_role"] in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": "Only the owner can change an owner's or org admin's role"}), 403
+    if target is not None and target["org_role"] == "owner" and org_role != "owner":
+        owners = [p for p in store.list_principals() if p["org_role"] == "owner" and p["active"]]
+        if [p["id"] for p in owners] == [principal_id]:
+            return jsonify({"error": "This is the only owner. Make someone else an owner first."}), 409
 
     try:
         updated = store.set_org_role(principal_id, org_role)
@@ -843,6 +872,13 @@ def _handle_offboard_principal(store: SyncServerV2Store, principal_id: str):
     if not _can_manage_org_principals(identity):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
     body = request.get_json(silent=True) or {}
+    target = store.get_principal(principal_id)
+    if target is not None:
+        if target["org_role"] == "owner":
+            # Without an active owner nobody could ever recover admin access to this relay.
+            return jsonify({"error": "The owner can't be offboarded. Make them a member first."}), 409
+        if target["org_role"] == "org_admin" and identity.org_role != "owner":
+            return jsonify({"error": "Only the owner can offboard an org admin"}), 403
     vault_ids = body.get("vault_ids")
     sinduk_user_id = str(body.get("sinduk_user_id") or "").strip() or None
     try:
@@ -1011,8 +1047,18 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @app.route("/admin/", methods=["GET"])
     def relay_admin_console():
         from .server_console import ADMIN_CONSOLE_HTML
+        from .web.csp import CONTENT_SECURITY_POLICY
 
-        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype="text/html")
+        headers = {"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"}
+        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype="text/html", headers=headers)
+
+    @app.route("/admin/assets/<path:name>", methods=["GET"])
+    def relay_admin_asset(name: str):
+        from .server_console import ADMIN_ASSETS, ADMIN_ASSETS_DIR
+
+        if name not in ADMIN_ASSETS:
+            return jsonify({"error": "Not found"}), 404
+        return send_from_directory(ADMIN_ASSETS_DIR, name)
 
 
 def register_v2_routes(

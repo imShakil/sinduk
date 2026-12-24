@@ -2,6 +2,8 @@
    Sinduk Web UI — app.js
    ======================================================================== */
 
+const { esc, icon } = UI;
+
 const S = {
   secrets: [],
   vaults: [],
@@ -15,68 +17,65 @@ const S = {
   currentId: null,
   currentSecret: null,
   editingId: null,
+  members: [],
   sshConnectionId: null,
   socket: null,
   backupFile: null,
   revealTimer: null,
   sshOutputPoller: null,
   envFile: null,
-  theme: 'dark',
 };
 
 // ------------------------------------------------------------------
 // Boot
 // ------------------------------------------------------------------
 document.addEventListener('DOMContentLoaded', async () => {
-  initTheme();
+  UI.renderIcons();
+  UI.initTheme();
+  UI.bindActions();
+  bindBackdrops();
+  bindDropZone('env-upload-zone', 'env-file-input', loadEnvFile);
+  bindDropZone('upload-zone', 'backup-file-input', setBackupFile);
+  document.addEventListener('keydown', handleGlobalKeydown);
   S.socket = io();
   bindSocketEvents();
   const res = await api('GET', '/api/auth/check');
   if (!res) return showLogin();
   if (!res.configured) return showSetup();
-  if (res.authenticated) { showApp(); await loadVaults(); await loadSecrets(); }
+  if (res.authenticated) await enterApp();
   else showLogin();
-
-  // Keyboard shortcuts
-  document.addEventListener('keydown', handleGlobalKeydown);
 });
 
-// ------------------------------------------------------------------
-// Theme
-// ------------------------------------------------------------------
-function initTheme() {
-  let theme = localStorage.getItem('sinduk.theme') || localStorage.getItem('pacli.theme');
-  if (!theme) {
-    theme = globalThis.matchMedia?.('(prefers-color-scheme: light)').matches
-      ? 'light'
-      : 'dark';
+function bindBackdrops() {
+  // ssh-backdrop is left out on purpose: a stray click must not drop a live connection
+  const closers = {
+    'edit-backdrop': closeEditModal,
+    'view-backdrop': closeViewModal,
+    'new-vault-backdrop': closeNewVaultModal,
+    'team-backdrop': closeTeamModal,
+    'audit-backdrop': closeAuditModal,
+    'env-backdrop': closeEnvModal,
+    'backup-backdrop': closeBackupModal,
+    'sync-backdrop': closeSyncModal,
+    'identity-backdrop': closeIdentityModal,
+  };
+  for (const [id, close] of Object.entries(closers)) {
+    const backdrop = document.getElementById(id);
+    backdrop?.addEventListener('click', async e => { if (e.target === backdrop) await close(); });
   }
-  applyTheme(theme);
 }
 
-function applyTheme(theme) {
-  const normalized = theme === 'light' ? 'light' : 'dark';
-  const prevTheme = S.theme;
-  S.theme = normalized;
-  document.documentElement.dataset.theme = normalized;
-  localStorage.setItem('sinduk.theme', normalized);
-  updateThemeToggleButton(prevTheme !== normalized);
-}
-
-function toggleTheme() {
-  applyTheme(S.theme === 'dark' ? 'light' : 'dark');
-}
-
-function updateThemeToggleButton(animateIcon = false) {
-  const btn = document.getElementById('theme-toggle-btn');
-  if (!btn) return;
-  if (S.theme === 'dark') {
-    btn.setAttribute('aria-label', 'Switch to light theme');
-    btn.title = 'Switch to light theme';
-  } else {
-    btn.setAttribute('aria-label', 'Switch to dark theme');
-    btn.title = 'Switch to dark theme';
-  }
+function bindDropZone(zoneId, inputId, onFile) {
+  const zone = document.getElementById(zoneId);
+  if (!zone) return;
+  zone.addEventListener('click', () => document.getElementById(inputId).click());
+  zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('drag-over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
+  zone.addEventListener('drop', e => {
+    e.preventDefault();
+    zone.classList.remove('drag-over');
+    if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]);
+  });
 }
 
 // Mobile menu drawer
@@ -111,14 +110,20 @@ function closeMobileSidebar() {
   if (sidebar) sidebar.classList.remove('mobile-open');
 }
 
-function handleGlobalKeydown(e) {
-  // Esc closes any open modal
+async function handleGlobalKeydown(e) {
+  if (document.getElementById('app').classList.contains('hidden')) return; // signed out
+  // An open dialog handles its own keys
+  if (document.querySelector('dialog[open]')) return;
+  // Esc closes the open modal
   if (e.key === 'Escape') {
-    if (!document.getElementById('view-backdrop').classList.contains('hidden')) { closeViewModal(); return; }
-    if (!document.getElementById('edit-backdrop').classList.contains('hidden')) { closeEditModal(); return; }
-    if (!document.getElementById('ssh-backdrop').classList.contains('hidden')) { closeSSHModal(); return; }
-    if (!document.getElementById('backup-backdrop').classList.contains('hidden')) { closeBackupModal(); return; }
-    if (!document.getElementById('env-backdrop').classList.contains('hidden')) { closeEnvModal(); return; }
+    const open = {
+      view: closeViewModal, edit: closeEditModal, ssh: closeSSHModal, backup: closeBackupModal, env: closeEnvModal,
+      'new-vault': closeNewVaultModal, team: closeTeamModal, sync: closeSyncModal, audit: closeAuditModal,
+      identity: closeIdentityModal,
+    };
+    for (const [name, close] of Object.entries(open)) {
+      if (!document.getElementById(`${name}-backdrop`).classList.contains('hidden')) { await close(); return; }
+    }
   }
   // Ctrl/Cmd+K = search focus
   if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
@@ -147,7 +152,7 @@ async function doSetup() {
   if (pw !== pw2) return showMsg('setup-error', 'error', 'Passwords do not match.');
   hide('setup-error');
   const res = await api('POST', '/api/setup/init', { password: pw, confirm: pw2 });
-  if (res?.success) { hide('setup-overlay'); showApp(); await loadSecrets(); }
+  if (res?.success) { hide('setup-overlay'); await enterApp(); }
   else showMsg('setup-error', 'error', res?.error || 'Setup failed.');
 }
 
@@ -165,14 +170,19 @@ async function doLogin() {
   if (!pw) return showMsg('login-error', 'error', 'Password required.');
   hide('login-error');
   const res = await api('POST', '/api/auth/login', { password: pw });
-  if (res?.success) { hide('login-overlay'); showApp(); await loadSecrets(); }
+  if (res?.success) { document.getElementById('login-pw').value = ''; hide('login-overlay'); await enterApp(); }
   else showMsg('login-error', 'error', res?.error || 'Invalid password.');
 }
 
 async function doLogout() {
   await api('POST', '/api/auth/logout');
-  hide('app'); showLogin();
-  document.getElementById('login-pw').value = '';
+  location.reload(); // drop decrypted values and labels from memory and the page
+}
+
+async function enterApp() {
+  showApp();
+  await loadVaults();
+  await loadSecrets();
 }
 
 function showApp() {
@@ -197,9 +207,9 @@ function renderVaultFolders() {
   if (!grid) return;
 
   const personalCard = `
-    <div class="vault-folder-card" onclick="openVaultFolder('')">
+    <div class="vault-folder-card" data-click="openVaultFolder('')">
       <div class="vault-folder-top">
-        <span class="vault-folder-icon">🔒</span>
+        <span class="vault-folder-icon">${icon('lock')}</span>
         <span class="badge badge-vault">personal</span>
       </div>
       <div class="vault-folder-name">Personal Store</div>
@@ -207,20 +217,72 @@ function renderVaultFolders() {
     </div>`;
 
   const vaultCards = S.vaults.map(v => `
-    <div class="vault-folder-card" onclick="openVaultFolder('${esc(v.name)}')">
+    <div class="vault-folder-card" data-click="openVaultFolder($id)" data-id="${esc(v.name)}">
       <div class="vault-folder-top">
-        <span class="vault-folder-icon">📁</span>
+        <span class="vault-folder-icon">${icon('folder')}</span>
         <span class="badge badge-vault">${esc(v.role)}</span>
       </div>
       <div class="vault-folder-name">${esc(v.name)}</div>
       <div class="vault-folder-meta">${v.secret_count ?? 0} secret${v.secret_count === 1 ? '' : 's'}${v.description ? ' · ' + esc(v.description) : ''}</div>
+      <button type="button" class="card-action-btn vault-remove-btn" title="Remove from this computer" aria-label="Remove ${esc(v.name)} from this computer" data-click="removeVault($id)" data-id="${esc(v.name)}">${icon('trash-2')}</button>
     </div>`).join('');
 
-  grid.innerHTML = personalCard + vaultCards;
+  const newCard = `
+    <button type="button" class="vault-folder-card vault-new-card" data-click="openNewVaultModal()">
+      ${icon('plus')} <span>New vault</span>
+    </button>`;
+
+  grid.innerHTML = personalCard + vaultCards + newCard;
   updateExplorerVisibility();
 }
 
+/**
+ * Steps to share secrets with a team, shown on the home screen until they are done or hidden.
+ * Someone who only uses the personal store can hide it.
+ */
+async function renderSetupGuide() {
+  const box = document.getElementById('setup-guide');
+  if (S.view !== 'folders' || localStorage.getItem('sinduk.guide') === 'hidden') return box.classList.add('hidden');
+  const run = S.guideRun = (S.guideRun || 0) + 1;
+  const [identity, sync] = await Promise.all([api('GET', '/api/identity'), api('GET', '/api/sync/config')]);
+  // A newer call, or leaving the home screen, makes this answer out of date
+  if (!identity || !sync || run !== S.guideRun || S.view !== 'folders') return;
+  const vault = S.vaults.find(v => v.sync_status?.last_push_at || v.sync_status?.last_pull_at) || S.vaults[0];
+  const steps = [
+    { done: Boolean(identity.sinduk_id), title: 'Create your identity', text: 'It signs your changes and lets others share with you.', label: 'Create', run: 'openIdentityModal()' },
+    { done: S.vaults.length > 0, title: 'Create a team vault', text: 'Or get one a teammate added you to.', label: 'New vault', run: 'openNewVaultModal()' },
+    { done: sync.has_token && Boolean(sync.server_url), title: 'Connect a sync server', text: 'Your relay admin gives you the address and token.', label: 'Connect', run: 'openSyncModal()' },
+    { done: Boolean(vault?.sync_status?.last_push_at || vault?.sync_status?.last_pull_at), title: 'Sync the vault', text: 'Secrets are encrypted before they leave this computer.', label: 'Sync now', run: 'syncFromGuide($id)' },
+  ];
+  const next = steps.findIndex(s => !s.done);
+  if (next === -1) return box.classList.add('hidden');
+  box.innerHTML = `
+    <div class="setup-guide-head">
+      <h2>Share secrets with your team</h2>
+      <button type="button" class="btn btn-ghost btn-xs" data-click="hideSetupGuide()">Hide</button>
+    </div>
+    <ol>${steps.map((s, i) => `
+      <li class="${s.done ? 'done' : ''}">
+        <span class="setup-mark">${s.done ? icon('check') : i + 1}</span>
+        <div><strong>${s.title}</strong><p>${s.text}</p></div>
+        ${i === next ? `<button type="button" class="btn btn-primary btn-sm" data-click="${s.run}" data-id="${esc(vault?.name || '')}">${s.label}</button>` : ''}
+      </li>`).join('')}
+    </ol>`;
+  box.classList.remove('hidden');
+}
+
+function hideSetupGuide() {
+  localStorage.setItem('sinduk.guide', 'hidden');
+  document.getElementById('setup-guide').classList.add('hidden');
+}
+
+async function syncFromGuide(vaultName) {
+  await openVaultFolder(vaultName);
+  await triggerVaultSync();
+}
+
 function updateExplorerVisibility() {
+  renderSetupGuide().catch(console.error); // optional extra; never blocks the page
   const folderGrid = document.getElementById('vaults-folder-grid');
   const secretsGrid = document.getElementById('secrets-grid');
   const sep = document.getElementById('breadcrumb-sep');
@@ -239,7 +301,7 @@ function updateExplorerVisibility() {
     secretsGrid?.classList.remove('hidden');
     sep?.classList.remove('hidden');
     if (cur) {
-      cur.textContent = S.currentVault ? `📁 ${S.currentVault}` : '🔒 Personal Store';
+      cur.textContent = S.currentVault ? `${S.currentVault}` : 'Personal Store';
       cur.classList.remove('hidden');
     }
     actions?.classList.remove('hidden');
@@ -269,8 +331,8 @@ function setViewMode(mode) {
 function renderVaultSelect() {
   const sel = document.getElementById('vault-select');
   if (!sel) return;
-  sel.innerHTML = '<option value="">🔒 Personal Store</option>' +
-    S.vaults.map(v => `<option value="${esc(v.name)}" ${S.currentVault === v.name ? 'selected' : ''}>🗄️ ${esc(v.name)} (${esc(v.role)})</option>`).join('');
+  sel.innerHTML = '<option value="">Personal Store</option>' +
+    S.vaults.map(v => `<option value="${esc(v.name)}" ${S.currentVault === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.role)})</option>`).join('');
 
   const badgeRow = document.getElementById('vault-badge-row');
   const roleBadge = document.getElementById('vault-role-badge');
@@ -318,6 +380,12 @@ async function loadSecrets() {
   populateSSHDropdowns();
 }
 
+const TYPE_ICONS = new Map([['password', 'key-round'], ['token', 'key'], ['ssh', 'server']]);
+
+function typeIconFor(type) {
+  return icon(TYPE_ICONS.get(type) || 'lock');
+}
+
 function renderGrid() {
   const grid = document.getElementById('secrets-grid');
 
@@ -336,7 +404,7 @@ function renderGrid() {
   });
 
   if (!visible.length) {
-    grid.innerHTML = `<div class="empty-state"><div class="es-icon">🔍</div><h3>${S.query ? 'No results found' : 'No secrets yet'}</h3><p>${S.query ? 'Try a different search.' : 'Click "+ Add Secret" to get started.'}</p></div>`;
+    grid.innerHTML = `<div class="empty-state"><div class="es-icon">${icon('search')}</div><h3>${S.query ? 'No results found' : 'No secrets yet'}</h3><p>${S.query ? 'Try a different search.' : 'Click "+ Add Secret" to get started.'}</p></div>`;
     return;
   }
 
@@ -356,19 +424,19 @@ function renderGrid() {
           </thead>
           <tbody>
             ${visible.map(s => {
-              const typeIcon = { password: '🔑', token: '🪙', ssh: '🖥️' }[s.type] || '🔐';
+              const typeIcon = typeIconFor(s.type);
               return `
-                <tr class="secrets-table-row" onclick="openViewModal('${esc(s.id)}')">
+                <tr class="secrets-table-row" data-click="openViewModal($id)" data-id="${esc(s.id)}">
                   <td class="secrets-table-name">${esc(s.label)}</td>
                   <td><span class="badge badge-${esc(s.type)}">${typeIcon} ${esc(s.type)}</span></td>
                   <td class="secrets-table-date">${esc(s.update_date || '—')}</td>
                   <td class="secrets-table-date">${esc(s.creation_date || '—')}</td>
-                  <td class="secrets-table-actions" onclick="event.stopPropagation()">
-                    <button type="button" class="card-action-btn" title="View" onclick="openViewModal('${esc(s.id)}')">👁️</button>
-                    <button type="button" class="card-action-btn" title="Copy" onclick="quickCopy('${esc(s.id)}')">📋</button>
-                    <button type="button" class="card-action-btn" title="Edit" onclick="quickEdit('${esc(s.id)}')">✏️</button>
-                    <button type="button" class="card-action-btn" title="Delete" onclick="quickDelete('${esc(s.id)}')">🗑️</button>
-                    ${s.type === 'ssh' ? `<button type="button" class="card-action-btn" title="Connect SSH" onclick="quickSSH('${esc(s.id)}')">⌨️</button>` : ''}
+                  <td class="secrets-table-actions" data-click="">
+                    <button type="button" class="card-action-btn" title="View" data-click="openViewModal($id)" data-id="${esc(s.id)}">${icon('eye')}</button>
+                    <button type="button" class="card-action-btn" title="Copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">${icon('copy')}</button>
+                    <button type="button" class="card-action-btn" title="Edit" data-click="quickEdit($id)" data-id="${esc(s.id)}">${icon('pencil')}</button>
+                    <button type="button" class="card-action-btn" title="Delete" data-click="quickDelete($id)" data-id="${esc(s.id)}">${icon('trash-2')}</button>
+                    ${s.type === 'ssh' ? `<button type="button" class="card-action-btn" title="Connect SSH" data-click="quickSSH($id)" data-id="${esc(s.id)}">${icon('terminal')}</button>` : ''}
                   </td>
                 </tr>`;
             }).join('')}
@@ -379,17 +447,17 @@ function renderGrid() {
   }
 
   grid.innerHTML = visible.map(s => {
-    const typeIcon = { password: '🔑', token: '🪙', ssh: '🖥️' }[s.type] || '🔐';
+    const typeIcon = typeIconFor(s.type);
     return `
-    <div class="secret-card" onclick="openViewModal('${s.id}')">
+    <div class="secret-card" data-click="openViewModal($id)" data-id="${esc(s.id)}">
       <div class="secret-card-top">
         <div class="secret-card-label">${esc(s.label)}</div>
-        <span class="badge badge-${s.type}">${typeIcon} ${s.type}</span>
+        <span class="badge badge-${esc(s.type)}">${typeIcon} ${esc(s.type)}</span>
       </div>
-      <div class="secret-card-meta">Updated ${s.update_date}</div>
-      <div class="secret-card-actions" onclick="event.stopPropagation()">
-        <button class="card-action-btn" title="Quick copy" onclick="quickCopy('${s.id}')">📋</button>
-        ${s.type === 'ssh' ? `<button class="card-action-btn" title="Connect SSH" onclick="quickSSH('${s.id}')">⌨️</button>` : ''}
+      <div class="secret-card-meta">Updated ${esc(s.update_date)}</div>
+      <div class="secret-card-actions" data-click="">
+        <button class="card-action-btn" title="Quick copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">${icon('copy')}</button>
+        ${s.type === 'ssh' ? `<button class="card-action-btn" title="Connect SSH" data-click="quickSSH($id)" data-id="${esc(s.id)}">${icon('terminal')}</button>` : ''}
       </div>
     </div>
   `;
@@ -407,19 +475,29 @@ function doSearch(q) { S.query = q.toLowerCase(); renderGrid(); }
 
 async function quickEdit(id) {
   await openViewModal(id);
-  if (typeof openEditFromView === 'function') {
-    openEditFromView();
-  }
+  await openEditFromView();
+}
+
+function confirmDeleteSecret(label) {
+  return UI.confirm({
+    title: `Delete “${label}”?`,
+    message: S.currentVault
+      ? 'It is removed for everyone in this vault at their next sync.'
+      : 'This cannot be undone.',
+    confirmLabel: 'Delete',
+    danger: true,
+  });
 }
 
 async function quickDelete(id) {
   const s = S.secrets.find(x => x.id === id);
   const label = s?.label || id;
-  if (!confirm(`Delete "${label}"? This cannot be undone.`)) return;
+  if (!(await confirmDeleteSecret(label))) return;
   const endpoint = S.currentVault
-    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${id}`
-    : `/api/secrets/${id}`;
-  await api('DELETE', endpoint);
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(id)}`
+    : `/api/secrets/${encodeURIComponent(id)}`;
+  const res = await api('DELETE', endpoint);
+  if (!res?.success) return UI.notify('Not deleted', res?.error || 'The secret could not be deleted.');
   showToast('Secret deleted');
   await loadSecrets();
 }
@@ -427,8 +505,8 @@ async function quickDelete(id) {
 // Quick copy from card (no modal needed)
 async function quickCopy(id) {
   const endpoint = S.currentVault
-    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${id}/reveal`
-    : `/api/secrets/${id}/reveal`;
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(id)}/reveal`
+    : `/api/secrets/${encodeURIComponent(id)}/reveal`;
   const res = await api('GET', endpoint);
   if (!res?.secret) return;
   const s = S.secrets.find(x => x.id === id);
@@ -453,9 +531,9 @@ async function quickCopy(id) {
 
   try {
     await navigator.clipboard.writeText(text);
-    showToast('📋 Copied to clipboard!');
+    showToast('Copied to clipboard!');
   } catch {
-    showToast('❌ Clipboard denied', 'error');
+    showToast('Clipboard denied', 'error');
   }
 }
 
@@ -463,7 +541,7 @@ async function quickCopy(id) {
 function quickSSH(id) {
   openSSHModal();
   // Switch to stored tab and pre-select
-  const storedBtn = document.querySelector('[onclick*="stored"]');
+  const storedBtn = document.querySelector('[data-click*="stored"]');
   if (storedBtn) switchTab('ssh', 'stored', storedBtn);
   const sel = document.getElementById('ssh-stored-select');
   if (sel) sel.value = id;
@@ -493,9 +571,9 @@ function handleGeneratePassword() {
     input.value = pwd;
     input.type = 'text';
     const toggleBtn = input.parentElement?.querySelector('.pw-toggle');
-    if (toggleBtn) toggleBtn.textContent = '🙈';
+    if (toggleBtn) toggleBtn.innerHTML = icon('eye-off');
     updateStrength(pwd);
-    showToast('🎲 Strong password generated!');
+    showToast('Strong password generated!');
   }
 }
 
@@ -510,6 +588,7 @@ function openAddModal() {
   document.getElementById('edit-type').value = 'password';
   document.getElementById('edit-type').disabled = false;
   document.querySelectorAll('.type-btn').forEach(btn => {
+    btn.disabled = false;
     btn.classList.toggle('active', btn.dataset.type === 'password');
   });
   clearStrengthMeter();
@@ -519,9 +598,12 @@ function openAddModal() {
   document.getElementById('edit-label').focus();
 }
 
-function openEditFromView() {
+async function openEditFromView() {
   const s = S.secrets.find(x => x.id === S.currentId);
   if (!s) return;
+  // Without the stored value the form would be blank, and saving would drop e.g. the username
+  const stored = await fetchSecret();
+  if (stored === null) return showMsg('view-msg', 'error', 'Could not load this secret to edit it.');
   closeViewModal();
   S.editingId = s.id;
   document.getElementById('edit-title').textContent = 'Edit Secret';
@@ -533,7 +615,8 @@ function openEditFromView() {
     btn.classList.toggle('active', btn.dataset.type === s.type);
   });
   hide('edit-error');
-  renderSecretTypeForm(s.type, S.currentSecret?.secret || '');
+  document.querySelectorAll('.type-btn').forEach(btn => { btn.disabled = true; });
+  renderSecretTypeForm(s.type, stored);
   show('edit-backdrop');
 }
 
@@ -544,7 +627,10 @@ function selectType(type, btn) {
   renderSecretTypeForm(type);
 }
 
-function closeEditModal() { hide('edit-backdrop'); }
+function closeEditModal() {
+  hide('edit-backdrop');
+  document.getElementById('edit-fields-container').replaceChildren(); // don't leave values in the page
+}
 
 function parsePasswordSecret(existingValue) {
   if (!existingValue) return { user: '', pass: '', domain: '' };
@@ -667,26 +753,26 @@ function renderPasswordTypeForm(container, existingValue) {
       <div class="field">
         <label for="edit-domain">Domain / Login URL <span class="optional-tag">optional — e.g. github.com or aws.amazon.com</span></label>
         <div class="input-with-icon-wrap">
-          <span class="field-leading-icon">🌐</span>
+          <span class="field-leading-icon">${icon('globe')}</span>
           <input type="text" id="edit-domain" placeholder="e.g. github.com or https://aws.amazon.com" value="${esc(domain)}" autocomplete="off" />
         </div>
       </div>
       <div class="field">
         <label for="edit-username">Username / Email / Account</label>
         <div class="input-with-icon-wrap">
-          <span class="field-leading-icon">👤</span>
+          <span class="field-leading-icon">${icon('user')}</span>
           <input type="text" id="edit-username" placeholder="username or email" value="${esc(user)}" autocomplete="off" />
         </div>
       </div>
       <div class="field">
         <div class="field-label-row">
           <label for="edit-password">Password <span class="required-tag">*</span></label>
-          <button type="button" class="btn btn-ghost btn-xs btn-gen-pw" onclick="handleGeneratePassword()" title="Generate strong random password">🎲 Generate Strong</button>
+          <button type="button" class="btn btn-ghost btn-xs btn-gen-pw" data-click="handleGeneratePassword()" title="Generate strong random password">${icon('wand-sparkles')} Generate Strong</button>
         </div>
         <div class="pw-input-wrap">
           <input type="password" id="edit-password" placeholder="password" value="${esc(pass)}"
-            oninput="updateStrength(this.value)" autocomplete="new-password" />
-          <button type="button" class="pw-toggle" onclick="togglePwVisibility('edit-password', this)">👁</button>
+            data-input="updateStrength(this.value)" autocomplete="new-password" />
+          <button type="button" class="pw-toggle" data-click="togglePwVisibility('edit-password', this)">${icon('eye')}</button>
         </div>
         <div id="strength-bar-wrap" class="strength-wrap">
           <div id="strength-bar" class="strength-bar"></div>
@@ -703,7 +789,7 @@ function renderTokenTypeForm(container, existingValue) {
       <div class="field">
         <label for="edit-token-id">Key ID / Client ID <span class="optional-tag">optional — for OAuth, API key pairs</span></label>
         <div class="input-with-icon-wrap">
-          <span class="field-leading-icon">🏷️</span>
+          <span class="field-leading-icon">${icon('tag')}</span>
           <input type="text" id="edit-token-id" placeholder="e.g. client_id, key_id, access_key..." value="${esc(tokenId)}" autocomplete="off" />
         </div>
       </div>
@@ -711,8 +797,8 @@ function renderTokenTypeForm(container, existingValue) {
         <label for="edit-token">Token / API Key / Secret Text <span class="required-tag">*</span></label>
         <div class="pw-input-wrap">
           <textarea id="edit-token" rows="4" placeholder="Paste your token, API key, JWT, or private secret here"
-            oninput="updateStrength(this.value)">${esc(token)}</textarea>
-          <button type="button" class="pw-toggle textarea-toggle" onclick="toggleTokenVisibility()">👁</button>
+            data-input="updateStrength(this.value)">${esc(token)}</textarea>
+          <button type="button" class="pw-toggle textarea-toggle" data-click="toggleTokenVisibility()">${icon('eye')}</button>
         </div>
         <div id="strength-bar-wrap" class="strength-wrap">
           <div id="strength-bar" class="strength-bar"></div>
@@ -752,12 +838,12 @@ function renderSSHTypeForm(container, existingValue) {
         <label for="ssh-edit-password">Password <span class="optional-tag">optional — for password auth</span></label>
         <div class="pw-input-wrap">
           <input type="password" id="ssh-edit-password" placeholder="SSH password (leave blank for key auth)" value="${esc(password)}" autocomplete="new-password" />
-          <button type="button" class="pw-toggle" onclick="togglePwVisibility('ssh-edit-password', this)">👁</button>
+          <button type="button" class="pw-toggle" data-click="togglePwVisibility('ssh-edit-password', this)">${icon('eye')}</button>
         </div>
       </div>
       <div class="ssh-edit-preview" id="ssh-preview">
         <span class="preview-label">Preview Command:</span>
-        <code id="ssh-preview-cmd">ssh ${user ? user + '@' : ''}${host || '<host>'}${port && port !== '22' ? ' -p ' + port : ''}${keyPath ? ' -i ' + keyPath : ''}</code>
+        <code id="ssh-preview-cmd">${esc(buildSSHCommandString({ user, host, port, keyPath, opts }))}</code>
       </div>
     `;
   bindSSHPreviewListeners();
@@ -805,8 +891,8 @@ function onEditTypeChange() {
 function togglePwVisibility(inputId, btn) {
   const input = document.getElementById(inputId);
   if (!input) return;
-  if (input.type === 'password') { input.type = 'text'; if (btn) btn.textContent = '🙈'; }
-  else { input.type = 'password'; if (btn) btn.textContent = '👁'; }
+  if (input.type === 'password') { input.type = 'text'; if (btn) btn.innerHTML = icon('eye-off'); }
+  else { input.type = 'password'; if (btn) btn.innerHTML = icon('eye'); }
 }
 
 function toggleTokenVisibility() {
@@ -815,10 +901,10 @@ function toggleTokenVisibility() {
   const btn = ta.parentElement.querySelector('.pw-toggle');
   if (ta.classList.contains('token-hidden')) {
     ta.classList.remove('token-hidden');
-    if (btn) btn.textContent = '🙈';
+    if (btn) btn.innerHTML = icon('eye-off');
   } else {
     ta.classList.add('token-hidden');
-    if (btn) btn.textContent = '👁';
+    if (btn) btn.innerHTML = icon('eye');
   }
 }
 
@@ -903,17 +989,17 @@ async function saveSecret() {
   let res;
   if (S.currentVault) {
     if (S.editingId) {
-      res = await api('PUT', `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${S.editingId}`, { secret });
+      res = await api('PUT', `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(S.editingId)}`, { secret });
     } else {
       res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets`, { label, type, secret });
     }
   } else if (S.editingId) {
-    res = await api('PUT', `/api/secrets/${S.editingId}`, { secret });
+    res = await api('PUT', `/api/secrets/${encodeURIComponent(S.editingId)}`, { secret });
   } else {
     res = await api('POST', '/api/secrets', { label, type, secret });
   }
 
-  if (res?.success) { closeEditModal(); await loadSecrets(); showToast('✅ Secret saved!'); }
+  if (res?.success) { closeEditModal(); await loadSecrets(); showToast('Secret saved!'); }
   else showMsg('edit-error', 'error', res?.error || 'Save failed.');
 }
 
@@ -928,7 +1014,7 @@ async function openViewModal(id) {
 
   document.getElementById('view-title-text').textContent = s.label;
   document.getElementById('view-label-val').textContent = s.label;
-  document.getElementById('view-type-val').innerHTML = `<span class="badge badge-${s.type}">${s.type}</span>`;
+  document.getElementById('view-type-val').innerHTML = `<span class="badge badge-${esc(s.type)}">${esc(s.type)}</span>`;
   document.getElementById('view-created-val').textContent = new Date(s.creation_time * 1000).toLocaleString();
   document.getElementById('view-updated-val').textContent = new Date(s.update_time * 1000).toLocaleString();
 
@@ -961,7 +1047,7 @@ function setRevealMasked() {
   const el = document.getElementById('reveal-text');
   el.textContent = '••••••••••••••••';
   el.classList.add('masked');
-  document.getElementById('reveal-toggle-btn').textContent = '👁 Show';
+  document.getElementById('reveal-toggle-btn').innerHTML = `${icon('eye')} Show`;
   clearTimeout(S.revealTimer);
 }
 
@@ -970,21 +1056,21 @@ function formatPasswordDisplay(text, { domainBtn, userBtn } = {}) {
   let html = '';
 
   if (domain) {
-    const cleanUrl = domain.startsWith('http') ? domain : `https://${domain}`;
-    html += `<div class="reveal-structured-row"><span class="reveal-field-label">🌐 Domain:</span><a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer" class="reveal-domain-link">${esc(domain)} ↗</a></div>`;
+    const cleanUrl = /^https?:\/\//i.test(domain) ? domain : `https://${domain}`;
+    html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('globe')} Domain:</span><a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer" class="reveal-domain-link">${esc(domain)} ↗</a></div>`;
   }
   if (domainBtn) {
     domainBtn.style.display = domain ? 'inline-flex' : 'none';
   }
 
   if (user) {
-    html += `<div class="reveal-structured-row"><span class="reveal-field-label">👤 User:</span><span>${esc(user)}</span></div>`;
+    html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('user')} User:</span><span>${esc(user)}</span></div>`;
   }
   if (userBtn) {
     userBtn.style.display = user ? 'inline-flex' : 'none';
   }
 
-  html += `<div class="reveal-structured-row"><span class="reveal-field-label">🔑 Pass:</span><span class="reveal-pw-val">${esc(pass)}</span></div>`;
+  html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('key-round')} Pass:</span><span class="reveal-pw-val">${esc(pass)}</span></div>`;
   return html;
 }
 
@@ -997,8 +1083,8 @@ function formatTokenDisplay(text, buttons = {}) {
     return `<pre class="reveal-token-pre"><code>${esc(token)}</code></pre>`;
   }
   return `
-    <div class="reveal-structured-row"><span class="reveal-field-label">🏷️ Key ID:</span><span>${esc(tokenId)}</span></div>
-    <div class="reveal-structured-row"><span class="reveal-field-label">🪙 Secret:</span><span class="reveal-pw-val">${esc(token)}</span></div>
+    <div class="reveal-structured-row"><span class="reveal-field-label">${icon('tag')} Key ID:</span><span>${esc(tokenId)}</span></div>
+    <div class="reveal-structured-row"><span class="reveal-field-label">${icon('key')} Secret:</span><span class="reveal-pw-val">${esc(token)}</span></div>
   `;
 }
 
@@ -1023,7 +1109,7 @@ function setRevealVisible(text, type) {
   }
 
   el.classList.remove('masked');
-  document.getElementById('reveal-toggle-btn').textContent = '🙈 Hide';
+  document.getElementById('reveal-toggle-btn').innerHTML = `${icon('eye-off')} Hide`;
   clearTimeout(S.revealTimer);
   S.revealTimer = setTimeout(setRevealMasked, 30000);
 }
@@ -1042,10 +1128,10 @@ function formatSSHDisplay(raw) {
   const userHost = user ? `${user}@${host}` : host;
   const serverDisplay = port && String(port) !== '22' ? `${userHost}:${port}` : userHost;
 
-  let html = `<div class="reveal-structured-row"><span class="reveal-field-label">🖥️ Server:</span><span>${esc(serverDisplay)}</span></div>`;
-  if (keyPath) html += `<div class="reveal-structured-row"><span class="reveal-field-label">🔑 Key:</span><span>${esc(keyPath)}</span></div>`;
-  if (opts) html += `<div class="reveal-structured-row"><span class="reveal-field-label">⚙️ Opts:</span><span>${esc(opts)}</span></div>`;
-  if (password) html += `<div class="reveal-structured-row"><span class="reveal-field-label">🔒 Pass:</span><span>${esc(password)}</span></div>`;
+  let html = `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('server')} Server:</span><span>${esc(serverDisplay)}</span></div>`;
+  if (keyPath) html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('key-round')} Key:</span><span>${esc(keyPath)}</span></div>`;
+  if (opts) html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('settings')} Opts:</span><span>${esc(opts)}</span></div>`;
+  if (password) html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('lock')} Pass:</span><span>${esc(password)}</span></div>`;
   html += `<div class="reveal-cmd-box"><code>${esc(connCmd)}</code></div>`;
   return html;
 }
@@ -1053,8 +1139,8 @@ function formatSSHDisplay(raw) {
 async function fetchSecret() {
   if (S.currentSecret) return S.currentSecret.secret;
   const endpoint = S.currentVault
-    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${S.currentId}/reveal`
-    : `/api/secrets/${S.currentId}/reveal`;
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(S.currentId)}/reveal`
+    : `/api/secrets/${encodeURIComponent(S.currentId)}/reveal`;
   const res = await api('GET', endpoint);
   if (res?.secret !== undefined) {
     S.currentSecret = res;
@@ -1091,7 +1177,7 @@ async function copySecret() {
 
   try {
     await navigator.clipboard.writeText(copyText);
-    showMsg('view-msg', 'success', '📋 Copied to clipboard!');
+    showMsg('view-msg', 'success', 'Copied to clipboard!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch {
     showMsg('view-msg', 'error', 'Clipboard access denied.');
@@ -1104,7 +1190,7 @@ async function copyFullSecret() {
   if (text === null) return showMsg('view-msg', 'error', 'Failed to retrieve secret.');
   try {
     await navigator.clipboard.writeText(text);
-    showMsg('view-msg', 'success', '📋 Full secret copied!');
+    showMsg('view-msg', 'success', 'Full secret copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch {
     showMsg('view-msg', 'error', 'Clipboard access denied.');
@@ -1121,7 +1207,7 @@ async function copyUsername() {
   if (!user) return;
   try {
     await navigator.clipboard.writeText(user);
-    showMsg('view-msg', 'success', '👤 Username copied!');
+    showMsg('view-msg', 'success', 'Username copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch { }
 }
@@ -1136,7 +1222,7 @@ async function copyDomain() {
   if (!domain) return;
   try {
     await navigator.clipboard.writeText(domain);
-    showMsg('view-msg', 'success', '🌐 Domain copied!');
+    showMsg('view-msg', 'success', 'Domain copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch { }
 }
@@ -1151,7 +1237,7 @@ async function copyTokenId() {
   if (!tokenId) return;
   try {
     await navigator.clipboard.writeText(tokenId);
-    showMsg('view-msg', 'success', '🏷️ Key ID copied!');
+    showMsg('view-msg', 'success', 'Key ID copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch { }
 }
@@ -1165,20 +1251,20 @@ function closeViewModal() {
 async function deleteSecret() {
   if (!S.currentId) return;
   const s = S.secrets.find(x => x.id === S.currentId);
-  if (!confirm(`Delete "${s?.label}"? This cannot be undone.`)) return;
+  if (!(await confirmDeleteSecret(s?.label || S.currentId))) return;
   const endpoint = S.currentVault
-    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${S.currentId}`
-    : `/api/secrets/${S.currentId}`;
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(S.currentId)}`
+    : `/api/secrets/${encodeURIComponent(S.currentId)}`;
   const res = await api('DELETE', endpoint);
-  if (res?.success) { closeViewModal(); await loadSecrets(); showToast('🗑️ Deleted'); }
-  else alert(res?.error || 'Delete failed.');
+  if (res?.success) { closeViewModal(); await loadSecrets(); showToast('Deleted'); }
+  else showMsg('view-msg', 'error', res?.error || 'Delete failed.');
 }
 
 function openSSHFromView() {
   closeViewModal();
   openSSHModal();
   setTimeout(() => {
-    const storedTab = document.querySelector('.tab-btn[onclick*="stored"]');
+    const storedTab = document.querySelector('.tab-btn[data-click*="stored"]');
     if (storedTab) {
       switchTab('ssh', 'stored', storedTab);
       document.getElementById('ssh-stored-select').value = S.currentId || '';
@@ -1190,9 +1276,14 @@ function openSSHFromView() {
 // SSH Terminal — improved with output polling + reconnect
 // ------------------------------------------------------------------
 function openSSHModal() { show('ssh-backdrop'); }
-function closeSSHModal() {
+async function closeSSHModal() {
   if (S.sshConnectionId) {
-    if (!confirm('You have an active SSH connection. Disconnect and close?')) return;
+    const confirmed = await UI.confirm({
+      title: 'Disconnect from the server?',
+      message: 'Closing this window ends the SSH session.',
+      confirmLabel: 'Disconnect',
+    });
+    if (!confirmed) return;
     sshDisconnect();
   }
   hide('ssh-backdrop');
@@ -1437,10 +1528,12 @@ function openEnvModal() { show('env-backdrop'); }
 function closeEnvModal() { hide('env-backdrop'); S.envFile = null; }
 
 async function onEnvFileSelected(input) {
-  S.envFile = input.files[0];
-  if (!S.envFile) return;
-  const content = await S.envFile.text();
-  previewEnvFile(content);
+  if (input.files[0]) await loadEnvFile(input.files[0]);
+}
+
+async function loadEnvFile(file) {
+  S.envFile = file;
+  previewEnvFile(await file.text());
 }
 
 function stripWrappingQuotes(value) {
@@ -1463,7 +1556,7 @@ function previewEnvFile(content) {
   preview.innerHTML = `
     <p class="env-preview-title">${lines.length} secret(s) found — select which to import:</p>
     <div class="env-select-all">
-      <label><input type="checkbox" id="env-check-all" onchange="toggleAllEnvItems(this)" checked /> Select all</label>
+      <label><input type="checkbox" id="env-check-all" data-change="toggleAllEnvItems(this)" checked /> Select all</label>
     </div>
     ${lines.map((line, i) => {
     const eqIdx = line.indexOf('=');
@@ -1474,7 +1567,7 @@ function previewEnvFile(content) {
           <label>
             <input type="checkbox" class="env-item-check" data-key="${esc(key)}" data-val="${esc(val)}" checked />
             <code class="env-key">${esc(key)}</code>
-            <span class="env-val-preview">${val.length > 30 ? val.slice(0, 30) + '…' : esc(val)}</span>
+            <span class="env-val-preview">${esc(val.length > 30 ? val.slice(0, 30) + '…' : val)}</span>
           </label>
         </div>`;
   }).join('')}
@@ -1501,7 +1594,7 @@ async function doEnvImport() {
   }
 
   const failText = errors ? `, ${errors} failed` : '';
-  showMsg('env-msg', 'success', `✅ ${imported} imported${failText}.`);
+  showMsg('env-msg', 'success', `${imported} imported${failText}.`);
   await loadSecrets();
   setTimeout(() => closeEnvModal(), 2000);
 }
@@ -1536,22 +1629,19 @@ async function doBackupExport() {
     a.download = `sinduk_backup_${new Date().toISOString().slice(0, 10)}.sinduk`;
     a.click();
     URL.revokeObjectURL(url);
-    showMsg('backup-export-msg', 'success', '✅ Backup downloaded! Store it somewhere safe.');
+    showMsg('backup-export-msg', 'success', 'Backup downloaded! Store it somewhere safe.');
   } catch (e) {
     showMsg('backup-export-msg', 'error', 'Export failed: ' + e.message);
   }
 }
 
 function onFileSelected(input) {
-  S.backupFile = input.files[0];
-  document.getElementById('upload-zone-label').textContent = `📄 ${S.backupFile.name}`;
+  if (input.files[0]) setBackupFile(input.files[0]);
 }
 
-function handleFileDrop(e) {
-  e.preventDefault();
-  document.getElementById('upload-zone').classList.remove('drag-over');
-  S.backupFile = e.dataTransfer.files[0];
-  if (S.backupFile) document.getElementById('upload-zone-label').textContent = `📄 ${S.backupFile.name}`;
+function setBackupFile(file) {
+  S.backupFile = file;
+  document.getElementById('upload-zone-label').textContent = `${file.name}`;
 }
 
 async function doBackupImport() {
@@ -1571,7 +1661,7 @@ async function doBackupImport() {
     const data = await resp.json();
     if (!resp.ok) return showMsg('backup-import-msg', 'error', data.error || 'Import failed.');
     showMsg('backup-import-msg', 'success',
-      `✅ Import done: ${data.imported} imported, ${data.skipped} skipped, ${data.errors} errors.`);
+      `Import done: ${data.imported} imported, ${data.skipped} skipped, ${data.errors} errors.`);
     await loadSecrets();
   } catch (e) {
     showMsg('backup-import-msg', 'error', 'Import failed: ' + e.message);
@@ -1608,14 +1698,52 @@ function showToast(msg, type = 'success') {
 // Vault Creation (Phase 3)
 // ------------------------------------------------------------------
 function openNewVaultModal() {
-  document.getElementById('new-vault-name').value = '';
-  document.getElementById('new-vault-desc').value = '';
-  hide('new-vault-error');
+  for (const id of ['new-vault-name', 'new-vault-desc', 'get-vault-name']) document.getElementById(id).value = '';
   show('new-vault-backdrop');
-  document.getElementById('new-vault-name').focus();
+  pickVaultTab('create', document.getElementById('vault-tab-create'));
+}
+
+function pickVaultTab(panel, btn) {
+  hide('new-vault-error');
+  switchTab('vault', panel, btn);
+  document.getElementById('new-vault-submit').textContent = panel === 'get' ? 'Get vault' : 'Create vault';
+  document.getElementById(panel === 'get' ? 'get-vault-name' : 'new-vault-name').focus();
+}
+
+function submitNewVault() {
+  return document.getElementById('vault-panel-get').classList.contains('active') ? getSharedVault() : doCreateVault();
 }
 
 function closeNewVaultModal() { hide('new-vault-backdrop'); }
+
+async function askForIdentity(why) {
+  closeNewVaultModal();
+  await openIdentityModal();
+  showMsg('identity-msg', 'info', why);
+}
+
+async function getSharedVault() {
+  const name = val('get-vault-name').toLowerCase();
+  if (!name) return showMsg('new-vault-error', 'error', 'Vault name is required.');
+  if (S.vaults.some(v => v.name === name)) return showMsg('new-vault-error', 'error', 'This vault is already on this computer.');
+  hide('new-vault-error');
+  const identity = await api('GET', '/api/identity');
+  if (!identity?.sinduk_id) return askForIdentity('Create your identity, then send the ID to a vault admin so they can add you.');
+
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(name)}/sync/pull`);
+  if (res?.reason === 'no_config') {
+    closeNewVaultModal();
+    return handleSyncFailure('Get vault', res);
+  }
+  if (res?.reason === 'not_found') {
+    return showMsg('new-vault-error', 'error', 'There is no vault with this name, or you have no access to it. Check the exact name, or ask your org admin to give you access.');
+  }
+  if (!res?.success) return showMsg('new-vault-error', 'error', res?.error || 'The server did not respond.');
+  closeNewVaultModal();
+  await loadVaults();
+  await openVaultFolder(name);
+  showToast(`Got ${name}`);
+}
 
 async function doCreateVault() {
   const name = val('new-vault-name').toLowerCase();
@@ -1624,13 +1752,14 @@ async function doCreateVault() {
   hide('new-vault-error');
 
   const res = await api('POST', '/api/vaults', { name, description });
+  if (res?.reason === 'no_identity') {
+    return askForIdentity('Create your identity first; vault changes are signed with it.');
+  }
   if (res?.success) {
     closeNewVaultModal();
     await loadVaults();
-    S.currentVault = name;
-    renderVaultSelect();
-    await loadSecrets();
-    showToast(`✅ Vault '${name}' created!`);
+    await openVaultFolder(name);
+    showToast(`Vault '${name}' created!`);
   } else {
     showMsg('new-vault-error', 'error', res?.error || 'Failed to create vault.');
   }
@@ -1641,7 +1770,7 @@ async function doCreateVault() {
 // ------------------------------------------------------------------
 async function openTeamModal() {
   if (!S.currentVault) return;
-  document.getElementById('team-modal-title').textContent = `👥 Team: ${S.currentVault}`;
+  document.getElementById('team-modal-title').textContent = `Team: ${S.currentVault}`;
   hide('add-member-form');
   hide('team-msg');
   show('team-backdrop');
@@ -1666,8 +1795,8 @@ async function loadVaultInbox() {
           <div style="font-size:.78rem;color:var(--muted);">Role: ${esc(r.role)}${r.safety_code ? ` · Safety code: <code class="inline-code">${esc(r.safety_code)}</code>` : ''}</div>
         </div>
         <div style="display:flex;gap:.4rem;">
-          <button class="btn btn-primary btn-sm" onclick="approveInboxReq('${esc(r.id)}')">Approve &amp; Sign</button>
-          <button class="btn btn-danger btn-sm" onclick="rejectInboxReq('${esc(r.id)}')">Reject</button>
+          <button class="btn btn-primary btn-sm" data-click="approveInboxReq($id)" data-id="${esc(r.id)}">Approve &amp; Sign</button>
+          <button class="btn btn-danger btn-sm" data-click="rejectInboxReq($id)" data-id="${esc(r.id)}">Reject</button>
         </div>
       </div>`).join('');
   } catch (e) {
@@ -1676,14 +1805,18 @@ async function loadVaultInbox() {
 }
 
 async function approveInboxReq(reqId) {
-  await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox/${encodeURIComponent(reqId)}/approve`);
+  hide('team-msg');
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox/${encodeURIComponent(reqId)}/approve`);
+  if (res?.error) showMsg('team-msg', 'error', res.error);
   await loadTeamDetails();
   await loadVaultInbox();
   await refreshInboxBadge();
 }
 
 async function rejectInboxReq(reqId) {
-  await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox/${encodeURIComponent(reqId)}/reject`);
+  hide('team-msg');
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox/${encodeURIComponent(reqId)}/reject`);
+  if (res?.error) showMsg('team-msg', 'error', res.error);
   await loadVaultInbox();
   await refreshInboxBadge();
 }
@@ -1717,10 +1850,9 @@ async function loadTeamDetails() {
   // Load members
   const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/members`);
   const members = res?.members || [];
+  S.members = members;
 
   const isAdmin = S.myIdentity?.role === 'admin';
-  const deleteBtn = document.getElementById('delete-vault-btn');
-  if (deleteBtn) deleteBtn.style.display = isAdmin ? 'inline-flex' : 'none';
   const addBtn = document.getElementById('add-member-toggle-btn');
   if (addBtn) addBtn.style.display = isAdmin ? 'inline-flex' : 'none';
 
@@ -1756,8 +1888,8 @@ function renderTeamMembers(members) {
     const isSelf = m.user_id === S.myIdentity?.user_id;
     const dateStr = m.added_at ? new Date(m.added_at * 1000).toLocaleDateString() : '';
     const actionsHtml = isAdmin && !isSelf
-      ? `<select class="member-role-select" onchange="doChangeMemberRole('${esc(m.user_id)}', this.value)">${_renderMemberRoleOptions(m.role)}</select>
-         <button class="btn btn-danger btn-xs" onclick="doRemoveMember('${esc(m.user_id)}')">Remove</button>`
+      ? `<select class="member-role-select" data-change="doChangeMemberRole($id, this.value)" data-id="${esc(m.user_id)}">${_renderMemberRoleOptions(m.role)}</select>
+         <button class="btn btn-danger btn-xs" data-click="doRemoveMember($id)" data-id="${esc(m.user_id)}">Remove</button>`
       : `<span class="badge badge-vault">${esc(m.role)}</span>`;
 
     return `
@@ -1775,15 +1907,15 @@ function renderTeamMembers(members) {
 }
 
 async function doAddMember() {
-  const userId = val('new-member-id');
+  const sindukId = val('new-member-id');
   const userName = val('new-member-name');
   const role = document.getElementById('new-member-role').value;
 
-  if (!userId || !userName) return showMsg('add-member-error', 'error', 'User ID and Display Name are required.');
+  if (!sindukId) return showMsg('add-member-error', 'error', 'Sinduk ID is required.');
   hide('add-member-error');
 
   const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/members`, {
-    user_id: userId,
+    sinduk_id: sindukId,
     user_name: userName,
     role: role,
   });
@@ -1791,46 +1923,74 @@ async function doAddMember() {
   if (res?.success) {
     toggleAddMemberForm();
     await loadTeamDetails();
-    showToast(`✅ Added ${userName}!`);
+    showToast(`${res.message}`);
   } else {
     showMsg('add-member-error', 'error', res?.error || 'Failed to add member.');
   }
 }
 
 async function doChangeMemberRole(userId, newRole) {
-  const res = await api('PUT', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${userId}/role`, { role: newRole });
+  const res = await api('PUT', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${encodeURIComponent(userId)}/role`, { role: newRole });
   if (res?.success) {
-    showToast(`✅ Role updated to ${newRole}`);
+    showToast(`Role updated to ${newRole}`);
     await loadTeamDetails();
   } else {
-    alert(res?.error || 'Failed to update role.');
+    showMsg('team-msg', 'error', res?.error || 'Failed to update role.');
+    await loadTeamDetails();
   }
 }
 
 async function doRemoveMember(userId) {
-  if (!confirm(`Remove member with ID "${userId}" from this vault?`)) return;
-  const res = await api('DELETE', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${userId}`);
+  const member = S.members.find(m => m.user_id === userId);
+  const confirmed = await UI.confirm({
+    title: `Remove ${member?.user_name || userId}?`,
+    message: 'The vault key is rotated, so they cannot read anything written from now on. '
+      + 'They may still have copies of secrets they already saw, so change those at their source.',
+    confirmLabel: 'Remove and rotate key',
+    danger: true,
+  });
+  if (!confirmed) return;
+  const res = await api('DELETE', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${encodeURIComponent(userId)}`);
   if (res?.success) {
-    showToast('🗑️ Member removed');
+    showToast('Member removed');
     await loadTeamDetails();
   } else {
-    alert(res?.error || 'Failed to remove member.');
+    showMsg('team-msg', 'error', res?.error || 'Failed to remove member.');
   }
 }
 
-async function doDeleteCurrentVault() {
-  if (!S.currentVault) return;
-  if (!confirm(`Are you sure you want to permanently delete vault "${S.currentVault}" and ALL its secrets? This cannot be undone.`)) return;
-  const res = await api('DELETE', `/api/vaults/${encodeURIComponent(S.currentVault)}`);
-  if (res?.success) {
-    closeTeamModal();
-    S.currentVault = '';
-    await loadVaults();
-    await loadSecrets();
-    showToast('🗑️ Vault deleted.');
-  } else {
-    alert(res?.error || 'Failed to delete vault.');
+/** Remove this computer's copy. Asks for the name when the vault has content nobody else has. */
+async function removeVault(name) {
+  const url = `/api/vaults/${encodeURIComponent(name)}`;
+  const shared = await UI.confirm({
+    title: `Remove “${name}” from this computer?`,
+    message: 'Copies on the sync server and on other members\u2019 computers are not affected.',
+    confirmLabel: 'Remove',
+    danger: true,
+  });
+  if (!shared) return;
+  let res = await api('DELETE', url);
+  if (res?.sync_state) {
+    const lost = res.sync_state === 'never'
+      ? 'This vault was never synced, so this is the only copy. All its secrets will be lost for good.'
+      : 'It has changes that were never synced. They will be lost. To keep them, cancel and sync the vault first.';
+    const confirmed = await UI.confirm({
+      title: 'Some of this exists only here', message: lost, confirmLabel: 'Remove anyway', danger: true, typeToConfirm: name,
+    });
+    if (!confirmed) return;
+    res = await api('DELETE', `${url}?lose_unsynced=1`);
   }
+  if (!res?.success) return UI.notify('Not removed', res?.error || 'The vault could not be removed.');
+  closeTeamModal();
+  S.currentVault = '';
+  S.view = 'folders';
+  await loadVaults();
+  await loadSecrets();
+  showToast(`${name} removed from this computer`);
+}
+
+function removeCurrentVault() {
+  return S.currentVault ? removeVault(S.currentVault) : undefined;
 }
 
 // ------------------------------------------------------------------
@@ -1838,7 +1998,7 @@ async function doDeleteCurrentVault() {
 // ------------------------------------------------------------------
 async function openAuditModal() {
   if (!S.currentVault) return;
-  document.getElementById('audit-modal-title').textContent = `📋 Audit Log: ${S.currentVault}`;
+  document.getElementById('audit-modal-title').textContent = `Audit Log: ${S.currentVault}`;
   show('audit-backdrop');
   await loadAuditLog();
 }
@@ -1890,12 +2050,15 @@ async function openSyncModal() {
   await loadSyncSettings();
 }
 
-function closeSyncModal() { hide('sync-backdrop'); }
+function closeSyncModal() {
+  hide('sync-backdrop');
+  return renderSetupGuide();
+}
 
 async function loadSyncSettings() {
   const ind = document.getElementById('sync-server-status-indicator');
   const banner = document.getElementById('sync-server-status-banner');
-  if (ind) ind.textContent = '⚪ Checking connection…';
+  if (ind) ind.textContent = 'Checking connection…';
 
   const res = await api('GET', '/api/sync/config');
   if (res) {
@@ -1907,13 +2070,13 @@ async function loadSyncSettings() {
 
     if (res.connected) {
       if (banner) banner.className = 'alert alert-success';
-      if (ind) ind.textContent = `🟢 Connected to sync server (${res.server_url})`;
+      if (ind) ind.textContent = `Connected to sync server (${res.server_url})`;
     } else if (res.server_url) {
       if (banner) banner.className = 'alert alert-warning';
-      if (ind) ind.textContent = `🔴 Configured but server unreachable (${res.server_url})`;
+      if (ind) ind.textContent = `Configured but server unreachable (${res.server_url})`;
     } else {
       if (banner) banner.className = 'alert alert-info';
-      if (ind) ind.textContent = '⚪ No sync server configured yet.';
+      if (ind) ind.textContent = 'No sync server configured yet.';
     }
   }
 }
@@ -1925,7 +2088,7 @@ async function saveSyncSettings() {
 
   const res = await api('POST', '/api/sync/config', { server_url, token: token || undefined });
   if (res?.success) {
-    showToast('✅ Sync server settings saved!');
+    showToast('Sync server settings saved!');
     await loadSyncSettings();
     await loadVaults();
     setTimeout(closeSyncModal, 800);
@@ -1948,51 +2111,95 @@ async function loadVaultSyncStatus() {
   const server = res.server;
 
   if (server?.error) {
-    statusEl.textContent = `⚠️ Server: ${server.error}`;
+    statusEl.textContent = `Server: ${server.error}`;
   } else if (server && server.version) {
     const pushedStr = local.last_push_at ? ` (last pushed seq ${local.last_push_version || '?'})` : '';
-    statusEl.textContent = `🟢 Relay bundle: seq ${server.version}${pushedStr}`;
+    statusEl.textContent = `Relay bundle: seq ${server.version}${pushedStr}`;
   } else if (local.last_push_at) {
     const pDate = new Date(local.last_push_at * 1000).toLocaleString();
-    statusEl.textContent = `☁️ Last pushed: ${pDate} (v${local.last_push_version || 1})`;
+    statusEl.textContent = `Last pushed: ${pDate} (v${local.last_push_version || 1})`;
   } else {
-    statusEl.textContent = '⚪ Not yet synced to server.';
+    statusEl.textContent = 'Not yet synced to server.';
   }
 }
 
-async function doVaultPush() {
-  if (!S.currentVault) return;
-  showToast(`☁️ Pushing vault '${S.currentVault}'…`);
-  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/sync/push`);
-  if (res?.success) {
-    showToast(`✅ Pushed vault '${S.currentVault}' (v${res.result?.version || 'latest'}) to server!`);
-    await loadVaultSyncStatus();
-  } else {
-    showToast(`❌ Push failed: ${res?.error || 'Server error'}`, 'error');
+/** Report a failed push, pull or sync; without a server, open the settings instead. */
+async function handleSyncFailure(what, res) {
+  if (res?.reason === 'no_config') {
+    await openSyncModal();
+    showMsg('sync-settings-msg', 'info', 'Add your sync server and access token to sync this vault.');
+    return;
   }
+  await UI.notify(`${what} failed`, res?.error || 'The server did not respond.');
 }
 
-async function doVaultPull() {
+async function runVaultSync(what, action, describe) {
   if (!S.currentVault) return;
-  showToast(`☁️ Pulling vault '${S.currentVault}'…`);
-  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/sync/pull`);
-  if (res?.success) {
-    if (res.result?.up_to_date) {
-      showToast(`✅ Vault '${S.currentVault}' is already up-to-date.`);
-    } else {
-      showToast(`✅ Pulled vault '${S.currentVault}' (seq ${res.result?.version ?? '?'}, ${res.result?.records ?? 0} records)!`);
-      await loadSecrets();
-    }
-    await loadVaultSyncStatus();
-  } else {
-    showToast(`❌ Pull failed: ${res?.error || 'Server error'}`, 'error');
-  }
+  const vault = S.currentVault;
+  showToast(`${what} ${vault}…`);
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(vault)}/sync${action}`);
+  if (!res?.success) return handleSyncFailure(what, res);
+  showToast(describe(res.result || {}));
+  await loadVaults();
+  await loadSecrets();
+  await loadVaultSyncStatus();
 }
 
-async function triggerVaultSync() {
-  if (!S.currentVault) return;
-  showToast(`🔄 Syncing vault '${S.currentVault}'…`);
-  await doVaultPull();
+function doVaultPush() {
+  return runVaultSync('Push', '/push', r => (r.updated ? `Pushed (version ${r.version})` : 'Already up to date'));
+}
+
+function doVaultPull() {
+  return runVaultSync('Pull', '/pull', r => (r.up_to_date ? 'Already up to date' : `Pulled ${r.records} secrets`));
+}
+
+function triggerVaultSync() {
+  return runVaultSync('Sync', '', r => {
+    if (r.pulled && r.pushed) return 'Synced: got new changes and sent yours';
+    if (r.pulled) return 'Synced: got new changes';
+    if (r.pushed) return 'Synced: sent your changes';
+    return 'Already up to date';
+  });
+}
+
+// ------------------------------------------------------------------
+// My identity: what a vault admin needs to add this person
+// ------------------------------------------------------------------
+async function openIdentityModal() {
+  hide('identity-msg');
+  show('identity-backdrop');
+  renderIdentity(await api('GET', '/api/identity'));
+}
+
+function closeIdentityModal() {
+  hide('identity-backdrop');
+  return renderSetupGuide();
+}
+
+function renderIdentity(identity) {
+  const ready = Boolean(identity?.sinduk_id);
+  document.getElementById('identity-ready').classList.toggle('hidden', !ready);
+  document.getElementById('identity-create').classList.toggle('hidden', ready);
+  document.getElementById('identity-create-btn').classList.toggle('hidden', ready);
+  document.getElementById('identity-new-name').value = identity?.user_name || '';
+  if (!ready) return;
+  document.getElementById('identity-name').textContent = identity.user_name;
+  document.getElementById('identity-sinduk-id').value = identity.sinduk_id;
+  document.getElementById('identity-safety-code').textContent = identity.safety_code;
+}
+
+async function createIdentity() {
+  const user_name = val('identity-new-name');
+  if (!user_name) return showMsg('identity-msg', 'error', 'Enter your name.');
+  const res = await api('POST', '/api/identity', { user_name });
+  if (res?.sinduk_id) { hide('identity-msg'); renderIdentity(res); }
+  else showMsg('identity-msg', 'error', res?.error || 'Could not create your identity.');
+}
+
+async function copySindukId() {
+  const field = document.getElementById('identity-sinduk-id');
+  if (await UI.copy(field.value)) showToast('Sinduk ID copied');
+  else field.select();
 }
 
 // ------------------------------------------------------------------
@@ -2014,10 +2221,6 @@ async function api(method, url, body) {
 function val(id) { return document.getElementById(id)?.value?.trim() || ''; }
 function show(id) { document.getElementById(id)?.classList.remove('hidden'); }
 function hide(id) { document.getElementById(id)?.classList.add('hidden'); }
-function esc(s) {
-  if (s === null || s === undefined) return '';
-  const d = document.createElement('div'); d.textContent = String(s); return d.innerHTML;
-}
 
 function showMsg(id, type, text) {
   const el = document.getElementById(id);

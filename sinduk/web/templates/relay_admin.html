@@ -4,333 +4,131 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Sinduk Relay Admin Console</title>
-  <style>
-    :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --card: #162033;
-      --card-hover: #1e293b;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-dark: #0284c7;
-      --danger: #fca5a5;
-      --danger-bg: #450a0a;
-      --ok: #86efac;
-      --ok-bg: #052e16;
-      --warn: #fde047;
-      --warn-bg: #422006;
-      --border: #263349;
-      --radius: 10px;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    .layout {
-      display: grid;
-      grid-template-columns: 240px 1fr;
-      min-height: 100vh;
-    }
-    aside {
-      background: var(--surface);
-      border-right: 1px solid var(--border);
-      padding: 20px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 20px;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 0 8px;
-    }
-    .brand-icon {
-      width: 32px;
-      height: 32px;
-      border-radius: 8px;
-      background: #0c4a6e;
-      color: #7dd3fc;
-      display: grid;
-      place-items: center;
-      font-size: 16px;
-      font-weight: 700;
-    }
-    .brand-title { font-size: 15px; font-weight: 700; }
-    .brand-sub { font-size: 11px; color: var(--muted); }
-    nav { display: flex; flex-direction: column; gap: 4px; }
-    .nav-btn {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      width: 100%;
-      text-align: left;
-      padding: 9px 12px;
-      border-radius: 8px;
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    .nav-btn:hover { background: var(--card); color: var(--text); }
-    .nav-btn.active { background: #0c4a6e; color: #e0f2fe; font-weight: 600; }
-    .nav-count {
-      font-size: 11px;
-      padding: 1px 7px;
-      border-radius: 999px;
-      background: #1e293b;
-      color: #cbd5e1;
-    }
-    .main-col { display: flex; flex-direction: column; min-width: 0; }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
-      padding: 14px 24px;
-      border-bottom: 1px solid var(--border);
-      background: var(--surface);
-    }
-    .auth-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    input, select {
-      padding: 8px 11px;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-      font-size: 13px;
-      min-width: 160px;
-    }
-    input#tokenInput { min-width: 260px; }
-    input:focus, select:focus { outline: 2px solid var(--accent-dark); border-color: var(--accent); }
-    button {
-      padding: 8px 13px;
-      border-radius: 7px;
-      border: none;
-      background: var(--accent);
-      color: #082f49;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button:hover { opacity: 0.92; }
-    button.secondary { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
-    button.danger { background: var(--danger-bg); color: var(--danger); border: 1px solid #7f1d1d; }
-    button.sm { padding: 5px 10px; font-size: 12px; }
-    main { padding: 24px; display: grid; gap: 20px; max-width: 1200px; width: 100%; }
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 14px;
-    }
-    .stat-card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 14px 16px;
-    }
-    .stat-label { font-size: 12px; color: var(--muted); }
-    .stat-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
-    .banner {
-      display: none;
-      padding: 12px 16px;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      background: var(--card);
-      font-size: 13px;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    .banner.show { display: flex; }
-    .banner.ok { background: #052e16; border-color: #166534; color: #dcfce7; }
-    .banner.err { background: #450a0a; border-color: #991b1b; color: #fee2e2; }
-    .banner code {
-      background: rgba(0, 0, 0, 0.35);
-      padding: 3px 8px;
-      border-radius: 5px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      word-break: break-all;
-    }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px;
-    }
-    .panel { display: none; }
-    .panel.active { display: block; }
-    .card-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 14px;
-      flex-wrap: wrap;
-    }
-    .card-head h2 { margin: 0; font-size: 16px; }
-    .form-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    caption { text-align: left; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
-    th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
-    tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
-    .empty { color: var(--muted); text-align: center; padding: 24px 12px; }
-    .badge {
-      display: inline-block;
-      padding: 2px 9px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-    }
-    .badge.active, .badge.completed { background: var(--ok-bg); color: var(--ok); }
-    .badge.pending { background: var(--warn-bg); color: var(--warn); }
-    .badge.revoked, .badge.inactive { background: var(--danger-bg); color: var(--danger); }
-    .mono { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
-    @media (max-width: 820px) {
-      .layout { grid-template-columns: 1fr; }
-      aside { border-right: none; border-bottom: 1px solid var(--border); }
-      nav { flex-direction: row; flex-wrap: wrap; }
-      .nav-btn { width: auto; }
-    }
-  </style>
+  <link rel="stylesheet" href="/admin/assets/ui.css" />
+  <link rel="stylesheet" href="/admin/assets/relay_admin.css" />
 </head>
 <body>
   <div class="layout">
     <aside>
       <div class="brand">
-        <div class="brand-icon">🔐</div>
+        <i data-icon="vault"></i>
         <div>
           <div class="brand-title">Sinduk Relay</div>
-          <div class="brand-sub">Org Admin Console</div>
+          <div class="brand-sub">Admin console</div>
         </div>
       </div>
       <nav aria-label="Console sections">
         <button type="button" class="nav-btn active" data-tab="people">
-          <span>People</span><span id="cntPeople" class="nav-count">0</span>
+          <i data-icon="users"></i><span>People</span><span id="cntPeople" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="offboarding">
-          <span>Offboarding</span><span id="cntOffboard" class="nav-count">0</span>
+          <i data-icon="user-minus"></i><span>Offboarding</span><span id="cntOffboard" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="devices">
-          <span>Devices</span><span id="cntDevices" class="nav-count">0</span>
+          <i data-icon="laptop"></i><span>Devices</span><span id="cntDevices" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="acls">
-          <span>Vault ACLs</span><span id="cntAcls" class="nav-count">0</span>
+          <i data-icon="shield-check"></i><span>Vault access</span><span id="cntAcls" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="audit">
-          <span>Audit Log</span><span id="cntAudit" class="nav-count">0</span>
+          <i data-icon="scroll-text"></i><span>Audit log</span><span id="cntAudit" class="nav-count">0</span>
         </button>
       </nav>
     </aside>
 
     <div class="main-col">
       <header>
-        <div style="display:flex;align-items:center;gap:10px;">
-          <span id="connBadge" class="badge inactive">Disconnected</span>
-          <span id="statusText" style="font-size:12px;color:var(--muted);">Enter an org admin bearer token to connect</span>
+        <div class="conn">
+          <span id="connBadge" class="badge badge-warn">Not connected</span>
+          <span id="statusText">Enter an org admin token to connect</span>
         </div>
         <div class="auth-bar">
-          <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="Bearer token (sinduk_tok_...)" />
-          <button id="connectBtn" type="button">Connect</button>
-          <button id="refreshBtn" type="button" class="secondary">Refresh</button>
+          <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="Admin token (sinduk_tok_…)" autocomplete="off" data-enter="connect()" />
+          <button id="connectBtn" type="button" class="btn btn-primary btn-sm">Connect</button>
+          <button id="refreshBtn" type="button" class="btn btn-ghost btn-icon" title="Refresh" aria-label="Refresh"><i data-icon="refresh-cw"></i></button>
+          <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
         </div>
       </header>
 
       <main>
-        <output id="banner" class="banner">
+        <output id="banner" class="alert banner">
           <div id="bannerMsg"></div>
-          <button id="bannerClose" type="button" class="secondary sm">Dismiss</button>
+          <button id="bannerClose" type="button" class="btn btn-ghost btn-xs">Dismiss</button>
         </output>
 
         <section class="stats" aria-label="Organization summary">
-          <div class="stat-card"><div class="stat-label">Active Principals</div><div id="statPrincipals" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Pending Offboardings</div><div id="statOffboarding" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Active Devices</div><div id="statDevices" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Vault ACLs</div><div id="statAcls" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Active people and machines</div><div id="statPrincipals" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Offboarding in progress</div><div id="statOffboarding" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Active devices</div><div id="statDevices" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Vault access grants</div><div id="statAcls" class="stat-val">—</div></div>
         </section>
 
         <section id="panel-people" class="card panel active">
-          <div class="card-head"><h2>People &amp; Principals</h2></div>
-          <div class="form-row">
-            <input id="pName" aria-label="Principal name" placeholder="Name (e.g. alice)" />
-            <select id="pKind" aria-label="Principal kind"><option value="person">person</option><option value="machine">machine</option></select>
-            <select id="pRole" aria-label="Organization role"><option value="member">member</option><option value="org_admin">org_admin</option><option value="auditor">auditor</option><option value="machine">machine</option></select>
-            <button id="addPrincipalBtn" type="button">Add Principal</button>
-          </div>
+          <div class="card-head"><div><h2>People and machines</h2><p>Who can connect to this relay. This gives no access to secrets.</p></div>
+            <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Add</button></div>
           <div class="table-wrap">
             <table>
               <caption>Organization principals, roles, and relay status</caption>
-              <thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Org Role</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+              <thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Vaults</th><th scope="col">Status</th><th scope="col">ID</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="principalsBody"><tr><td colspan="6" class="empty">Connect with an org admin token to load principals.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-offboarding" class="card panel">
-          <div class="card-head"><h2>Offboarding Status</h2></div>
+          <div class="card-head"><h2>Offboarding</h2><p>Finished once every vault has a signed removal and a new key.</p></div>
           <div class="table-wrap">
             <table>
               <caption>Pending and completed principal offboardings</caption>
-              <thead><tr><th scope="col">Principal</th><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Requested</th><th scope="col">Actions</th></tr></thead>
+              <thead><tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Requested</th><th scope="col">ID</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="offboardingBody"><tr><td colspan="5" class="empty">No offboarding records.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-devices" class="card panel">
-          <div class="card-head"><h2>Devices</h2></div>
+          <div class="card-head"><h2>Devices</h2><p>Laptops and servers registered for a person.</p></div>
           <div class="form-row">
             <input id="dId" aria-label="Device ID" placeholder="Device ID (dev_...)" />
-            <input id="dPrincipal" aria-label="Device principal ID" placeholder="Principal ID" />
+            <select id="dPrincipal" aria-label="Person" data-people></select>
             <input id="dFp" aria-label="Device fingerprint" placeholder="Fingerprint" />
-            <button id="registerDeviceBtn" type="button">Register Device</button>
+            <button id="registerDeviceBtn" type="button" class="btn btn-primary btn-sm">Register</button>
           </div>
           <div class="table-wrap">
             <table>
               <caption>Registered devices and revocation state</caption>
-              <thead><tr><th scope="col">Device ID</th><th scope="col">Principal</th><th scope="col">Fingerprint</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+              <thead><tr><th scope="col">Person</th><th scope="col">Status</th><th scope="col">Device ID</th><th scope="col">Fingerprint</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="devicesBody"><tr><td colspan="5" class="empty">No registered devices.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-acls" class="card panel">
-          <div class="card-head"><h2>Vault ACLs</h2></div>
+          <div class="card-head"><h2>Vault access</h2><p>Who may sync which vault. Only vault members can decrypt it.</p></div>
           <div class="form-row">
-            <input id="aVault" aria-label="Vault ID" placeholder="Vault ID (e.g. app/prod)" />
-            <input id="aPrincipal" aria-label="ACL principal ID" placeholder="Principal ID" />
-            <select id="aPerm" aria-label="ACL permission"><option value="read">read</option><option value="write">write</option><option value="admin">admin</option></select>
-            <button id="grantAclBtn" type="button">Grant ACL</button>
+            <input id="aVault" list="knownVaults" aria-label="Vault name" placeholder="Vault name, e.g. app/prod" />
+            <select id="aPrincipal" aria-label="Person" data-people></select>
+            <select id="aPerm" aria-label="ACL permission"><option value="read">Read only</option><option value="write">Read and write</option><option value="owner">Owner (can also grant access)</option></select>
+            <button id="grantAclBtn" type="button" class="btn btn-primary btn-sm">Grant access</button>
           </div>
           <div class="table-wrap">
             <table>
               <caption>Vault access control list entries</caption>
-              <thead><tr><th scope="col">Vault</th><th scope="col">Principal</th><th scope="col">Permission</th><th scope="col">Actions</th></tr></thead>
-              <tbody id="aclBody"><tr><td colspan="4" class="empty">No vault ACL entries.</td></tr></tbody>
+              <thead><tr><th scope="col">Vault</th><th scope="col">Person</th><th scope="col">Access</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <tbody id="aclBody"><tr><td colspan="4" class="empty">No one has access to a vault yet.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-audit" class="card panel">
           <div class="card-head">
-            <h2>Server Audit Log</h2>
-            <input id="auditFilter" aria-label="Filter audit log" placeholder="Filter by action, vault, or principal..." />
+            <h2>Audit log</h2>
+            <input id="auditFilter" aria-label="Filter audit log" placeholder="Filter by action, vault or person" />
           </div>
           <div class="table-wrap">
             <table>
               <caption>Recent server audit events</caption>
-              <thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Vault</th><th scope="col">Principal</th><th scope="col">Detail</th></tr></thead>
+              <thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Vault</th><th scope="col">By</th><th scope="col">Detail</th></tr></thead>
               <tbody id="auditBody"><tr><td colspan="5" class="empty">No audit events loaded.</td></tr></tbody>
             </table>
           </div>
@@ -339,314 +137,10 @@
     </div>
   </div>
 
-  <script>
-    let adminToken = "";
-    let cachedAudit = [];
+  <datalist id="knownVaults"></datalist>
 
-    function showBanner(kind, message, codeText = "") {
-      const b = document.getElementById("banner");
-      const msg = document.getElementById("bannerMsg");
-      b.className = "banner show " + kind;
-      const nodes = [document.createTextNode(message)];
-      if (codeText) {
-        nodes.push(document.createTextNode(" "));
-        const code = document.createElement("code");
-        code.textContent = codeText;
-        nodes.push(code);
-      }
-      msg.replaceChildren(...nodes);
-    }
-
-    function textCell(value, mono = false) {
-      const td = document.createElement("td");
-      if (mono) td.className = "mono";
-      td.textContent = String(value ?? "");
-      return td;
-    }
-
-    function badgeCell(cls, label) {
-      const td = document.createElement("td");
-      const span = document.createElement("span");
-      span.className = "badge " + cls;
-      span.textContent = label;
-      td.appendChild(span);
-      return td;
-    }
-
-    function actionCell(label, cls, onClick) {
-      const td = document.createElement("td");
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = cls + " sm";
-      btn.textContent = label;
-      btn.addEventListener("click", onClick);
-      td.appendChild(btn);
-      return td;
-    }
-
-    function emptyRow(colspan, msg) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = colspan;
-      td.className = "empty";
-      td.textContent = msg;
-      tr.appendChild(td);
-      return tr;
-    }
-
-    function makeRow(cells) {
-      const tr = document.createElement("tr");
-      for (const cell of cells) tr.appendChild(cell);
-      return tr;
-    }
-
-    async function api(path, opts = {}) {
-      const headers = {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + adminToken,
-        ...opts.headers,
-      };
-      const res = await fetch(path, { ...opts, headers });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
-      return data;
-    }
-
-    function renderAudit() {
-      const q = document.getElementById("auditFilter").value.trim().toLowerCase();
-      const rows = cachedAudit.filter((x) => {
-        if (!q) return true;
-        return [x.action, x.vault_name, x.principal_id, x.token_label, x.detail]
-          .some((v) => String(v || "").toLowerCase().includes(q));
-      });
-      const body = document.getElementById("auditBody");
-      if (!rows.length) {
-        body.replaceChildren(emptyRow(5, "No matching audit entries."));
-        return;
-      }
-      body.replaceChildren(
-        ...rows.map((x) =>
-          makeRow([
-            textCell(new Date((x.timestamp || 0) * 1000).toISOString(), true),
-            textCell(x.action),
-            textCell(x.vault_name, true),
-            textCell(x.principal_id || x.token_label, true),
-            textCell(x.detail),
-          ])
-        )
-      );
-    }
-
-    async function refreshAll() {
-      if (!adminToken) return;
-      try {
-        const [p, o, d, a, au] = await Promise.all([
-          api("/api/v2/org/principals"),
-          api("/api/v2/org/offboarding"),
-          api("/api/v2/org/devices"),
-          api("/api/v2/org/acl"),
-          api("/api/v2/org/audit?limit=100"),
-        ]);
-        const principals = p.principals || [];
-        const offboarding = o.offboarding || [];
-        const devices = d.devices || [];
-        const acls = a.acl || [];
-        cachedAudit = au.audit || [];
-
-        const badge = document.getElementById("connBadge");
-        badge.className = "badge active";
-        badge.textContent = "Connected";
-        document.getElementById("statusText").textContent = "Authenticated to Relay v2";
-
-        const activePrincipals = principals.filter((x) => x.active).length;
-        const pendingOff = offboarding.filter((x) => x.status === "pending").length;
-        const activeDevices = devices.filter((x) => x.status === "active").length;
-
-        document.getElementById("statPrincipals").textContent = String(activePrincipals);
-        document.getElementById("statOffboarding").textContent = String(pendingOff);
-        document.getElementById("statDevices").textContent = String(activeDevices);
-        document.getElementById("statAcls").textContent = String(acls.length);
-
-        document.getElementById("cntPeople").textContent = String(principals.length);
-        document.getElementById("cntOffboard").textContent = String(offboarding.length);
-        document.getElementById("cntDevices").textContent = String(devices.length);
-        document.getElementById("cntAcls").textContent = String(acls.length);
-        document.getElementById("cntAudit").textContent = String(cachedAudit.length);
-
-        document.getElementById("principalsBody").replaceChildren(
-          ...(principals.length
-            ? principals.map((x) =>
-                makeRow([
-                  textCell(x.id, true),
-                  textCell(x.name),
-                  textCell(x.kind),
-                  textCell(x.org_role),
-                  badgeCell(x.active ? "active" : "inactive", x.active ? "active" : "inactive"),
-                  x.active ? actionCell("Offboard", "danger", () => offboard(x.id)) : textCell("—"),
-                ])
-              )
-            : [emptyRow(6, "No principals found.")])
-        );
-
-        document.getElementById("offboardingBody").replaceChildren(
-          ...(offboarding.length
-            ? offboarding.map((x) =>
-                makeRow([
-                  textCell(x.principal_id, true),
-                  textCell(x.name),
-                  badgeCell(
-                    x.status,
-                    (x.status === "pending" ? "offboarding pending" : x.status) +
-                      " (" + (x.vaults || []).filter((v) => v.removal_verified).length + "/" +
-                      (x.vaults || []).length + " vaults proven)"
-                  ),
-                  textCell(new Date((x.requested_at || 0) * 1000).toISOString(), true),
-                  x.status === "pending"
-                    ? actionCell("Mark Completed", "secondary", () => completeOffboard(x.principal_id))
-                    : textCell("—"),
-                ])
-              )
-            : [emptyRow(5, "No offboarding records.")])
-        );
-
-        document.getElementById("devicesBody").replaceChildren(
-          ...(devices.length
-            ? devices.map((x) =>
-                makeRow([
-                  textCell(x.id, true),
-                  textCell(x.principal_name || x.principal_id),
-                  textCell(x.fingerprint, true),
-                  badgeCell(x.status, x.status),
-                  x.status === "active" ? actionCell("Revoke", "danger", () => revokeDevice(x.id)) : textCell("—"),
-                ])
-              )
-            : [emptyRow(5, "No registered devices.")])
-        );
-
-        document.getElementById("aclBody").replaceChildren(
-          ...(acls.length
-            ? acls.map((x) =>
-                makeRow([
-                  textCell(x.vault_id, true),
-                  textCell(x.principal_name || x.principal_id),
-                  textCell(x.perm),
-                  actionCell("Revoke", "danger", () => revokeAcl(x.vault_id, x.principal_id)),
-                ])
-              )
-            : [emptyRow(4, "No vault ACL entries.")])
-        );
-
-        renderAudit();
-      } catch (err) {
-        const badge = document.getElementById("connBadge");
-        badge.className = "badge revoked";
-        badge.textContent = "Error";
-        document.getElementById("statusText").textContent = err.message;
-        showBanner("err", "Failed to load console data: " + err.message);
-      }
-    }
-
-    async function offboard(id) {
-      try {
-        await api("/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard", { method: "POST" });
-        showBanner("ok", "Offboarding started (relay access revoked immediately).");
-        refreshAll();
-      } catch (err) { showBanner("err", err.message); }
-    }
-    async function completeOffboard(id) {
-      try {
-        const path = "/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard/complete";
-        try {
-          await api(path, { method: "POST" });
-          showBanner("ok", "Offboarding completed: every vault has a signed removal and key rotation.");
-        } catch (err) {
-          // A signed removal is not on the relay yet (#153); only an explicit override marks it done.
-          const msg = err.message + "\n\nMark as completed without proof? It will be recorded as 'completed_unverified'.";
-          if (!window.confirm(msg)) return;
-          await api(path, { method: "POST", body: JSON.stringify({ force: true }) });
-          showBanner("ok", "Offboarding marked completed_unverified.");
-        }
-        refreshAll();
-      } catch (err) { showBanner("err", err.message); }
-    }
-    async function revokeDevice(id) {
-      try {
-        await api("/api/v2/org/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
-        showBanner("ok", "Device revoked on relay.");
-        refreshAll();
-      } catch (err) { showBanner("err", err.message); }
-    }
-    async function revokeAcl(v, p) {
-      try {
-        await api("/api/v2/vaults/" + encodeURIComponent(v) + "/acl/" + encodeURIComponent(p), { method: "DELETE" });
-        showBanner("ok", "Vault ACL revoked.");
-        refreshAll();
-      } catch (err) { showBanner("err", err.message); }
-    }
-
-    for (const btn of document.querySelectorAll(".nav-btn")) {
-      btn.addEventListener("click", () => {
-        for (const b of document.querySelectorAll(".nav-btn")) b.classList.remove("active");
-        for (const p of document.querySelectorAll(".panel")) p.classList.remove("active");
-        btn.classList.add("active");
-        document.getElementById("panel-" + btn.dataset.tab).classList.add("active");
-      });
-    }
-
-    document.getElementById("bannerClose").addEventListener("click", () => {
-      document.getElementById("banner").classList.remove("show");
-    });
-    document.getElementById("connectBtn").addEventListener("click", () => {
-      adminToken = document.getElementById("tokenInput").value.trim();
-      refreshAll();
-    });
-    document.getElementById("refreshBtn").addEventListener("click", refreshAll);
-    document.getElementById("auditFilter").addEventListener("input", renderAudit);
-
-    document.getElementById("addPrincipalBtn").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/v2/org/principals", {
-          method: "POST",
-          body: JSON.stringify({
-            name: document.getElementById("pName").value,
-            kind: document.getElementById("pKind").value,
-            org_role: document.getElementById("pRole").value,
-          }),
-        });
-        showBanner("ok", "Principal created. Save this bearer token now:", res.token || "");
-        refreshAll();
-      } catch (err) { showBanner("err", err.message); }
-    });
-
-    document.getElementById("registerDeviceBtn").addEventListener("click", async () => {
-      try {
-        await api("/api/v2/org/devices", {
-          method: "POST",
-          body: JSON.stringify({
-            device_id: document.getElementById("dId").value,
-            principal_id: document.getElementById("dPrincipal").value,
-            fingerprint: document.getElementById("dFp").value,
-          }),
-        });
-        showBanner("ok", "Device registered.");
-        refreshAll();
-      } catch (err) { showBanner("err", err.message); }
-    });
-
-    document.getElementById("grantAclBtn").addEventListener("click", async () => {
-      try {
-        const vault = document.getElementById("aVault").value;
-        await api("/api/v2/vaults/" + encodeURIComponent(vault) + "/acl", {
-          method: "POST",
-          body: JSON.stringify({
-            principal_id: document.getElementById("aPrincipal").value,
-            perm: document.getElementById("aPerm").value,
-          }),
-        });
-        showBanner("ok", "Vault ACL granted.");
-        refreshAll();
-      } catch (err) { showBanner("err", err.message); }
-    });
-  </script>
+  <script src="/admin/assets/icons.js"></script>
+  <script src="/admin/assets/ui.js"></script>
+  <script src="/admin/assets/relay_admin.js"></script>
 </body>
 </html>

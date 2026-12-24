@@ -1,53 +1,11 @@
-"""Tests for Phase 2 #97 (direct onboarding), #98 (local key cache & migrate), #99 (folder sync v2)."""
+"""Tests for Phase 2 #97 (direct onboarding), #98 (local key cache), #99 (folder sync v2)."""
 
-import json
-import os
-import sqlite3
 from click.testing import CliRunner
 from cryptography.fernet import Fernet
 import pytest
 
 
-def test_d6_local_key_cache_does_not_overwrite_members_wrapped_key(monkeypatch, tmp_path):
-    from sinduk.vault import VaultManager, set_user_identity, X25519_WRAP_PREFIX
-
-    sinduk_dir = tmp_path / "home"
-    monkeypatch.setattr("sinduk.vault.SINDUK_DIR", str(sinduk_dir))
-    monkeypatch.setattr("sinduk.vault.VAULTS_DIR", str(sinduk_dir / "vaults"))
-    monkeypatch.setattr("sinduk.vault.REGISTRY_PATH", str(sinduk_dir / "vaults" / "vault_registry.json"))
-    monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", str(sinduk_dir / "user_identity.json"))
-
-    alice_fernet = Fernet(Fernet.generate_key())
-    set_user_identity("Alice", master_fernet=alice_fernet)
-
-    bob_dir = tmp_path / "bob_home"
-    bob_fernet = Fernet(Fernet.generate_key())
-    monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", str(bob_dir / "user_identity.json"))
-    bob_id = set_user_identity("Bob", master_fernet=bob_fernet)
-
-    monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", str(sinduk_dir / "user_identity.json"))
-    vm = VaultManager()
-    vm.create_vault("d6-vault", master_fernet=alice_fernet)
-    vm.add_member("d6-vault", bob_id["user_id"], "Bob", "editor", alice_fernet, target_public_key=bob_id["public_key"])
-
-    # Unlock as Bob: should cache in local_key_cache, leaving members.wrapped_key as X25519:
-    monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", str(bob_dir / "user_identity.json"))
-    vm_bob = VaultManager()
-    vm_bob.unlock_vault("d6-vault", bob_fernet)
-
-    db_path = os.path.join(vm_bob._get_vault_dir("d6-vault"), "vault.db")
-    conn = sqlite3.connect(db_path)
-    member_wrap = conn.execute("SELECT wrapped_key FROM members WHERE user_id = ?", (bob_id["user_id"],)).fetchone()[0]
-    cache_row = conn.execute(
-        "SELECT wrapped_key FROM local_key_cache WHERE user_id = ?", (bob_id["user_id"],)
-    ).fetchone()
-    conn.close()
-
-    assert bytes(member_wrap).startswith(X25519_WRAP_PREFIX)
-    assert cache_row is not None
-
-
-def test_team_add_member_via_sinduk_id_and_migrate_command(monkeypatch, tmp_path):
+def test_team_add_member_via_sinduk_id(monkeypatch, tmp_path):
     import sinduk.store as store_mod
     from sinduk.cli import cli
     from sinduk.core.identity import generate_device_identity
@@ -75,31 +33,24 @@ def test_team_add_member_via_sinduk_id_and_migrate_command(monkeypatch, tmp_path
     fernet = s.require_fernet(password="pw", interactive=False)
     set_user_identity("Alice", master_fernet=fernet)
     vm = VaultManager()
-    vm.create_vault("mig-vault", master_fernet=fernet)
-    vm.save_secret("mig-vault", "DB_PASS", "secret123", "password", fernet)
-    vm.add_member("mig-vault", "legacy-no-pk", "LegacyUser", "viewer", fernet, target_public_key=None)
+    vm.create_vault("team-vault", master_fernet=fernet)
+    vm.save_secret("team-vault", "DB_PASS", "secret123", "password", fernet)
 
     bob_ident = generate_device_identity("Bob", Fernet(Fernet.generate_key()))
 
     runner = CliRunner()
     res_add = runner.invoke(
-        cli, ["team", "add-member", "mig-vault", "--id", bob_ident["sinduk_id"], "--role", "editor"]
+        cli, ["team", "add-member", "team-vault", "--id", bob_ident["sinduk_id"], "--role", "editor"]
     )
     assert res_add.exit_code == 0
     assert "Safety code" in res_add.output
     assert "Added Bob" in res_add.output
 
-    # Run sinduk migrate mig-vault
-    res_mig = runner.invoke(cli, ["migrate", "mig-vault"])
-    assert res_mig.exit_code == 0
-    assert "Migrated vault 'mig-vault'" in res_mig.output
-    assert "legacy-no-pk" in res_mig.output
+    roles = {m["user_id"]: m["role"] for m in vm.list_members("team-vault")}
+    assert roles[bob_ident["user_id"]] == "editor"
 
-    v2_state_path = os.path.join(vm._get_vault_dir("mig-vault"), "v2_state.json")
-    assert os.path.exists(v2_state_path)
-    state = json.loads(open(v2_state_path, encoding="utf-8").read())
-    assert state["pending_rekey"] == ["legacy-no-pk"]
-    assert len(state["records"]) == 1
+    # A bare user ID has no signing key, so --id is required
+    assert runner.invoke(cli, ["team", "add-member", "team-vault", "bob"]).exit_code != 0
 
 
 def test_folder_sync_v2_round_trip_fork_detection_and_three_client_convergence(tmp_path):

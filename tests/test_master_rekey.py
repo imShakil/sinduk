@@ -3,8 +3,8 @@ Acceptance tests for #154 (wrong master password accepted) and #155 (Argon2id
 migration must re-encrypt everything the master key protects and be crash-safe).
 
 Each test builds a realistic v2.1 store in a temp config dir: PBKDF2 master key,
-a personal secret, an identity with v1 and v2 device keys, and a team vault
-whose creator wrap and local key cache use the master key.
+a personal secret, an identity with device keys, and a team vault whose
+local key cache uses the master key.
 """
 
 import hashlib
@@ -69,7 +69,6 @@ def make_v21_store(cfg, legacy_hash=False):
 
     vault_mod.set_user_identity("alice", old)
     vm = vault_mod.VaultManager()
-    vm._ensure_v2_device_identity(old)
     vm.create_vault("team", master_fernet=old)
     team_sid = vm.save_secret("team", "db", "team-value", "password", old)
 
@@ -93,8 +92,7 @@ def assert_everything_readable(cfg, fernet, team_sid):
     store = _open(cfg)
     store.fernet = fernet
     assert store.get_secret("personal") == ("personal-value", "password")
-    vault_mod.get_user_private_key(fernet)  # v1 identity key
-    load_device_keys(vault_mod.get_user_identity(), fernet)  # v2 device keys
+    load_device_keys(vault_mod.get_user_identity(), fernet)
     secret = vault_mod.VaultManager().get_secret("team", team_sid, fernet)
     assert secret is not None and secret["secret"] == "team-value"
 
@@ -104,7 +102,7 @@ def assert_old_key_retired(cfg, old):
     with pytest.raises(InvalidToken):
         old.decrypt(identity["encrypted_ed25519_sk"].encode())
     conn = sqlite3.connect(_vault_db(cfg))
-    rows = conn.execute("SELECT wrapped_key FROM members").fetchall()
+    rows = conn.execute("SELECT wrapped_key FROM local_key_cache").fetchall()
     conn.close()
     for (wrapped,) in rows:
         with pytest.raises(InvalidToken):
@@ -159,9 +157,9 @@ def test_cli_reports_wrong_password_without_traceback():
     assert "Traceback" not in result.output
 
 
-def test_no_check_value_but_vault_wraps_rejects_wrong_password(cfg):
+def test_no_check_value_but_cached_vault_key_rejects_wrong_password(cfg):
     make_v21_store(cfg)
-    # A store with no check value, no hash, no secrets and no identity: only vault wraps remain.
+    # A store with no check value, no hash, no secrets and no identity: only the cached vault key remains.
     os.remove(store_mod._get_master_check_path())
     os.remove(vault_mod.USER_IDENTITY_PATH)
     conn = sqlite3.connect(_db(cfg))

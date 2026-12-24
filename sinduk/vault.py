@@ -2,9 +2,9 @@
 Vault management for team secrets sharing.
 
 Each vault is an isolated secrets store with its own:
-- SQLite database (vault.db)
-- Encryption salt (vault_salt.bin)
-- Symmetric key wrapped per-member (vault_key.enc)
+- Signed state (v2_state.json): membership log and encrypted records
+- Symmetric key, wrapped per member inside that log
+- Local SQLite view (vault.db)
 
 Vaults allow secrets to be grouped and shared independently while
 preserving sinduk's local-first, zero-knowledge philosophy.
@@ -14,22 +14,27 @@ import json
 import os
 import time
 import uuid
+import shutil
 import sqlite3
 import base64
 import threading
 from enum import Enum
 import hashlib
 from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import x25519
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from .core.crypto import (
-    X25519_WRAP_PREFIX,
     wrap_vault_key_for_public_key,
-    unwrap_vault_key_with_private_key,
 )
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
-from .core.identity import _b64u_decode, _b64u_encode, decode_recovery_identity, get_machine_identity_from_env
+from .core.identity import (
+    _b64u_decode,
+    _b64u_encode,
+    decode_recovery_identity,
+    derive_device_id,
+    get_machine_identity_from_env,
+)
 from .log import get_logger
+from .private_files import write_private
 from . import v2_vault
 
 logger = get_logger("sinduk.vault")
@@ -42,8 +47,6 @@ VAULTS_DIR = os.path.join(SINDUK_DIR, VAULTS_KEY)
 REGISTRY_PATH = os.path.join(VAULTS_DIR, "vault_registry.json")
 USER_IDENTITY_PATH = os.path.join(SINDUK_DIR, "user_identity.json")
 
-SQL_ADD_PUBLIC_KEY_COLUMN = "ALTER TABLE members ADD COLUMN public_key TEXT"
-SQL_ADD_SIGNING_KEY_COLUMN = "ALTER TABLE members ADD COLUMN signing_public_key TEXT"
 SQL_CREATE_LOCAL_KEY_CACHE = """
     CREATE TABLE IF NOT EXISTS local_key_cache (
         user_id TEXT PRIMARY KEY,
@@ -52,7 +55,7 @@ SQL_CREATE_LOCAL_KEY_CACHE = """
     )
 """
 PERMISSION_ERROR_MSG = "No user identity configured. Run 'sinduk team init' first."
-V2_NEEDS_PASSWORD_MSG = "This vault uses signed v2 changes; the master password is required."
+V2_NEEDS_PASSWORD_MSG = "Vault changes are signed; the master password is required."
 
 
 class VaultRole(str, Enum):
@@ -77,7 +80,6 @@ ROLE_PERMISSIONS = {
         "add_member",
         "remove_member",
         "set_role",
-        "delete_vault",
         "rotate_key",
     },
 }
@@ -112,7 +114,7 @@ def get_user_identity() -> dict:
     return {}
 
 
-_V2_IDENTITY_FIELDS = (
+_DEVICE_KEY_FIELDS = (
     "device_id",
     "ed25519_pk",
     "x25519_pk",
@@ -124,59 +126,40 @@ _V2_IDENTITY_FIELDS = (
 )
 
 
-def _with_v2_identity(identity: dict, existing: dict, user_name: str, master_fernet: Fernet | None) -> dict:
-    """
-    Give an identity its v2 device keys (Ed25519 + X25519, sinduk_id), keeping existing ones.
-
-    The v2 user_id is the signing-key fingerprint; an earlier random user_id is kept in
-    legacy_user_ids for vaults that still list it. A brand-new identity uses its v2 X25519
-    key for v1 vaults too, so it has a single encryption key.
-    """
+def _with_device_keys(identity: dict, existing: dict, master_fernet: Fernet) -> dict:
+    """Add this device's signing and encryption keys (and so its sinduk_id), keeping existing ones."""
     from .core.identity import generate_device_identity
 
-    v2 = {k: existing[k] for k in _V2_IDENTITY_FIELDS if k in existing}
-    if "encrypted_ed25519_sk" in v2:
-        v2["user_id"] = existing["user_id"]
-    elif master_fernet is not None:
-        fresh = generate_device_identity(user_name, master_fernet)
-        v2 = {k: fresh[k] for k in (*_V2_IDENTITY_FIELDS, "user_id") if k in fresh}
-        if not existing:
-            x_raw = _b64u_decode(fresh["x25519_pk"])
-            identity["public_key"] = base64.urlsafe_b64encode(x_raw).decode()
-            identity["fingerprint"] = hashlib.sha256(x_raw).hexdigest()[:16]
-            identity["encrypted_private_key"] = fresh["encrypted_x25519_sk"]
-            identity["has_fernet_enc"] = True
+    if "encrypted_ed25519_sk" in existing and "encrypted_x25519_sk" in existing:
+        source = existing
     else:
-        return identity
-    legacy = [i for i in identity_user_ids({**existing, "user_id": identity["user_id"]}) if i != v2["user_id"]]
-    return {**identity, **v2, "legacy_user_ids": legacy}
+        source = generate_device_identity(identity["user_name"], master_fernet)
+    keys = {k: source[k] for k in (*_DEVICE_KEY_FIELDS, "user_id") if k in source}
+    x_raw = _b64u_decode(keys["x25519_pk"])
+    return {
+        **identity,
+        **keys,
+        "public_key": base64.urlsafe_b64encode(x_raw).decode(),
+        "fingerprint": hashlib.sha256(x_raw).hexdigest()[:16],
+    }
 
 
-def _identity_x25519_keys(master_fernet: Fernet | None) -> list[x25519.X25519PrivateKey]:
-    """The identity's X25519 private keys: the v1 key and, if different, the v2 device key."""
-    keys = [get_user_private_key(master_fernet)]
-    identity = get_user_identity()
-    if master_fernet is not None and "encrypted_x25519_sk" in identity:
-        from .core.identity import load_device_keys
+def load_identity_keys(
+    identity: dict, master_fernet: Fernet | None
+) -> tuple[ed25519.Ed25519PrivateKey, x25519.X25519PrivateKey]:
+    """The identity's signing and encryption keys. CI and recovery identities carry their own."""
+    from .core.identity import load_device_keys
 
-        v2_x = load_device_keys(identity, master_fernet)[1]
-        raw = serialization.Encoding.Raw
-        if v2_x.public_key().public_bytes(raw, serialization.PublicFormat.Raw) != keys[0].public_key().public_bytes(
-            raw, serialization.PublicFormat.Raw
-        ):
-            keys.append(v2_x)
-    return keys
-
-
-def _unwrap_for_identity(wrapped: bytes, master_fernet: Fernet | None) -> bytes:
-    """Open an X25519 wrap made for either of this identity's keys."""
-    last: Exception | None = None
-    for priv in _identity_x25519_keys(master_fernet):
-        try:
-            return unwrap_vault_key_with_private_key(wrapped, priv)
-        except Exception as e:  # wrong key: try the next one
-            last = e
-    raise PermissionError(f"Failed to unwrap vault key: {last}")
+    if identity.get("kind") in ("machine", "recovery") and identity.get("ed25519_sk"):
+        return (
+            ed25519.Ed25519PrivateKey.from_private_bytes(_b64u_decode(identity["ed25519_sk"])),
+            x25519.X25519PrivateKey.from_private_bytes(_b64u_decode(identity["x25519_sk"])),
+        )
+    if master_fernet is None:
+        raise PermissionError(V2_NEEDS_PASSWORD_MSG)
+    if "encrypted_ed25519_sk" not in identity:
+        raise PermissionError("No device identity on this machine. Run 'sinduk team init'.")
+    return load_device_keys(identity, master_fernet)
 
 
 def save_linked_device_identity(pairing: dict, backup_existing: bool = False) -> dict:
@@ -224,151 +207,29 @@ def _write_identity(identity: dict) -> None:
         json.dump(identity, f, indent=2)
 
 
-def identity_user_ids(identity: dict) -> list[str]:
-    """
-    Every user_id this identity is known by, newest first.
-
-    Creating a v2 device identity (sinduk migrate) changes user_id to the signing-key
-    fingerprint. Vaults not migrated yet still list the earlier id, kept in legacy_user_ids.
-    """
-    ids = [identity.get("user_id", "")] + list(identity.get("legacy_user_ids", []))
-    return [i for i in dict.fromkeys(ids) if i]
-
-
-def _member_row(conn: sqlite3.Connection, identity: dict, columns: str):
-    """Return (matched_user_id, *columns) for this identity's members row, or None."""
-    for uid in identity_user_ids(identity):
-        row = conn.execute(f"SELECT {columns} FROM members WHERE user_id = ?", (uid,)).fetchone()  # nosec B608
-        if row:
-            return (uid, *row)
-    return None
-
-
-def ensure_user_keypair(master_fernet: Fernet | None = None) -> dict:
-    """
-    Ensure the current user identity has an X25519 keypair.
-    Upgrades legacy identities transparently.
-    """
-    identity = get_user_identity()
-    if not identity:
-        return {}
-    if "public_key" in identity and "encrypted_private_key" in identity:
-        return identity
-
-    priv = x25519.X25519PrivateKey.generate()
-    pub_bytes = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    pub_b64 = base64.urlsafe_b64encode(pub_bytes).decode()
-    fingerprint = hashlib.sha256(pub_bytes).hexdigest()[:16]
-
-    priv_bytes = priv.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-
-    if master_fernet:
-        enc_priv = master_fernet.encrypt(priv_bytes).decode()
-        identity["has_fernet_enc"] = True
-    else:
-        enc_priv = base64.urlsafe_b64encode(priv_bytes).decode()
-        identity["has_fernet_enc"] = False
-
-    identity["public_key"] = pub_b64
-    identity["fingerprint"] = fingerprint
-    identity["encrypted_private_key"] = enc_priv
-    identity["updated_at"] = int(time.time())
-
-    os.makedirs(os.path.dirname(USER_IDENTITY_PATH), exist_ok=True)
-    with open(USER_IDENTITY_PATH, "w") as f:
-        json.dump(identity, f, indent=2)
-    return identity
-
-
-def get_user_private_key(master_fernet: Fernet | None = None) -> x25519.X25519PrivateKey:
-    """
-    Retrieve and decrypt the user's (or active machine identity's) X25519 private key.
-    """
-    identity = get_user_identity()
-    if identity.get("kind") in ("machine", "recovery") and identity.get("x25519_sk"):
-        return x25519.X25519PrivateKey.from_private_bytes(_b64u_decode(identity["x25519_sk"]))
-
-    if master_fernet is None:
-        raise PermissionError("Master key is required to decrypt user identity private key.")
-    if not identity or "encrypted_private_key" not in identity:
-        identity = ensure_user_keypair(master_fernet)
-    if not identity or "encrypted_private_key" not in identity:
-        raise RuntimeError("Failed to obtain user identity keypair")
-
-    enc_priv = identity["encrypted_private_key"]
-    if identity.get("has_fernet_enc", True):
-        try:
-            priv_bytes = master_fernet.decrypt(enc_priv.encode())
-        except Exception:
-            try:
-                priv_bytes = base64.urlsafe_b64decode(enc_priv.encode())
-                identity["encrypted_private_key"] = master_fernet.encrypt(priv_bytes).decode()
-                identity["has_fernet_enc"] = True
-                with open(USER_IDENTITY_PATH, "w") as f:
-                    json.dump(identity, f, indent=2)
-            except Exception:
-                raise PermissionError("Incorrect master password or corrupted identity key.")
-    else:
-        priv_bytes = base64.urlsafe_b64decode(enc_priv.encode())
-        identity["encrypted_private_key"] = master_fernet.encrypt(priv_bytes).decode()
-        identity["has_fernet_enc"] = True
-        with open(USER_IDENTITY_PATH, "w") as f:
-            json.dump(identity, f, indent=2)
-
-    return x25519.X25519PrivateKey.from_private_bytes(priv_bytes)
-
-
 def set_user_identity(user_name: str, master_fernet: Fernet | None = None) -> dict:
     """
-    Create or update local user identity with an X25519 keypair.
+    Create or rename the local user identity.
 
-    Args:
-        user_name: Human-readable name for this user
-        master_fernet: User's master Fernet to encrypt private key
-
-    Returns:
-        dict with 'user_id', 'user_name', 'public_key', 'fingerprint'
+    With master_fernet it also gets this device's keys and sinduk_id (existing keys are kept).
+    Without it only the name is stored; the keys are added when the first vault is created.
     """
     existing = get_user_identity()
-    user_id = existing.get("user_id", uuid.uuid4().hex[:12])
-
-    priv = x25519.X25519PrivateKey.generate()
-    pub_bytes = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    pub_b64 = base64.urlsafe_b64encode(pub_bytes).decode()
-    fingerprint = hashlib.sha256(pub_bytes).hexdigest()[:16]
-
-    priv_bytes = priv.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-
-    if master_fernet:
-        enc_priv = master_fernet.encrypt(priv_bytes).decode()
-        has_fernet = True
-    else:
-        enc_priv = base64.urlsafe_b64encode(priv_bytes).decode()
-        has_fernet = False
-
-    identity = {
-        "user_id": user_id,
-        "user_name": user_name,
-        "public_key": pub_b64,
-        "fingerprint": fingerprint,
-        "encrypted_private_key": enc_priv,
-        "has_fernet_enc": has_fernet,
-        "created_at": existing.get("created_at", int(time.time())),
-        "updated_at": int(time.time()),
+    now = int(time.time())
+    kept = {
+        k: x for k, x in existing.items() if k not in ("encrypted_private_key", "has_fernet_enc", "legacy_user_ids")
     }
-    identity = _with_v2_identity(identity, existing, user_name, master_fernet)
-    os.makedirs(os.path.dirname(USER_IDENTITY_PATH), exist_ok=True)
-    with open(USER_IDENTITY_PATH, "w") as f:
-        json.dump(identity, f, indent=2)
-    logger.info(f"User identity set: {user_id} ({user_name}), pubkey={pub_b64[:12]}...")
+    identity = {
+        **kept,
+        "user_id": existing.get("user_id") or uuid.uuid4().hex[:12],
+        "user_name": user_name,
+        "created_at": existing.get("created_at", now),
+        "updated_at": now,
+    }
+    if master_fernet is not None:
+        identity = _with_device_keys(identity, existing, master_fernet)
+    _write_identity(identity)
+    logger.info(f"User identity set: {identity['user_id']} ({user_name})")
     return identity
 
 
@@ -419,7 +280,7 @@ def _init_vault_db(db_path: str) -> sqlite3.Connection:
 
 
 def _v2_import(v2, signer, key, records: list[dict], merge: bool, stats: dict) -> None:
-    """Apply backup records to a v2 vault as signed revisions (merge=True keeps existing ones)."""
+    """Apply backup records to a vault as signed revisions (merge=True keeps existing ones)."""
     for rec in records:
         try:
             existing = v2.find(str(rec["id"]))
@@ -443,38 +304,23 @@ def _normalize_x25519_pk(public_key: str | None) -> str:
     return _b64u_encode(base64.urlsafe_b64decode(clean + "=" * (-len(clean) % 4)))
 
 
-_V1_REMINDED: set[str] = set()
-
-
-def _remind_v1(vault_name: str) -> None:
-    """Once per process, point out that a vault is still on the v1 format (migration is explicit)."""
-    if vault_name in _V1_REMINDED or os.environ.get("SINDUK_NO_MIGRATE_HINT"):
-        return
-    _V1_REMINDED.add(vault_name)
-    import sys
-
-    print(
-        f"ℹ️  Vault '{vault_name}' still uses the v1 format. Run 'sinduk migrate {vault_name}' "
-        "to sign changes and sync with Bundle v2.",
-        file=sys.stderr,
-    )
-
-
 class VaultManager:
     """
     Manages vault lifecycle, membership, and encryption.
 
     Each vault has:
-    - Its own SQLite DB for secrets
-    - A unique salt for key derivation
-    - A symmetric vault key, wrapped (encrypted) with each member's master key
+    - A signed state file (membership log and encrypted records): the source of truth
+    - A symmetric vault key, wrapped for each member's public key in that log
+    - A local SQLite view of the state, for reads and history
     - An audit log tracking all operations
     """
 
     def __init__(self):
-        os.makedirs(VAULTS_DIR, exist_ok=True)
-        self._registry = self._load_registry()
-        self._vault_fernets: dict[str, Fernet] = {}
+        os.makedirs(VAULTS_DIR, mode=0o700, exist_ok=True)
+        self._registry_cache: dict | None = None
+        self._registry_seen: tuple[int, int, int] | None = None
+        # Per vault: the state file it was opened from, and the view key. A changed file means reopen.
+        self._vault_fernets: dict[str, tuple[tuple[int, int, int] | None, Fernet]] = {}
         self._local = threading.local()
 
     # ------------------------------------------------------------------
@@ -488,10 +334,33 @@ class VaultManager:
                 return json.load(f)
         return {VAULTS_KEY: {}}
 
+    @property
+    def _registry(self) -> dict:
+        """
+        The vault registry, reread when another process or VaultManager changed the file.
+        A long-running web UI would otherwise save its old copy over vaults created since.
+        """
+        stamp = self._file_stamp(REGISTRY_PATH)
+        if self._registry_cache is None or stamp != self._registry_seen:
+            self._registry_cache = self._load_registry()
+            self._registry_seen = stamp
+        return self._registry_cache
+
+    @staticmethod
+    def _file_stamp(path: str) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size, st.st_ino
+
+    def _state_stamp(self, vault_name: str) -> tuple[int, int, int] | None:
+        return self._file_stamp(v2_vault.state_path(self._get_vault_dir(vault_name)))
+
     def _save_registry(self):
         """Persist the vault registry to disk."""
-        with open(REGISTRY_PATH, "w") as f:
-            json.dump(self._registry, f, indent=2)
+        write_private(REGISTRY_PATH, json.dumps(self._registry_cache, indent=2))
+        self._registry_seen = self._file_stamp(REGISTRY_PATH)
 
     @staticmethod
     def parse_project_vault(name: str) -> tuple[str | None, str | None]:
@@ -540,7 +409,7 @@ class VaultManager:
 
     def create_vault(self, name: str, description: str = "", master_fernet: Fernet | None = None) -> dict:
         """
-        Create a new vault with its own encryption key.
+        Create a new vault, with the caller as its admin.
 
         Args:
             name: Unique vault name (alphanumeric + hyphens)
@@ -560,52 +429,79 @@ class VaultManager:
         identity = get_user_identity()
         if not identity:
             raise RuntimeError("User identity not set. Run 'sinduk team init' first.")
-
-        user_id = identity["user_id"]
-        vault_id = uuid.uuid4().hex[:8]
-        vault_dir = self._get_vault_dir(name)
-        os.makedirs(vault_dir, mode=0o700, exist_ok=True)
-
-        # Generate unique salt for this vault
-        vault_salt = os.urandom(16)
-        salt_path = os.path.join(vault_dir, "vault_salt.bin")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        with open(os.open(salt_path, flags, 0o600), "wb") as f:
-            f.write(vault_salt)
-
-        # Generate a random vault key (32 bytes, base64-encoded for Fernet)
-        vault_key = Fernet.generate_key()
-
-        # Wrap (encrypt) the vault key with the creator's master Fernet
         if master_fernet is None:
             raise RuntimeError("Master Fernet key required to create vault")
-        wrapped_key = master_fernet.encrypt(vault_key)
 
-        # Store the wrapped key
-        key_path = os.path.join(vault_dir, "vault_key.enc")
-        with open(os.open(key_path, flags, 0o600), "wb") as f:
-            f.write(wrapped_key)
+        vault_dir = self._get_vault_dir(name)
+        if os.path.exists(os.path.join(vault_dir, VAULT_DB_NAME)) or v2_vault.is_v2(vault_dir):
+            raise ValueError(f"'{vault_dir}' already holds an unregistered vault; move it away first.")
 
-        # Initialize vault database
-        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-        conn = _init_vault_db(db_path)
-        # Add creator as admin
-        creator_pub = identity.get("public_key", "")
-        conn.execute(
-            "INSERT INTO members (user_id, user_name, role, wrapped_key, added_at, public_key) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (user_id, identity["user_name"], VaultRole.ADMIN.value, wrapped_key, int(time.time()), creator_pub),
-        )
-        conn.commit()
-        conn.close()
-
+        identity = self._ensure_device_identity(master_fernet)
+        user_id, vault_id = identity["user_id"], uuid.uuid4().hex[:8]
+        os.makedirs(vault_dir, mode=0o700, exist_ok=True)
+        try:
+            self._write_genesis(vault_dir, vault_id, identity, master_fernet)
+        except Exception:
+            shutil.rmtree(vault_dir)
+            raise
         vault_meta = self._register_vault(name, vault_id, user_id, description)
-
-        # Log creation
         self._log_audit(name, user_id, "create_vault", vault_id, f"Vault '{name}' created")
-
         logger.info("Vault created by %s", user_id)
         return vault_meta
+
+    def _write_genesis(self, vault_dir: str, vault_id: str, identity: dict, master_fernet: Fernet) -> None:
+        """Write a new vault's state (a genesis op signed by its creator) and its local view."""
+        from .core.crypto import generate_vault_aead_key
+        from .core.membership import create_signed_op, replay_membership_log
+        from .core.trust import trust_from_log
+
+        ed_priv, x_priv = load_identity_keys(identity, master_fernet)
+        user_id, key = identity["user_id"], generate_vault_aead_key()
+        log = [
+            create_signed_op(
+                "genesis",
+                vault_id,
+                0,
+                "",
+                user_id,
+                ed_priv,
+                user_id,
+                role="admin",
+                public_keys={
+                    "ed25519": identity["ed25519_pk"],
+                    "x25519": identity["x25519_pk"],
+                    "name": identity.get("user_name") or user_id,
+                },
+                key_epoch=1,
+                wraps={user_id: _b64u_encode(wrap_vault_key_for_public_key(key, x_priv.public_key()))},
+            )
+        ]
+        # Refuse to write a log this client could not itself verify, and pin it as trusted.
+        trust = trust_from_log(log, replay_membership_log(log, expected_vault_id=vault_id))
+        state = {
+            "vault_id": vault_id,
+            "membership_log": log,
+            "records": [],
+            "bundle_seq": 0,
+            "last_bundle_hash": "",
+            "trust": trust.to_dict(),
+        }
+        with open(v2_vault.state_path(vault_dir), "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
+        conn = _init_vault_db(db_path)
+        try:
+            v2_vault.V2Vault(vault_dir).materialize(conn, key)
+        finally:
+            conn.close()
+        self._cache_local_vault_key(db_path, user_id, key, master_fernet)
+
+    def _ensure_device_identity(self, master_fernet: Fernet) -> dict:
+        """The local identity, given device keys now if it was set up without a master password."""
+        identity = get_user_identity()
+        if identity.get("kind") in ("machine", "recovery") or "encrypted_ed25519_sk" in identity:
+            return identity
+        return set_user_identity(identity.get("user_name", "admin"), master_fernet)
 
     def adopt_v2_vault(self, name: str, vault_id: str, owner: str) -> dict:
         """
@@ -730,22 +626,16 @@ class VaultManager:
 
     def delete_vault(self, name: str):
         """
-        Delete a vault and all its data.
-
-        Args:
-            name: Vault name
+        Delete this computer's copy of a vault. Any member may: the shared copy and other members'
+        copies are untouched. Check local_sync_state() first, as this may be the only copy.
 
         Raises:
             ValueError: If vault doesn't exist
-            PermissionError: If caller is not admin
         """
         if name not in self._registry[VAULTS_KEY]:
             raise ValueError(f"Vault '{name}' not found")
 
-        self._check_permission(name, "delete_vault")
-
         vault_dir = self._get_vault_dir(name)
-        import shutil
 
         if os.path.exists(vault_dir):
             shutil.rmtree(vault_dir)
@@ -781,8 +671,9 @@ class VaultManager:
             ValueError: If vault doesn't exist
             PermissionError: If user is not a member of this vault
         """
-        if name in self._vault_fernets:
-            return self._vault_fernets[name]
+        cached = self._vault_fernets.get(name)
+        if cached is not None and cached[0] == self._state_stamp(name):
+            return cached[1]
 
         if name not in self._registry[VAULTS_KEY]:
             raise ValueError(f"Vault '{name}' not found")
@@ -796,27 +687,16 @@ class VaultManager:
 
         if not os.path.exists(db_path):
             raise ValueError(f"Vault database for '{name}' not found")
-        if v2_vault.is_v2(vault_dir):
-            return self.refresh_v2_view(name, master_fernet)
-        _remind_v1(name)
+        self._require_v2(name)
+        return self.refresh_v2_view(name, master_fernet)
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(SQL_CREATE_LOCAL_KEY_CACHE)
-        row = _member_row(conn, identity, "wrapped_key")
-        if not row:
-            conn.close()
-            raise PermissionError(f"You are not a member of vault '{name}'")
-        user_id = row[0]
-
-        raw_vault_key = self._read_cached_local_key(conn, user_id, master_fernet)
-        conn.close()
-
-        if raw_vault_key is None:
-            raw_vault_key = self._unwrap_member_key_row(db_path, user_id, row[1], master_fernet)
-
-        vault_fernet = Fernet(raw_vault_key)
-        self._vault_fernets[name] = vault_fernet
-        return vault_fernet
+    def _require_v2(self, name: str) -> None:
+        """Vaults from sinduk v2.1.0 or older have no signed state and can only be deleted."""
+        if not v2_vault.is_v2(self._get_vault_dir(name)):
+            raise ValueError(
+                f"Vault '{name}' was created by sinduk v2.1.0 or older, which is no longer supported. "
+                f"Delete it with 'sinduk team delete-vault {name}' and create it again."
+            )
 
     def _read_cached_local_key(
         self, conn: sqlite3.Connection, user_id: str, master_fernet: Fernet | None
@@ -830,20 +710,6 @@ class VaultManager:
             return master_fernet.decrypt(bytes(cached_row[0]))
         except Exception:
             return None
-
-    def _unwrap_member_key_row(self, db_path: str, user_id: str, wrapped_key, master_fernet: Fernet | None) -> bytes:
-        wrapped_key_bytes = wrapped_key.encode() if isinstance(wrapped_key, str) else bytes(wrapped_key)
-        if wrapped_key_bytes.startswith(X25519_WRAP_PREFIX):
-            raw_vault_key = _unwrap_for_identity(wrapped_key_bytes, master_fernet)
-            if master_fernet is not None:
-                self._cache_local_vault_key(db_path, user_id, raw_vault_key, master_fernet)
-            return raw_vault_key
-        if master_fernet is None:
-            raise PermissionError("Failed to unwrap vault key: master password or machine identity required.")
-        try:
-            return master_fernet.decrypt(wrapped_key_bytes)
-        except Exception:
-            raise PermissionError("Failed to unwrap vault key. Incorrect master password.")
 
     def _cache_local_vault_key(self, db_path: str, user_id: str, raw_vault_key: bytes, master_fernet: Fernet) -> None:
         """Store master-fernet-wrapped vault key in the local-only cache table (never in members)."""
@@ -865,46 +731,18 @@ class VaultManager:
         identity = get_user_identity()
         if not identity:
             raise PermissionError("No user identity configured")
-        vault_dir = self._get_vault_dir(name)
-        if v2_vault.is_v2(vault_dir):
-            return v2_vault.V2Vault(vault_dir).vault_key(self._v2_signer(master_fernet))
-        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-
-        conn = sqlite3.connect(db_path)
-        row = _member_row(conn, identity, "wrapped_key")
-        conn.close()
-
-        if not row:
-            raise PermissionError(f"You are not a member of vault '{name}'")
-
-        wrapped_key = row[1]
-        if isinstance(wrapped_key, str):
-            wrapped_key_bytes = wrapped_key.encode()
-        else:
-            wrapped_key_bytes = bytes(wrapped_key)
-
-        if wrapped_key_bytes.startswith(X25519_WRAP_PREFIX):
-            return _unwrap_for_identity(wrapped_key_bytes, master_fernet)
-
-        return master_fernet.decrypt(wrapped_key_bytes)
+        self._require_v2(name)
+        return v2_vault.V2Vault(self._get_vault_dir(name)).vault_key(self._v2_signer(master_fernet))
 
     # ------------------------------------------------------------------
-    # Live v2 state (migrated vaults, #147)
+    # Live state (#147)
     # ------------------------------------------------------------------
-
-    def is_v2_vault(self, vault_name: str) -> bool:
-        return v2_vault.is_v2(self._get_vault_dir(vault_name))
 
     def _v2_signer(self, master_fernet: Fernet | None) -> "v2_vault.Signer":
-        from .core.identity import load_device_keys
-
-        if master_fernet is None:
-            raise PermissionError(V2_NEEDS_PASSWORD_MSG)
         identity = get_user_identity()
-        if "encrypted_ed25519_sk" not in identity or "device_id" not in identity:
-            raise PermissionError("No v2 device identity on this machine. Run 'sinduk migrate' or 'sinduk team init'.")
-        ed_priv, x_priv = load_device_keys(identity, master_fernet)
-        return v2_vault.Signer(identity["user_id"], identity["device_id"], ed_priv, x_priv)
+        ed_priv, x_priv = load_identity_keys(identity, master_fernet)
+        device_id = identity.get("device_id") or derive_device_id(_b64u_decode(identity["ed25519_pk"]))
+        return v2_vault.Signer(identity["user_id"], device_id, ed_priv, x_priv)
 
     def refresh_v2_view(
         self, vault_name: str, master_fernet: Fernet | None, previous_key: bytes | None = None
@@ -918,6 +756,7 @@ class VaultManager:
         vault_dir = self._get_vault_dir(vault_name)
         db_path = os.path.join(vault_dir, VAULT_DB_NAME)
         signer = self._v2_signer(master_fernet)
+        stamp = self._state_stamp(vault_name)  # before reading, so a change in between is noticed later
         v2 = v2_vault.V2Vault(vault_dir)
         if not v2.signer_is_active(signer):
             conn = sqlite3.connect(db_path)
@@ -938,15 +777,16 @@ class VaultManager:
             conn.execute(SQL_CREATE_LOCAL_KEY_CACHE)
             cached = self._read_cached_local_key(conn, signer.user_id, master_fernet)
             prior = previous_key or cached
-            if prior != key or not v2_vault.view_is_current(conn, v2.state):
+            # Without a cached key (machine/recovery identity) a current view is already under this key.
+            if (prior is not None and prior != key) or not v2_vault.view_is_current(conn, v2.state):
                 previous_view = v2_vault.view_fernet(prior) if prior and prior != key else None
                 v2.materialize(conn, key, previous_view=previous_view)
         finally:
             conn.close()
-        if cached != key:
-            self._cache_local_vault_key(db_path, signer.user_id, key, master_fernet)  # type: ignore[arg-type]
+        if cached != key and master_fernet is not None:
+            self._cache_local_vault_key(db_path, signer.user_id, key, master_fernet)
         fernet = v2_vault.view_fernet(key)
-        self._vault_fernets[vault_name] = fernet
+        self._vault_fernets[vault_name] = (stamp, fernet)
         return fernet
 
     def _v2_change(self, vault_name: str, master_fernet: Fernet | None, change):
@@ -969,8 +809,6 @@ class VaultManager:
 
     def _check_permission(self, vault_name: str, action: str):
         """Verify the current user has permission to perform an action."""
-        if vault_name not in self._registry[VAULTS_KEY]:
-            self._registry = self._load_registry()
         identity = get_user_identity()
         if not identity:
             raise PermissionError(PERMISSION_ERROR_MSG)
@@ -980,17 +818,26 @@ class VaultManager:
 
         if not os.path.exists(db_path):
             raise ValueError(f"Vault '{vault_name}' not found")
+        self._require_v2(vault_name)
 
         conn = sqlite3.connect(db_path)
-        row = _member_row(conn, identity, "role")
+        row = conn.execute("SELECT role FROM members WHERE user_id = ?", (identity["user_id"],)).fetchone()
         conn.close()
 
         if not row:
             raise PermissionError(f"You are not a member of vault '{vault_name}'")
 
-        role = VaultRole(row[1])
+        role = VaultRole(row[0])
         if action not in ROLE_PERMISSIONS.get(role, set()):
             raise PermissionError(f"Role '{role.value}' does not have permission to '{action}'")
+
+    def can_write(self, vault_name: str) -> bool:
+        """Whether the current user may change (and so push) this vault."""
+        try:
+            self._check_permission(vault_name, "update_secret")
+        except PermissionError:
+            return False
+        return True
 
     def add_member(
         self,
@@ -1021,72 +868,21 @@ class VaultManager:
             raise ValueError(f"Invalid role: {role}. Must be one of: viewer, editor, admin")
 
         self.unlock_vault(vault_name, master_fernet)
-        if self.is_v2_vault(vault_name):
-            x_b64 = _normalize_x25519_pk(target_public_key)
-            self._v2_change(
-                vault_name,
-                master_fernet,
-                lambda v2, sg, k: v2.add_member(
-                    sg, k, target_user_id, target_user_name, role, target_signing_key or "", x_b64
-                ),
-            )
-            self._log_audit(
-                vault_name,
-                get_user_identity()["user_id"],
-                "add_member",
-                target_user_id,
-                f"Added {target_user_name} as {role}",
-            )
-            return
-
-        vault_dir = self._get_vault_dir(vault_name)
-        identity = get_user_identity()
-        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-        conn = sqlite3.connect(db_path)
-
-        for alter in (SQL_ADD_PUBLIC_KEY_COLUMN, SQL_ADD_SIGNING_KEY_COLUMN):
-            try:
-                conn.execute(alter)
-                conn.commit()
-            except sqlite3.OperationalError:
-                pass
-
-        # Check if already a member
-        existing = conn.execute("SELECT user_id FROM members WHERE user_id = ?", (target_user_id,)).fetchone()
-        if existing:
-            conn.close()
-            raise ValueError(f"User '{target_user_id}' is already a member of vault '{vault_name}'")
-
-        raw_vault_key = self.get_raw_vault_key(vault_name, master_fernet)
-
-        clean_pub = target_public_key.strip() if target_public_key else None
-        if clean_pub and clean_pub.startswith("x25519_pk_"):
-            clean_pub = clean_pub[len("x25519_pk_") :]
-
-        if clean_pub:
-            pub_bytes = base64.urlsafe_b64decode(clean_pub.encode())
-            rec_pub = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
-            wrapped_for_member = wrap_vault_key_for_public_key(raw_vault_key, rec_pub)
-        else:
-            wrapped_for_member = master_fernet.encrypt(raw_vault_key)
-
-        now = int(time.time())
-        conn.execute(
-            "INSERT INTO members (user_id, user_name, role, wrapped_key, added_at, public_key, signing_public_key) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (target_user_id, target_user_name, role, wrapped_for_member, now, clean_pub or "", target_signing_key),
+        x_b64 = _normalize_x25519_pk(target_public_key)
+        self._v2_change(
+            vault_name,
+            master_fernet,
+            lambda v2, sg, k: v2.add_member(
+                sg, k, target_user_id, target_user_name, role, target_signing_key or "", x_b64
+            ),
         )
-        conn.commit()
-        conn.close()
-
         self._log_audit(
             vault_name,
-            identity["user_id"],
+            get_user_identity()["user_id"],
             "add_member",
             target_user_id,
             f"Added {target_user_name} as {role}",
         )
-        logger.info(f"Added member {target_user_name} ({target_user_id}) to vault '{vault_name}' as {role}")
 
     def remove_member(
         self,
@@ -1103,78 +899,13 @@ class VaultManager:
         self._check_permission(vault_name, "remove_member")
 
         identity = get_user_identity()
-        if target_user_id in identity_user_ids(identity):
+        if target_user_id == identity["user_id"]:
             raise ValueError("Cannot remove yourself from the vault")
         if master_fernet is None:
             raise PermissionError("Removing a member rotates the vault key; the master password is required.")
-        if self.is_v2_vault(vault_name):
-            res = self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.remove_member(sg, k, target_user_id))
-            self._log_audit(vault_name, identity["user_id"], "remove_member", target_user_id, "Removed and rotated")
-            return {"exposed": [e.label for e in res.exposure_report]}
-        exposed = [row[1] for row in self.list_secrets(vault_name)]
-
-        vault_dir = self._get_vault_dir(vault_name)
-        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-        conn = sqlite3.connect(db_path)
-
-        cursor = conn.execute("DELETE FROM members WHERE user_id = ?", (target_user_id,))
-        conn.commit()
-        conn.close()
-
-        if cursor.rowcount == 0:
-            raise ValueError(f"User '{target_user_id}' is not a member of vault '{vault_name}'")
-
-        self._log_audit(
-            vault_name,
-            identity["user_id"],
-            "remove_member",
-            target_user_id,
-            f"Removed user {target_user_id}",
-        )
-        logger.info(f"Removed member {target_user_id} from vault '{vault_name}'")
-
-        self.rotate_vault_key(vault_name, master_fernet)
-        return {"exposed": exposed}
-
-    def _reencrypt_vault_secrets(
-        self, conn: sqlite3.Connection, old_fernet: Fernet, new_fernet: Fernet
-    ) -> tuple[list[tuple[str, str]], list[str]]:
-        rows = conn.execute("SELECT id, value_encrypted FROM secrets").fetchall()
-        reencrypted: list[tuple[str, str]] = []
-        failed: list[str] = []
-        for sid, old_val_enc in rows:
-            try:
-                plain = old_fernet.decrypt(old_val_enc.encode()).decode()
-                reencrypted.append((new_fernet.encrypt(plain.encode()).decode(), sid))
-            except Exception as e:
-                logger.error(f"Failed to decrypt secret {sid} during key rotation: {e}")
-                failed.append(sid)
-        return reencrypted, failed
-
-    def _rewrap_vault_members(
-        self, conn: sqlite3.Connection, caller_user_id: str, new_raw_vault_key: bytes
-    ) -> tuple[list[tuple[bytes, str]], list[str], list[str]]:
-        other_members = conn.execute(
-            "SELECT user_id, public_key FROM members WHERE user_id != ?", (caller_user_id,)
-        ).fetchall()
-        rewrapped: list[tuple[bytes, str]] = []
-        missing_pubkeys: list[str] = []
-        failed_members: list[str] = []
-        for m_uid, m_pub in other_members:
-            if not m_pub or not m_pub.strip():
-                missing_pubkeys.append(m_uid)
-                continue
-            clean_pub = m_pub.strip()
-            if clean_pub.startswith("x25519_pk_"):
-                clean_pub = clean_pub[len("x25519_pk_") :]
-            try:
-                pub_bytes = base64.urlsafe_b64decode(clean_pub.encode())
-                rec_pub = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
-                rewrapped.append((wrap_vault_key_for_public_key(new_raw_vault_key, rec_pub), m_uid))
-            except Exception as e:
-                logger.warning(f"Could not re-wrap key for member {m_uid}: {e}")
-                failed_members.append(m_uid)
-        return rewrapped, missing_pubkeys, failed_members
+        res = self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.remove_member(sg, k, target_user_id))
+        self._log_audit(vault_name, identity["user_id"], "remove_member", target_user_id, "Removed and rotated")
+        return {"exposed": [e.label for e in res.exposure_report]}
 
     def rotate_vault_key(self, vault_name: str, master_fernet: Fernet) -> dict:
         """
@@ -1183,112 +914,25 @@ class VaultManager:
         Caller must have 'rotate_key' permission (Admin).
         """
         self._check_permission(vault_name, "rotate_key")
-        old_fernet = self.unlock_vault(vault_name, master_fernet)
-        if self.is_v2_vault(vault_name):
-            res = self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.rotate(sg, k))
-            self._log_audit(
-                vault_name, get_user_identity()["user_id"], "rotate_key", vault_name, f"Epoch {res.new_state.key_epoch}"
-            )
-            return {
-                "secrets_reencrypted": len(res.exposure_report),
-                "members_rewrapped": len(res.new_state.wrapped_keys),
-            }
-
-        vault_dir = self._get_vault_dir(vault_name)
-        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-        conn = sqlite3.connect(db_path)
-
-        try:
-            conn.execute(SQL_ADD_PUBLIC_KEY_COLUMN)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass
-
-        identity = get_user_identity()
-        matched = _member_row(conn, identity, "role")
-        user_id = matched[0] if matched else identity["user_id"]
-
-        new_raw_vault_key = Fernet.generate_key()
-        new_vault_fernet = Fernet(new_raw_vault_key)
-
-        try:
-            reencrypted_secrets, failed_secrets = self._reencrypt_vault_secrets(conn, old_fernet, new_vault_fernet)
-            rewrapped_members, missing_pubkeys, failed_members = self._rewrap_vault_members(
-                conn, user_id, new_raw_vault_key
-            )
-
-            reasons = []
-            if failed_secrets:
-                reasons.append(f"failed to decrypt secrets: {', '.join(failed_secrets)}")
-            if missing_pubkeys:
-                reasons.append(f"members missing public_key: {', '.join(missing_pubkeys)}")
-            if failed_members:
-                reasons.append(f"invalid public_key for members: {', '.join(failed_members)}")
-            if reasons:
-                raise ValueError(f"Atomic key rotation aborted ({'; '.join(reasons)})")
-
-            caller_wrapped = master_fernet.encrypt(new_raw_vault_key)
-            conn.execute("BEGIN IMMEDIATE")
-            for new_val_enc, sid in reencrypted_secrets:
-                conn.execute("UPDATE secrets SET value_encrypted = ? WHERE id = ?", (new_val_enc, sid))
-            conn.execute("UPDATE members SET wrapped_key = ? WHERE user_id = ?", (caller_wrapped, user_id))
-            for m_wrapped, m_uid in rewrapped_members:
-                conn.execute("UPDATE members SET wrapped_key = ? WHERE user_id = ?", (m_wrapped, m_uid))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-        rewrapped_count = 1 + len(rewrapped_members)
-        secrets_count = len(reencrypted_secrets)
-
-        # Update cached fernet
-        self._vault_fernets[vault_name] = new_vault_fernet
-
-        # Log audit
+        self.unlock_vault(vault_name, master_fernet)
+        res = self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.rotate(sg, k))
         self._log_audit(
-            vault_name,
-            user_id,
-            "rotate_key",
-            vault_name,
-            f"Rotated vault key for {secrets_count} secrets and {rewrapped_count} members",
+            vault_name, get_user_identity()["user_id"], "rotate_key", vault_name, f"Epoch {res.new_state.key_epoch}"
         )
-        logger.info(f"Vault key rotated for '{vault_name}'")
-        return {"secrets_reencrypted": secrets_count, "members_rewrapped": rewrapped_count}
+        return {
+            "secrets_reencrypted": len(res.exposure_report),
+            "members_rewrapped": len(res.new_state.wrapped_keys),
+        }
 
     def set_member_role(self, vault_name: str, target_user_id: str, new_role: str, master_fernet: Fernet | None = None):
-        """Change a member's role in a vault (migrated vaults need master_fernet to sign it)."""
+        """Change a member's role in a vault (needs master_fernet to sign it)."""
         self._check_permission(vault_name, "set_role")
 
         if new_role not in [r.value for r in VaultRole]:
             raise ValueError(f"Invalid role: {new_role}. Must be one of: viewer, editor, admin")
-        if self.is_v2_vault(vault_name):
-            self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.set_role(sg, k, target_user_id, new_role))
-            self._log_audit(
-                vault_name, get_user_identity()["user_id"], "set_role", target_user_id, f"Changed role to {new_role}"
-            )
-            return
-
-        vault_dir = self._get_vault_dir(vault_name)
-        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-        conn = sqlite3.connect(db_path)
-
-        cursor = conn.execute("UPDATE members SET role = ? WHERE user_id = ?", (new_role, target_user_id))
-        conn.commit()
-        conn.close()
-
-        if cursor.rowcount == 0:
-            raise ValueError(f"User '{target_user_id}' is not a member of vault '{vault_name}'")
-
-        identity = get_user_identity()
+        self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.set_role(sg, k, target_user_id, new_role))
         self._log_audit(
-            vault_name,
-            identity["user_id"],
-            "set_role",
-            target_user_id,
-            f"Changed role to {new_role}",
+            vault_name, get_user_identity()["user_id"], "set_role", target_user_id, f"Changed role to {new_role}"
         )
 
     def list_members(self, vault_name: str) -> list[dict]:
@@ -1360,11 +1004,6 @@ class VaultManager:
     ) -> dict:
         """Link a new device for target_user_id: a signed add_device op wrapping the vault key for it."""
         self._check_permission(vault_name, "list_secrets")
-        if not self.is_v2_vault(vault_name):
-            raise ValueError(
-                f"Vault '{vault_name}' uses the v1 format, which can't give a linked device access. "
-                f"Run 'sinduk migrate {vault_name}' first."
-            )
         identity = get_user_identity()
         caller_id = identity["user_id"]
         if caller_id != target_user_id:
@@ -1385,12 +1024,11 @@ class VaultManager:
             (device_id, target_user_id, device_name, ed25519_pk, x25519_pk, wrapped, now),
         )
         conn.commit()
-        if self.is_v2_vault(vault_name):
-            self._v2_change(
-                vault_name,
-                master_fernet,
-                lambda v2, sg, k: v2.add_device(sg, k, target_user_id, device_id, ed25519_pk, x25519_pk),
-            )
+        self._v2_change(
+            vault_name,
+            master_fernet,
+            lambda v2, sg, k: v2.add_device(sg, k, target_user_id, device_id, ed25519_pk, x25519_pk),
+        )
         self._log_audit(vault_name, caller_id, "link_device", device_id, f"Linked device '{device_name}'")
         return {"vault": vault_name, "device_id": device_id, "user_id": target_user_id, "status": "active"}
 
@@ -1398,27 +1036,11 @@ class VaultManager:
         """
         Revoke a device and rotate the vault key, so it can't read anything written afterwards.
 
-        In a migrated vault the device is found in the signed log (any admin can revoke it, not
+        The device is found in the signed log (any admin can revoke it, not
         only the one who linked it); the local device table is updated only after the signed
         revoke_device + rotate_key ops are saved.
         """
         self._check_permission(vault_name, "rotate_key")
-        if self.is_v2_vault(vault_name):
-            return self._revoke_v2_device(vault_name, device_id, master_fernet)
-
-        conn = self._get_vault_conn(vault_name)
-        self._ensure_devices_table(conn)
-        row = conn.execute(
-            "SELECT user_id, device_name FROM vault_devices WHERE device_id = ?", (device_id,)
-        ).fetchone()
-        if not row:
-            raise ValueError(f"Device '{device_id}' not found in vault '{vault_name}'.")
-        rotation = self.rotate_vault_key(vault_name, master_fernet)
-        self._mark_device_revoked(conn, device_id)
-        self._log_audit(vault_name, get_user_identity()["user_id"], "revoke_device", device_id, f"Revoked '{row[1]}'")
-        return {"vault": vault_name, "device_id": device_id, "status": "revoked", "rotation": rotation}
-
-    def _revoke_v2_device(self, vault_name: str, device_id: str, master_fernet: Fernet) -> dict:
         from .core.trust import device_owner
 
         owner = device_owner(v2_vault.V2Vault(self._get_vault_dir(vault_name)).membership(), device_id)
@@ -1445,7 +1067,7 @@ class VaultManager:
 
     def list_devices(self, vault_name: str) -> list[dict]:
         """
-        List linked and revoked devices in vault_name. For a migrated vault the active devices
+        List linked and revoked devices in vault_name. The active devices
         come from the signed log; revoked ones from this machine's local record.
         """
         self._check_permission(vault_name, "list_secrets")
@@ -1466,8 +1088,6 @@ class VaultManager:
             }
             for r in rows
         }
-        if not self.is_v2_vault(vault_name):
-            return list(local.values())
         ms = v2_vault.V2Vault(self._get_vault_dir(vault_name)).membership()
         active = {
             dev_id: {
@@ -1696,66 +1316,12 @@ class VaultManager:
             )
         """)
 
-    def _record_revision(
-        self,
-        conn: sqlite3.Connection,
-        secret_id: str,
-        label: str,
-        value_encrypted: str,
-        secret_type: str,
-        author: str,
-        updated_at: int,
-        deleted: int = 0,
-    ) -> int:
-        self._ensure_revisions_table(conn)
-        max_rev = conn.execute(
-            "SELECT COALESCE(MAX(rev), 0) FROM secret_revisions WHERE vault_secret_id = ?",
-            (secret_id,),
-        ).fetchone()[0]
-        new_rev = int(max_rev) + 1
-        conn.execute(
-            "INSERT INTO secret_revisions "
-            "(vault_secret_id, rev, label, value_encrypted, type, author, updated_at, deleted) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (secret_id, new_rev, label, value_encrypted, secret_type, author, updated_at, deleted),
-        )
-        return new_rev
-
     def save_secret(self, vault_name: str, label: str, secret: str, secret_type: str, master_fernet: Fernet):
         """Save a secret to a vault."""
         self._check_permission(vault_name, "create_secret")
-        if self.is_v2_vault(vault_name):
-            new_id = uuid.uuid4().hex[:8]
-            self._v2_change(
-                vault_name, master_fernet, lambda v2, sg, k: v2.put(sg, k, new_id, label, secret_type, secret)
-            )
-            self._log_audit(vault_name, get_user_identity()["user_id"], "create", new_id, f"Created secret '{label}'")
-            return new_id
-        vault_fernet = self.unlock_vault(vault_name, master_fernet)
-
-        identity = get_user_identity()
-        user_id = identity.get("user_id", "")
-        encrypted = vault_fernet.encrypt(secret.encode()).decode()
-        now = int(time.time())
         new_id = uuid.uuid4().hex[:8]
-
-        conn = self._get_vault_conn(vault_name)
-        conn.execute(
-            "INSERT INTO secrets (id, label, value_encrypted, type, created_by, creation_time, update_time) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (new_id, label, encrypted, secret_type, user_id, now, now),
-        )
-        self._record_revision(conn, new_id, label, encrypted, secret_type, user_id, now, deleted=0)
-        conn.commit()
-
-        self._log_audit(
-            vault_name,
-            user_id,
-            "create",
-            new_id,
-            f"Created secret '{label}'",
-        )
-        logger.info("Secret saved to vault")
+        self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.put(sg, k, new_id, label, secret_type, secret))
+        self._log_audit(vault_name, get_user_identity()["user_id"], "create", new_id, f"Created secret '{label}'")
         return new_id
 
     def get_secret(self, vault_name: str, secret_id: str, master_fernet: Fernet | None = None) -> dict | None:
@@ -1812,104 +1378,24 @@ class VaultManager:
     def update_secret(self, vault_name: str, secret_id: str, new_value: str, master_fernet: Fernet):
         """Update an existing secret in a vault."""
         self._check_permission(vault_name, "update_secret")
-        vault_fernet = self.unlock_vault(vault_name, master_fernet)
-        if self.is_v2_vault(vault_name):
-            row = (
-                self._get_vault_conn(vault_name)
-                .execute("SELECT label, type FROM secrets WHERE id = ?", (secret_id,))
-                .fetchone()
-            )
-            if not row:
-                raise ValueError(f"Secret with ID '{secret_id}' not found in vault '{vault_name}'")
-            self._v2_change(
-                vault_name, master_fernet, lambda v2, sg, k: v2.put(sg, k, secret_id, row[0], row[1], new_value)
-            )
-            self._log_audit(vault_name, get_user_identity()["user_id"], "update", secret_id, "Updated secret value")
-            return
-
-        encrypted = vault_fernet.encrypt(new_value.encode()).decode()
-        now = int(time.time())
-        identity = get_user_identity()
-        user_id = identity.get("user_id", "")
-
-        conn = self._get_vault_conn(vault_name)
-        existing = conn.execute(
-            "SELECT label, value_encrypted, type, created_by, update_time FROM secrets WHERE id = ?",
-            (secret_id,),
-        ).fetchone()
-        if not existing:
-            raise ValueError(f"Secret with ID '{secret_id}' not found in vault '{vault_name}'")
-
-        self._ensure_revisions_table(conn)
-        rev_count = conn.execute(
-            "SELECT COUNT(*) FROM secret_revisions WHERE vault_secret_id = ?",
-            (secret_id,),
-        ).fetchone()[0]
-        if rev_count == 0:
-            self._record_revision(
-                conn,
-                secret_id,
-                existing[0],
-                existing[1],
-                existing[2],
-                existing[3] or user_id,
-                int(existing[4] or now),
-                deleted=0,
-            )
-
-        conn.execute(
-            "UPDATE secrets SET value_encrypted = ?, update_time = ? WHERE id = ?",
-            (encrypted, now, secret_id),
+        self.unlock_vault(vault_name, master_fernet)
+        row = (
+            self._get_vault_conn(vault_name)
+            .execute("SELECT label, type FROM secrets WHERE id = ?", (secret_id,))
+            .fetchone()
         )
-        self._record_revision(conn, secret_id, existing[0], encrypted, existing[2], user_id, now, deleted=0)
-        conn.commit()
-
-        self._log_audit(vault_name, user_id, "update", secret_id, "Updated secret value")
-        logger.info(f"Secret {secret_id} updated in vault '{vault_name}'")
+        if not row:
+            raise ValueError(f"Secret with ID '{secret_id}' not found in vault '{vault_name}'")
+        self._v2_change(
+            vault_name, master_fernet, lambda v2, sg, k: v2.put(sg, k, secret_id, row[0], row[1], new_value)
+        )
+        self._log_audit(vault_name, get_user_identity()["user_id"], "update", secret_id, "Updated secret value")
 
     def delete_secret(self, vault_name: str, secret_id: str, master_fernet: Fernet | None = None):
-        """Delete a secret by ID from a vault (migrated vaults need master_fernet to sign the tombstone)."""
+        """Delete a secret by ID from a vault (needs master_fernet to sign the tombstone)."""
         self._check_permission(vault_name, "delete_secret")
-        if self.is_v2_vault(vault_name):
-            self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.delete(sg, k, secret_id))
-            self._log_audit(vault_name, get_user_identity()["user_id"], "delete", secret_id, "Deleted secret")
-            return
-
-        conn = self._get_vault_conn(vault_name)
-        existing = conn.execute(
-            "SELECT label, value_encrypted, type, created_by, update_time FROM secrets WHERE id = ?",
-            (secret_id,),
-        ).fetchone()
-        if not existing:
-            raise ValueError(f"Secret with ID '{secret_id}' not found in vault '{vault_name}'")
-
-        now = int(time.time())
-        identity = get_user_identity()
-        user_id = identity.get("user_id", "")
-
-        self._ensure_revisions_table(conn)
-        rev_count = conn.execute(
-            "SELECT COUNT(*) FROM secret_revisions WHERE vault_secret_id = ?",
-            (secret_id,),
-        ).fetchone()[0]
-        if rev_count == 0:
-            self._record_revision(
-                conn,
-                secret_id,
-                existing[0],
-                existing[1],
-                existing[2],
-                existing[3] or user_id,
-                int(existing[4] or now),
-                deleted=0,
-            )
-
-        conn.execute("DELETE FROM secrets WHERE id = ?", (secret_id,))
-        self._record_revision(conn, secret_id, existing[0], "", existing[2], user_id, now, deleted=1)
-        conn.commit()
-
-        self._log_audit(vault_name, user_id, "delete", secret_id, "Deleted secret")
-        logger.info(f"Secret {secret_id} deleted from vault '{vault_name}'")
+        self._v2_change(vault_name, master_fernet, lambda v2, sg, k: v2.delete(sg, k, secret_id))
+        self._log_audit(vault_name, get_user_identity()["user_id"], "delete", secret_id, "Deleted secret")
 
     def _resolve_revision_secret_id(self, conn: sqlite3.Connection, label_or_id: str) -> str:
         """Resolve a secret ID or label from revisions or active secrets."""
@@ -1990,40 +1476,13 @@ class VaultManager:
         plaintext = vault_fernet.decrypt(old_enc.encode()).decode()
         identity = get_user_identity()
         user_id = identity.get("user_id", "")
-        if self.is_v2_vault(vault_name):
-            rec = self._v2_change(
-                vault_name, master_fernet, lambda v2, sg, k: v2.put(sg, k, secret_id, label, stype, plaintext)
-            )
-            self._log_audit(
-                vault_name, user_id, "rollback", secret_id, f"Rolled back '{label}' to rev {rev} (new rev {rec['rev']})"
-            )
-            return {"id": secret_id, "label": label, "rolled_back_to": rev, "new_rev": int(rec["rev"])}
-        new_enc = vault_fernet.encrypt(plaintext.encode()).decode()
-        now = int(time.time())
-
-        exists = conn.execute("SELECT 1 FROM secrets WHERE id = ?", (secret_id,)).fetchone()
-        if exists:
-            conn.execute(
-                "UPDATE secrets SET value_encrypted = ?, update_time = ? WHERE id = ?",
-                (new_enc, now, secret_id),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO secrets (id, label, value_encrypted, type, created_by, creation_time, update_time) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (secret_id, label, new_enc, stype, user_id, now, now),
-            )
-        new_rev = self._record_revision(conn, secret_id, label, new_enc, stype, user_id, now, deleted=0)
-        conn.commit()
-
-        self._log_audit(
-            vault_name,
-            user_id,
-            "rollback",
-            secret_id,
-            f"Rolled back '{label}' to rev {rev} (new rev {new_rev})",
+        rec = self._v2_change(
+            vault_name, master_fernet, lambda v2, sg, k: v2.put(sg, k, secret_id, label, stype, plaintext)
         )
-        return {"id": secret_id, "label": label, "rolled_back_to": rev, "new_rev": new_rev}
+        self._log_audit(
+            vault_name, user_id, "rollback", secret_id, f"Rolled back '{label}' to rev {rev} (new rev {rec['rev']})"
+        )
+        return {"id": secret_id, "label": label, "rolled_back_to": rev, "new_rev": int(rec["rev"])}
 
     def compact_vault(
         self,
@@ -2241,57 +1700,9 @@ class VaultManager:
                 vault_name, description=data.get("vault", {}).get("description", ""), master_fernet=master_fernet
             )
 
-        vault_fernet = self.unlock_vault(vault_name, master_fernet)
-        conn = self._get_vault_conn(vault_name)
         identity = get_user_identity()
         stats = {"imported": 0, "skipped": 0, "errors": 0}
-        if self.is_v2_vault(vault_name):
-            self._v2_change(vault_name, master_fernet, lambda v2, sg, k: _v2_import(v2, sg, k, records, merge, stats))
-            records = []
-
-        for rec in records:
-            try:
-                existing = conn.execute("SELECT id FROM secrets WHERE id = ?", (rec["id"],)).fetchone()
-                encrypted = vault_fernet.encrypt(rec["secret"].encode()).decode()
-
-                if existing:
-                    if merge:
-                        stats["skipped"] += 1
-                        continue
-                    conn.execute(
-                        "UPDATE secrets SET label=?, value_encrypted=?, type=?, "
-                        "created_by=?, creation_time=?, update_time=? WHERE id=?",
-                        (
-                            rec["label"],
-                            encrypted,
-                            rec["type"],
-                            rec.get("created_by", ""),
-                            rec["creation_time"],
-                            rec["update_time"],
-                            rec["id"],
-                        ),
-                    )
-                else:
-                    conn.execute(
-                        "INSERT INTO secrets "
-                        "(id, label, value_encrypted, type, created_by, creation_time, update_time) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            rec["id"],
-                            rec["label"],
-                            encrypted,
-                            rec["type"],
-                            rec.get("created_by", identity.get("user_id", "")),
-                            rec["creation_time"],
-                            rec["update_time"],
-                        ),
-                    )
-                stats["imported"] += 1
-            except Exception as e:
-                logger.error(f"Error importing vault secret {rec.get('id')}: {e}")
-                stats["errors"] += 1
-
-        conn.commit()
+        self._v2_change(vault_name, master_fernet, lambda v2, sg, k: _v2_import(v2, sg, k, records, merge, stats))
 
         self._log_audit(
             vault_name,
@@ -2301,204 +1712,6 @@ class VaultManager:
             f"Imported {stats['imported']} secrets from backup",
         )
         return stats
-
-    # ------------------------------------------------------------------
-    # Vault v2 Migration (sinduk migrate)
-    # ------------------------------------------------------------------
-
-    def _ensure_v2_device_identity(self, master_fernet: Fernet) -> dict:
-        from .core.identity import generate_device_identity
-
-        identity = get_user_identity()
-        if "encrypted_ed25519_sk" not in identity or "encrypted_x25519_sk" not in identity:
-            v2_ident = generate_device_identity(identity.get("user_name", "admin"), master_fernet)
-            # The v2 user_id is the signing-key fingerprint. Keep the old id: vaults that are
-            # not migrated yet still list this user under it.
-            legacy = [i for i in identity_user_ids(identity) if i != v2_ident["user_id"]]
-            identity = {**identity, **v2_ident, "legacy_user_ids": legacy}
-            with open(USER_IDENTITY_PATH, "w", encoding="utf-8") as f:
-                json.dump(identity, f, indent=2)
-        return identity
-
-    def _migrate_v2_members(
-        self,
-        member_rows: list[tuple],
-        skip_uids: set[str],
-        vault_id: str,
-        admin_uid: str,
-        ed_priv,
-        new_aead_key: bytes,
-        ops: list[dict],
-    ) -> list[str]:
-        """
-        Append signed add_member ops for members that can be carried into the v2 log.
-
-        A v2 member is identified by the fingerprint of an Ed25519 signing key. Members added
-        from a sinduk_id have that key stored; older rows hold only an X25519 key and a random
-        user_id, so they are returned as pending_rekey and must share a sinduk_id again.
-        """
-        from .core.identity import derive_user_id
-        from .core.membership import create_signed_op, op_hash
-
-        pending_rekey: list[str] = []
-        for m_uid, m_name, m_role, m_pub, m_sign in member_rows:
-            if m_uid in skip_uids:
-                continue
-            x_pub = (m_pub or "").strip()
-            if x_pub.startswith("x25519_pk_"):
-                x_pub = x_pub[len("x25519_pk_") :]
-            try:
-                ed_raw = _b64u_decode(m_sign or "")
-                x_raw = _b64u_decode(x_pub)
-                if not x_raw or derive_user_id(ed_raw) != m_uid:
-                    raise ValueError("no matching signing key")
-            except Exception:
-                pending_rekey.append(m_uid)
-                continue
-            rec_pub = x25519.X25519PublicKey.from_public_bytes(x_raw)
-            wrapped = _b64u_encode(wrap_vault_key_for_public_key(new_aead_key, rec_pub))
-            add_op = create_signed_op(
-                "add_member",
-                vault_id,
-                len(ops),
-                op_hash(ops[-1]),
-                admin_uid,
-                ed_priv,
-                m_uid,
-                role=m_role,
-                public_keys={"ed25519": _b64u_encode(ed_raw), "x25519": _b64u_encode(x_raw), "name": m_name or m_uid},
-                wraps={m_uid: wrapped},
-            )
-            ops.append(add_op)
-        return pending_rekey
-
-    def migrate_vault_to_v2(self, vault_name: str, master_fernet: Fernet) -> dict:
-        """
-        Migrate an existing v2.x vault to signed v3.0 format (epoch 1 AEAD + genesis op).
-        Members without an X25519 public key are marked as pending_rekey.
-        """
-        from .core.crypto import generate_vault_aead_key
-        from .core.identity import load_device_keys
-        from .core.membership import create_signed_op, replay_membership_log
-        from .core.records import create_signed_record
-
-        self._check_permission(vault_name, "rotate_key")
-        if self.is_v2_vault(vault_name):
-            raise ValueError(f"Vault '{vault_name}' is already migrated.")
-        old_fernet = self.unlock_vault(vault_name, master_fernet)
-        meta = self.get_vault(vault_name)
-        if not meta:
-            raise ValueError(f"Vault '{vault_name}' not found")
-
-        identity = self._ensure_v2_device_identity(master_fernet)
-        legacy_uids = set(identity.get("legacy_user_ids", []))
-        ed_priv, x_priv = load_device_keys(identity, master_fernet)
-        admin_uid = identity["user_id"]
-        admin_dev_id = identity["device_id"]
-
-        vault_dir = self._get_vault_dir(vault_name)
-        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
-        conn = sqlite3.connect(db_path)
-        secret_rows = conn.execute("SELECT id, label, value_encrypted, type, update_time FROM secrets").fetchall()
-        self._ensure_revisions_table(conn)
-        # Continue each record's revision numbers after its local history
-        next_rev = {
-            str(sid): int(rev) + 1
-            for sid, rev in conn.execute("SELECT vault_secret_id, MAX(rev) FROM secret_revisions GROUP BY 1")
-        }
-        try:
-            conn.execute(SQL_ADD_SIGNING_KEY_COLUMN)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass
-        member_rows = conn.execute(
-            "SELECT user_id, user_name, role, public_key, signing_public_key FROM members"
-        ).fetchall()
-        conn.close()
-
-        new_aead_key = generate_vault_aead_key()
-        wraps: dict[str, str] = {
-            admin_uid: _b64u_encode(wrap_vault_key_for_public_key(new_aead_key, x_priv.public_key()))
-        }
-        pub_info = {
-            "ed25519": identity["ed25519_pk"],
-            "x25519": identity["x25519_pk"],
-            "name": identity.get("user_name", "admin"),
-        }
-        genesis = create_signed_op(
-            "genesis",
-            meta["id"],
-            0,
-            "",
-            admin_uid,
-            ed_priv,
-            admin_uid,
-            role="admin",
-            public_keys=pub_info,
-            key_epoch=1,
-            wraps=wraps,
-        )
-        ops = [genesis]
-        pending_rekey = self._migrate_v2_members(
-            member_rows, {admin_uid, *legacy_uids}, meta["id"], admin_uid, ed_priv, new_aead_key, ops
-        )
-
-        v2_records = [
-            create_signed_record(
-                new_aead_key,
-                vault_id=meta["id"],
-                record_id=sid,
-                rev=next_rev.get(str(sid), 1),
-                key_epoch=1,
-                author_user_id=admin_uid,
-                author_device_id=admin_dev_id,
-                author_ed_priv=ed_priv,
-                label=label,
-                secret_type=stype or "token",
-                value=old_fernet.decrypt(val_enc.encode()).decode(),
-                timestamp=utime,
-            )
-            for sid, label, val_enc, stype, utime in secret_rows
-        ]
-
-        # Refuse to write a log this client could not itself verify, and pin it as trusted.
-        from .core.trust import trust_from_log
-
-        trust = trust_from_log(ops, replay_membership_log(ops, expected_vault_id=meta["id"]))
-
-        # The state is written first: from then on the vault is v2. Rebuilding the SQLite
-        # view re-encrypts local history from the v1 key to the v2 view key; if that is
-        # interrupted, the next unlock rebuilds the view (history may then be dropped).
-        os.makedirs(vault_dir, exist_ok=True)
-        with open(v2_vault.state_path(vault_dir) + ".new", "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "vault_id": meta["id"],
-                    "membership_log": ops,
-                    "records": v2_records,
-                    "pending_rekey": pending_rekey,
-                    "bundle_seq": 0,
-                    "last_bundle_hash": "",
-                    "trust": trust.to_dict(),
-                },
-                f,
-                indent=2,
-            )
-        os.replace(v2_vault.state_path(vault_dir) + ".new", v2_vault.state_path(vault_dir))
-        conn = sqlite3.connect(db_path)
-        try:
-            v2_vault.V2Vault(vault_dir).materialize(conn, new_aead_key, previous_view=old_fernet)
-        finally:
-            conn.close()
-        self._cache_local_vault_key(db_path, admin_uid, new_aead_key, master_fernet)
-        self._vault_fernets.pop(vault_name, None)
-
-        return {
-            "vault_id": meta["id"],
-            "records_migrated": len(v2_records),
-            "pending_rekey": pending_rekey,
-            "key_epoch": 1,
-        }
 
     # ------------------------------------------------------------------
     # Vault Sync Status Tracking

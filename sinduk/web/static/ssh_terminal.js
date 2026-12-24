@@ -105,9 +105,9 @@ async function copySSHOutput() {
     }
     try {
         await navigator.clipboard.writeText(text);
-        showToast('📋 Terminal output copied!');
+        showToast('Terminal output copied!');
     } catch {
-        showToast('❌ Clipboard access denied', 'error');
+        showToast('Clipboard access denied', 'error');
     }
 }
 
@@ -212,7 +212,7 @@ function _hideFontControls() {
     const _origClose = globalThis.closeSSHModal;
     globalThis.closeSSHModal = function closeSSHModal() {
         _exitFullscreenIfActive();
-        _origClose?.();
+        return _origClose?.();
     };
 
     /**

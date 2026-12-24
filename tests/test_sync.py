@@ -93,14 +93,7 @@ class TestSyncCliCommands:
         )
         shared_dir = str(tmp_path / "shared_cloud")
 
-        # A v1 vault no longer syncs: nothing is written under a password (#146)
-        push_v1 = runner.invoke(cli, ["sync", "push", "team-dev", "--to", shared_dir])
-        assert push_v1.exit_code == 0
-        assert "sinduk migrate team-dev" in push_v1.output
-        assert not os.path.exists(shared_dir) or not os.listdir(shared_dir)
-
-        # After migrating, push writes a signed Bundle v2
-        vm.migrate_vault_to_v2("team-dev", master_fernet)
+        # Push writes a signed Bundle v2
         push_res = runner.invoke(cli, ["sync", "push", "team-dev", "--to", shared_dir])
         assert push_res.exit_code == 0, push_res.output
         assert "Pushed Bundle v2 'team-dev' (seq 1)" in push_res.output
@@ -122,30 +115,6 @@ class TestSyncCliCommands:
         assert pull_res.exit_code == 0, pull_res.output
         assert "already up to date" in pull_res.output
 
-    def test_legacy_v1_file_is_still_importable_read_only(
-        self, runner, isolated_pacli_dir, master_fernet, user_identity, tmp_path, monkeypatch
-    ):
-        vm = VaultManager()
-        vm.create_vault("old-dev", master_fernet=master_fernet)
-        vm.save_secret("old-dev", "k", "v", "password", master_fernet)
-        legacy_dir = tmp_path / "legacy"
-        legacy_dir.mkdir()
-        (legacy_dir / "old-dev.sinduk").write_bytes(vm.export_vault_backup("old-dev", "pw", master_fernet))
-
-        monkeypatch.setattr("sinduk.store.SecretStore.is_master_set", lambda self: True)
-        monkeypatch.setattr(
-            "sinduk.store.SecretStore.require_fernet",
-            lambda self, *args, **kwargs: setattr(self, "fernet", master_fernet),
-        )
-        status = runner.invoke(cli, ["sync", "status", "old-dev", "--path", str(legacy_dir)])
-        assert "Legacy v1 sync file" in status.output
-        res = runner.invoke(
-            cli, ["sync", "pull", "old-dev", "--from", str(legacy_dir), "--password", "pw", "--overwrite"]
-        )
-        assert res.exit_code == 0, res.output
-        assert "read-only" in res.output
-        assert "Pulled vault 'old-dev'" in res.output
-
     def test_sync_pull_file_not_found(
         self, runner, isolated_pacli_dir, master_fernet, user_identity, tmp_path, monkeypatch
     ):
@@ -156,9 +125,9 @@ class TestSyncCliCommands:
         )
 
         shared_dir = str(tmp_path / "empty_cloud")
-        res = runner.invoke(cli, ["sync", "pull", "team-missing", "--from", shared_dir, "--password", "testpass"])
+        res = runner.invoke(cli, ["sync", "pull", "team-missing", "--from", shared_dir])
         assert res.exit_code == 0
-        assert "File not found" in res.output
+        assert "No Bundle v2" in res.output
 
 
 class TestAutoSyncHelpers:

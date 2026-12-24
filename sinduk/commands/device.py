@@ -16,7 +16,7 @@ from ..decorators import master_password_required
 from ..helpers import resolve_vault_target
 from ..log import get_logger
 from ..store import SecretStore
-from ..sync_client import resolve_server_params
+from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
 from .. import vault as vault_mod
 from ..vault import VaultManager, VaultRole, get_user_identity
 
@@ -107,65 +107,77 @@ def _authorize_pairing(pairing_code: str, target_vault, all_vaults: bool, as_jso
     store = SecretStore()
     if not store.is_master_set():
         raise click.ClickException("Master password not set. Run 'sinduk init' first.")
+    if not target_vault and not all_vaults:
+        raise click.ClickException(
+            "Choose what the new device may open: --vault <name> (or --project and --env) for one vault, "
+            "or --all for every vault you have."
+        )
     fernet = store.require_fernet()
-
-    try:
-        decoded = decode_device_pairing_code(pairing_code)
-    except ValueError as e:
-        raise click.ClickException(str(e))
-    # The safety code is computed here from the keys in the code, so a swapped code shows a
-    # different number than the new device displays.
-    click.echo(f"🔒 Safety code for '{decoded['device_name']}': {decoded['safety_code']}", err=as_json)
-    if not yes and not click.confirm("Does it match the code shown on the new device?", err=as_json):
-        raise click.ClickException("Not linked.")
+    device = _confirm_pairing_code(pairing_code, as_json, yes)
 
     vm = VaultManager()
     target_user_id = identity["user_id"]
     vaults_to_link = [target_vault] if target_vault else [v["name"] for v in vm.list_vaults()]
-    if not vaults_to_link and not all_vaults:
-        raise click.ClickException("Specify --vault / --project+--env or create a vault first.")
-
-    results, skipped = [], []
-    for vname in vaults_to_link:
-        try:
-            results.append(
-                vm.link_device(
-                    vname,
-                    target_user_id=target_user_id,
-                    device_id=decoded["device_id"],
-                    device_name=decoded["device_name"],
-                    ed25519_pk=decoded["ed25519_pk"],
-                    x25519_pk=decoded["x25519_pk"],
-                    master_fernet=fernet,
-                )
-            )
-        except (ValueError, PermissionError) as e:
-            if target_vault:
-                raise click.ClickException(str(e))
-            skipped.append({"vault": vname, "error": str(e)})
+    if not vaults_to_link:
+        raise click.ClickException("There are no vaults on this computer to link the device to.")
+    linked, skipped = _link_device_in_vaults(vm, vaults_to_link, device, target_user_id, fernet)
+    if target_vault and skipped:
+        raise click.ClickException(skipped[0]["error"])
 
     if as_json:
-        click.echo(json.dumps({"device_id": decoded["device_id"], "linked": results, "skipped": skipped}, indent=2))
+        click.echo(json.dumps({"device_id": device["device_id"], "linked": linked, "skipped": skipped}, indent=2))
         return
-    click.echo(f"✅ Linked device '{decoded['device_name']}' ({decoded['device_id']}) in {len(results)} vault(s).")
+    click.echo(f"✅ Linked device '{device['device_name']}' ({device['device_id']}) in {len(linked)} vault(s).")
     for item in skipped:
         click.echo(f"   ⏭️  {item['vault']}: {item['error']}")
     click.echo("\nPush those vaults, then on the new device run:")
     click.echo(f"   sinduk device link --owner {target_user_id}")
 
 
+def _confirm_pairing_code(pairing_code: str, as_json: bool, yes: bool) -> dict:
+    """Decode the new device's code and have the user compare its safety code."""
+    try:
+        device = decode_device_pairing_code(pairing_code)
+    except ValueError as e:
+        raise click.ClickException(str(e))
+    # The safety code is computed here from the keys in the code, so a swapped code shows a
+    # different number than the new device displays.
+    click.echo(f"🔒 Safety code for '{device['device_name']}': {device['safety_code']}", err=as_json)
+    if not yes and not click.confirm("Does it match the code shown on the new device?", err=as_json):
+        raise click.ClickException("Not linked.")
+    return device
+
+
+def _link_device_in_vaults(
+    vm: VaultManager, vaults: list[str], device: dict, target_user_id: str, fernet
+) -> tuple[list[dict], list[dict]]:
+    """Link the device in each vault. Returns (linked, skipped); one failure doesn't stop the rest."""
+    linked, skipped = [], []
+    for vname in vaults:
+        try:
+            result = vm.link_device(
+                vname,
+                target_user_id=target_user_id,
+                device_id=device["device_id"],
+                device_name=device["device_name"],
+                ed25519_pk=device["ed25519_pk"],
+                x25519_pk=device["x25519_pk"],
+                master_fernet=fernet,
+            )
+            linked.append(result)
+        except (ValueError, PermissionError) as e:
+            skipped.append({"vault": vname, "error": str(e)})
+    return linked, skipped
+
+
 def _revoke_device_on_relay(server_url: str, token: str, device_id: str) -> bool:
     """Validate relay URL and device_id, then revoke the device on the Relay v2 API."""
     if not _SAFE_DEVICE_ID_RE.fullmatch(device_id):
         raise click.ClickException(f"Invalid device ID: '{device_id}'.")
-    parsed = urllib.parse.urlparse(server_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise click.ClickException(f"Invalid relay server URL: '{server_url}'.")
-    base_path = parsed.path.rstrip("/")
-    safe_dev = urllib.parse.quote(device_id, safe="")
-    url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, f"{base_path}/api/v2/org/devices/{safe_dev}/revoke", "", "")
-    )
+    base_url, err = _normalize_and_validate_server_url(server_url.strip())
+    if err or not base_url:
+        raise click.ClickException(err or f"Invalid relay server URL: '{server_url}'.")
+    url = f"{base_url}/api/v2/org/devices/{urllib.parse.quote(device_id, safe='')}/revoke"
     try:
         resp = requests.post(url, headers={"Authorization": f"Bearer {token}"}, timeout=10)  # NOSONAR
         return resp.status_code == 200

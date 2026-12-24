@@ -41,12 +41,15 @@ runs:
   steps:
     - name: Install sinduk
       shell: bash
+      env:
+        PACKAGE_SPEC: ${{ inputs.package-spec }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         if ! command -v sinduk >/dev/null 2>&1; then
-          if [ -n "${{ inputs.package-spec }}" ]; then
-            python -m pip install --quiet "${{ inputs.package-spec }}"
-          elif [ -f "${{ github.action_path }}/pyproject.toml" ]; then
-            python -m pip install --quiet "${{ github.action_path }}"
+          if [ -n "$PACKAGE_SPEC" ]; then
+            python -m pip install --quiet "$PACKAGE_SPEC"
+          elif [ -f "$ACTION_PATH/pyproject.toml" ]; then
+            python -m pip install --quiet "$ACTION_PATH"
           else
             python -m pip install --quiet sinduk
           fi
@@ -58,15 +61,19 @@ runs:
         SINDUK_IDENTITY: ${{ inputs.identity }}
         SINDUK_SYNC_SERVER: ${{ inputs.server }}
         SINDUK_SYNC_TOKEN: ${{ inputs.token }}
+        IN_VAULT: ${{ inputs.vault }}
+        IN_PROJECT: ${{ inputs.project }}
+        IN_ENV: ${{ inputs.env }}
+        IN_COMMAND: ${{ inputs.command }}
       run: |
         set -euo pipefail
         ARGS=()
-        if [ -n "${{ inputs.vault }}" ]; then
-          ARGS+=(--vault "${{ inputs.vault }}")
-        elif [ -n "${{ inputs.project }}" ] && [ -n "${{ inputs.env }}" ]; then
-          ARGS+=(--project "${{ inputs.project }}" --env "${{ inputs.env }}")
+        if [ -n "$IN_VAULT" ]; then
+          ARGS+=(--vault "$IN_VAULT")
+        elif [ -n "$IN_PROJECT" ] && [ -n "$IN_ENV" ]; then
+          ARGS+=(--project "$IN_PROJECT" --env "$IN_ENV")
         else
           echo "::error::Provide either 'vault' or both 'project' and 'env'."
           exit 1
         fi
-        sinduk run "${ARGS[@]}" -- bash -c "${{ inputs.command }}"
+        sinduk run "${ARGS[@]}" -- bash -c "$IN_COMMAND"

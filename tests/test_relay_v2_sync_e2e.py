@@ -21,7 +21,7 @@ from sinduk.server import SyncServerDB, create_sync_server_app
 from sinduk.server_storage import SQLiteMetaStore
 from tests.test_v2_live_state import Client, _add
 
-RELAY = "http://relay.test"
+RELAY = "https://relay.test"
 
 
 class _RelayRequests:
@@ -53,7 +53,6 @@ class _RelayRequests:
 
 @pytest.fixture
 def relay(tmp_path, monkeypatch):
-    monkeypatch.setenv("SINDUK_NO_MIGRATE_HINT", "1")
     db_path = tmp_path / "relay.db"
     db = SyncServerDB(db_path=str(db_path))
     flask_client = create_sync_server_app(db=db).test_client()
@@ -91,10 +90,6 @@ def test_two_clients_converge_through_the_relay_and_it_holds_nothing_decryptable
         vm.create_vault("prod", master_fernet=alice.fernet)
         vm.save_secret("prod", "DB_URL", "postgres://alice-secret", "token", alice.fernet)
 
-    # A v1 vault is refused: nothing goes to the relay under the token (#146 D1)
-    assert "sinduk migrate prod" in _sync(alice, relay, "push")
-    with alice.active() as vm:
-        vm.migrate_vault_to_v2("prod", alice.fernet)
     _add(alice, "prod", bob, "editor")
 
     assert "seq 1" in _sync(alice, relay, "push")
@@ -120,9 +115,9 @@ def test_two_clients_converge_through_the_relay_and_it_holds_nothing_decryptable
     assert set(bob.secrets("prod")) == {"DB_URL", "API_KEY", "FROM_BOB", "FROM_ALICE"}
     assert "Sequence:   4" in _sync(bob, relay, "status")
 
-    # The relay: no v1 blobs, only signed v2 bundles, and no plaintext anywhere in its DB
+    # The relay: no v1 blob table, only signed v2 bundles, and no plaintext anywhere in its DB
     conn = sqlite3.connect(relay.db_path)
-    assert conn.execute("SELECT COUNT(*) FROM vault_blobs").fetchone()[0] == 0
+    assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vault_blobs'").fetchone()
     blobs = [row[0] for row in conn.execute("SELECT blob FROM vault_blobs_v2")]
     conn.close()
     assert len(blobs) == 1 and blobs[0].startswith(BUNDLE_V2_MAGIC)
@@ -149,10 +144,6 @@ def test_web_auto_sync_uses_the_relay_v2_bundle(tmp_path, relay, monkeypatch):
         )
 
     configured(alice)
-    with alice.active():
-        assert auto_push_vault("prod", alice.fernet)["reason"] == "v1"
-    with alice.active() as vm:
-        vm.migrate_vault_to_v2("prod", alice.fernet)
     _add(alice, "prod", bob, "viewer")
     with alice.active():
         assert auto_push_vault("prod", alice.fernet) == {"synced": True, "version": 1, "updated": True}
@@ -189,11 +180,9 @@ def test_push_retries_on_a_concurrent_write_and_keeps_both_changes(tmp_path, mon
     from sinduk.core.transport import FolderTransport
     from sinduk.v2_sync import pull_v2, push_v2
 
-    monkeypatch.setenv("SINDUK_NO_MIGRATE_HINT", "1")
     alice, bob = Client(tmp_path, "alice"), Client(tmp_path, "bob")
     with alice.active() as vm:
         vm.create_vault("prod", master_fernet=alice.fernet)
-        vm.migrate_vault_to_v2("prod", alice.fernet)
     _add(alice, "prod", bob, "editor")
     shared, bobs_copy = FolderTransport(str(tmp_path / "shared")), FolderTransport(str(tmp_path / "bob-copy"))
     with alice.active():

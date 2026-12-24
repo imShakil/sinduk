@@ -13,7 +13,6 @@ import time
 import base64
 import pytest
 from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives.asymmetric import x25519
 from cryptography.hazmat.primitives import serialization
 
 from sinduk.vault import (
@@ -21,7 +20,7 @@ from sinduk.vault import (
     BUNDLE_MAGIC,
     BUNDLE_SALT_SIZE,
     set_user_identity,
-    get_user_private_key,
+    load_identity_keys,
 )
 
 
@@ -89,24 +88,22 @@ def test_bundle_salt_cross_machine_transfer(temp_sinduk_home, monkeypatch, tmp_p
     assert secs[0]["secret"] == "secret-token-12345"
 
 
-def test_user_identity_x25519_keypair(temp_sinduk_home):
-    """
-    Test that set_user_identity and ensure_user_keypair manage X25519 keypairs.
-    """
+def test_user_identity_keys_survive_a_rename(temp_sinduk_home):
+    """set_user_identity creates the device keys once; renaming keeps them."""
     master_fernet = Fernet(Fernet.generate_key())
     identity = set_user_identity("Alice", master_fernet=master_fernet)
-
-    assert "public_key" in identity
     assert "fingerprint" in identity
-    assert "encrypted_private_key" in identity
-    assert identity["has_fernet_enc"] is True
 
-    # Retrieve private key
-    priv = get_user_private_key(master_fernet)
-    assert isinstance(priv, x25519.X25519PrivateKey)
-
+    _, priv = load_identity_keys(identity, master_fernet)
     pub_bytes = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     assert base64.urlsafe_b64encode(pub_bytes).decode() == identity["public_key"]
+
+    renamed = set_user_identity("Alice B", master_fernet=master_fernet)
+    assert renamed["user_name"] == "Alice B"
+    for field in ("user_id", "public_key", "ed25519_pk", "encrypted_x25519_sk"):
+        assert renamed[field] == identity[field]
+    with pytest.raises(PermissionError, match="master password"):
+        load_identity_keys(renamed, None)
 
 
 def test_asymmetric_vault_key_wrapping(temp_sinduk_home, monkeypatch, tmp_path):
@@ -141,6 +138,7 @@ def test_asymmetric_vault_key_wrapping(temp_sinduk_home, monkeypatch, tmp_path):
         role="editor",
         master_fernet=alice_fernet,
         target_public_key=f"x25519_pk_{bob_pubkey}",
+        target_signing_key=bob_id["ed25519_pk"],
     )
 
     # 4. Now simulate Bob accessing the vault
@@ -189,7 +187,15 @@ def test_vault_key_rotation(temp_sinduk_home, monkeypatch, tmp_path):
     vm.save_secret("app-secrets", "key1", "secret1", "password", alice_fernet)
     vm.save_secret("app-secrets", "key2", "secret2", "password", alice_fernet)
 
-    vm.add_member("app-secrets", bob_id["user_id"], "Bob", "editor", alice_fernet, target_public_key=bob_pub)
+    vm.add_member(
+        "app-secrets",
+        bob_id["user_id"],
+        "Bob",
+        "editor",
+        alice_fernet,
+        target_public_key=bob_pub,
+        target_signing_key=bob_id["ed25519_pk"],
+    )
 
     # Perform Key Rotation
     res = vm.rotate_vault_key("app-secrets", alice_fernet)
@@ -220,26 +226,8 @@ def test_vault_key_rotation(temp_sinduk_home, monkeypatch, tmp_path):
     # Verify Bob is no longer a member
     monkeypatch.setattr("sinduk.vault.USER_IDENTITY_PATH", str(bob_dir / "user_identity.json"))
     vm_bob2 = VaultManager()
-    with pytest.raises(PermissionError, match="not a member"):
+    with pytest.raises(PermissionError, match="no longer a member"):
         vm_bob2.unlock_vault("app-secrets", bob_fernet)
-
-
-def test_direct_sinduk_id_onboarding_replaces_v1_invite(temp_sinduk_home):
-    """D7: Direct public-key onboarding replaces insecure v1 invite tokens."""
-    from sinduk.core.identity import decode_sinduk_id, generate_device_identity
-
-    alice_fernet = Fernet(Fernet.generate_key())
-    set_user_identity("Alice", master_fernet=alice_fernet)
-    vm = VaultManager()
-    vm.create_vault("collab-vault", description="Collaboration", master_fernet=alice_fernet)
-    assert not hasattr(vm, "create_vault_invite")
-    assert not hasattr(vm, "accept_vault_invite")
-
-    bob_fernet = Fernet(Fernet.generate_key())
-    bob_ident = generate_device_identity("Bob", bob_fernet)
-    pub = decode_sinduk_id(bob_ident["sinduk_id"])
-    assert pub.user_id == bob_ident["user_id"]
-    assert pub.name == "Bob"
 
 
 def test_vault_sync_status_tracking(temp_sinduk_home):
@@ -280,65 +268,9 @@ def test_vault_sync_status_tracking(temp_sinduk_home):
     assert st2["last_pull_at"] == now + 60
 
 
-def test_d5_atomic_rotation_rolls_back_on_corrupted_secret(temp_sinduk_home):
-    """D5: If any secret fails to decrypt during rotation, abort and leave vault key & valid secrets intact."""
-    import sqlite3
-
-    alice_fernet = Fernet(Fernet.generate_key())
-    set_user_identity("Alice", master_fernet=alice_fernet)
-
-    vm = VaultManager()
-    vm.create_vault("atomic-sec", master_fernet=alice_fernet)
-    vm.save_secret("atomic-sec", "good-key", "good-secret", "password", alice_fernet)
-
-    # Insert an unreadable/corrupted secret directly into vault.db
-    db_path = os.path.join(vm._get_vault_dir("atomic-sec"), "vault.db")
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "INSERT INTO secrets (id, label, value_encrypted, type, created_by, creation_time, update_time) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ("corrupt1", "bad-key", "not-valid-fernet-token", "password", "alice", 1000, 1000),
-    )
-    before_good_enc = conn.execute("SELECT value_encrypted FROM secrets WHERE label = 'good-key'").fetchone()[0]
-    conn.commit()
-    conn.close()
-
-    with pytest.raises(ValueError, match="corrupt1"):
-        vm.rotate_vault_key("atomic-sec", alice_fernet)
-
-    # Original ciphertext and vault key must be completely unchanged
-    conn = sqlite3.connect(db_path)
-    after_good_enc = conn.execute("SELECT value_encrypted FROM secrets WHERE label = 'good-key'").fetchone()[0]
-    conn.close()
-    assert after_good_enc == before_good_enc
-
-    vm2 = VaultManager()
-    items = vm2.get_secrets_by_label("atomic-sec", "good-key", alice_fernet)
-    assert len(items) == 1
-    assert items[0]["secret"] == "good-secret"
-
-
-def test_d5_atomic_rotation_blocks_member_without_public_key(temp_sinduk_home):
-    """D5: Rotation must abort if any remaining member lacks a public_key."""
-    alice_fernet = Fernet(Fernet.generate_key())
-    set_user_identity("Alice", master_fernet=alice_fernet)
-
-    vm = VaultManager()
-    vm.create_vault("atomic-mem", master_fernet=alice_fernet)
-    vm.save_secret("atomic-mem", "api-key", "v1", "token", alice_fernet)
-    vm.add_member("atomic-mem", "bob-no-pk", "Bob", "viewer", alice_fernet, target_public_key=None)
-
-    old_raw_key = vm.get_raw_vault_key("atomic-mem", alice_fernet)
-
-    with pytest.raises(ValueError, match="bob-no-pk"):
-        vm.rotate_vault_key("atomic-mem", alice_fernet)
-
-    assert vm.get_raw_vault_key("atomic-mem", alice_fernet) == old_raw_key
-
-
 def test_d10_runtime_dependencies_exclude_build_and_publish_tools():
     """D10: pip install sinduk must not pull build, publishing, or audit tools as runtime deps."""
-    import tomllib
+    tomllib = pytest.importorskip("tomllib")  # Python 3.11+
 
     pyproject_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "pyproject.toml")
     with open(pyproject_path, "rb") as f:

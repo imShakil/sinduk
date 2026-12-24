@@ -13,6 +13,7 @@ from ..decorators import master_password_required
 from ..log import get_logger
 
 logger = get_logger("sinduk.commands.team")
+CANCELLED_MSG = "Cancelled."
 NO_IDENTITY_MSG = "❌ No identity set. Run 'sinduk team init' first."
 NO_MASTER_KEY_MSG = "❌ Master key is not loaded."
 
@@ -34,7 +35,7 @@ def team_init():
 
     store = SecretStore()
     # The master key encrypts the identity's private keys and is needed to create the
-    # signing identity (sinduk_id) used by migrated vaults.
+    # signing identity (sinduk_id) that vaults are shared with.
     fernet = store.require_fernet() if store.is_master_set() else None
 
     user_name = click.prompt("Enter your display name (e.g., 'John Doe')")
@@ -52,7 +53,9 @@ def team_init():
         click.echo(f"   Public Key:  x25519_pk_{identity['public_key']}")
         click.echo(f"   Fingerprint: {identity.get('fingerprint', '—')}")
     click.echo("\n💡 Run 'sinduk team whoami' or 'sinduk team id' to view your identity.")
-    click.echo("   Teammates can invite you using 'sinduk team invite' or 'sinduk team add-member'.")
+    click.echo("   To join a vault, send your Sinduk ID to its admin. They run:")
+    click.echo("   sinduk team add-member <vault> --id <sinduk_id>")
+    click.echo("   or send you a join code from 'sinduk team invite'.")
 
 
 @team.command("whoami")
@@ -163,7 +166,7 @@ def create_vault(name, description):
         _try_auto_push(name, fernet)
         _warn_if_low_admins(vm, name)
         click.echo(f"\n💡 Use 'sinduk add --vault {name} ...' to add secrets to this vault.")
-        click.echo(f"   Use 'sinduk team add-member {name} <user-id>' to invite team members.")
+        click.echo(f"   Use 'sinduk team add-member {name} --id <sinduk_id>' to add team members.")
     except (ValueError, RuntimeError) as e:
         click.echo(f"❌ {e}")
 
@@ -255,7 +258,7 @@ def _display_trust(vm: VaultManager, name: str) -> None:
 
     vault_dir = vm._get_vault_dir(name)
     if not is_v2(vault_dir):
-        click.echo("   Format:       v1 (run 'sinduk migrate' to use signed v2 changes)")
+        click.echo("   Format:       unsupported (sinduk v2.1.0 or older); delete this vault and create it again")
         return
     v2 = V2Vault(vault_dir)
     ms = v2.membership()
@@ -267,15 +270,11 @@ def _display_trust(vm: VaultManager, name: str) -> None:
         click.echo(
             f"   ⚠️  {len(flagged)} secret(s) were readable by a removed member; update them: {', '.join(flagged)}"
         )
-    pending = v2.state.get("pending_rekey", [])
-    if pending:
-        click.echo(f"   ⚠️  Not carried into v2 (need a sinduk_id to re-add): {', '.join(pending)}")
 
 
 @team.command("add-member")
 @click.argument("vault_name")
-@click.argument("user_id", required=False, default=None)
-@click.option("--id", "sinduk_id", default=None, help="Member's 'sinduk_id_…' public identity string.")
+@click.option("--id", "sinduk_id", required=True, help="Member's 'sinduk_id_…' public identity string.")
 @click.option("--name", "-n", "user_name", default=None, help="Display name for the new member.")
 @click.option(
     "--role",
@@ -285,29 +284,22 @@ def _display_trust(vm: VaultManager, name: str) -> None:
     show_default=True,
     help="Role for the new member.",
 )
-@click.option("--pubkey", "-k", "public_key", default=None, help="Member's X25519 public key.")
 @master_password_required
-def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
-    """Add a member to a vault using their 'sinduk_id_…' or user ID."""
+def add_member(vault_name, sinduk_id, user_name, role):
+    """Add a member to a vault using the 'sinduk_id_…' they shared (sinduk team id)."""
     import base64
     from ..core.identity import _b64u_encode, decode_sinduk_id
 
-    if sinduk_id:
-        try:
-            pub_ident = decode_sinduk_id(sinduk_id)
-        except ValueError as e:
-            click.echo(f"❌ {e}")
-            return
-        user_id = pub_ident.user_id
-        user_name = user_name or pub_ident.name
-        public_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
-        signing_key = _b64u_encode(pub_ident.ed25519_pk)
-        click.echo(f"🔒 Safety code for {user_name} ({user_id}): {pub_ident.safety_code}")
-    elif not user_id or not user_name:
-        click.echo("❌ Provide '--id sinduk_id_…' or both USER_ID and '--name'.")
+    try:
+        pub_ident = decode_sinduk_id(sinduk_id)
+    except ValueError as e:
+        click.echo(f"❌ {e}")
         return
-    else:
-        signing_key = None
+    user_id = pub_ident.user_id
+    user_name = user_name or pub_ident.name
+    public_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
+    signing_key = _b64u_encode(pub_ident.ed25519_pk)
+    click.echo(f"🔒 Safety code for {user_name} ({user_id}): {pub_ident.safety_code}")
 
     store = SecretStore()
     store.require_fernet()
@@ -343,7 +335,7 @@ def remove_member(vault_name, user_id):
     vm = VaultManager()
     try:
         if not click.confirm(f"Remove user '{user_id}' from vault '{vault_name}'?"):
-            click.echo("Cancelled.")
+            click.echo(CANCELLED_MSG)
             return
         res = vm.remove_member(vault_name, user_id, master_fernet=fernet)
         click.echo(f"✅ Removed {user_id} from vault '{vault_name}'.")
@@ -379,7 +371,7 @@ def rotate_key_cmd(vault_name):
     vm = VaultManager()
     try:
         if not click.confirm(f"Rotate encryption key for vault '{vault_name}'? This will re-encrypt all secrets."):
-            click.echo("Cancelled.")
+            click.echo(CANCELLED_MSG)
             return
         res = vm.rotate_vault_key(vault_name, fernet)
         click.echo(f"✅ Key rotated successfully for vault '{vault_name}'!")
@@ -443,19 +435,29 @@ def audit_log(vault_name, limit):
 
 @team.command("delete-vault")
 @click.argument("name")
-@click.confirmation_option(prompt="Are you sure you want to permanently delete this vault and all its secrets?")
+@click.option("--yes", is_flag=True, help="Don't ask for confirmation.")
 @master_password_required
-def delete_vault_cmd(name):
-    """Permanently delete a vault and all its secrets."""
-    store = SecretStore()
-    store.require_fernet()
+def delete_vault_cmd(name, yes):
+    """Remove a vault from this computer. Shared copies are not affected."""
+    from ..v2_sync import local_sync_state
 
+    SecretStore().require_fernet()
     vm = VaultManager()
-    try:
-        vm.delete_vault(name)
-        click.echo(f"🗑️  Vault '{name}' has been permanently deleted.")
-    except (ValueError, PermissionError) as e:
-        click.echo(f"❌ {e}")
+    if vm.get_vault(name) is None:
+        click.echo(f"❌ Vault '{name}' not found")
+        return
+    state = local_sync_state(vm._get_vault_dir(name))
+    if state == "never":
+        click.echo("⚠️  This vault was never synced: this is the only copy on record, and it can't be recovered.")
+    elif state == "changed":
+        click.echo("⚠️  Changes made since the last sync will be lost. Run 'sinduk sync push' first to keep them.")
+    else:
+        click.echo(f"The shared copy stays. Get it back any time with 'sinduk sync pull {name}'.")
+    if not yes and not click.confirm(f"Remove vault '{name}' from this computer?"):
+        click.echo(CANCELLED_MSG)
+        return
+    vm.delete_vault(name)
+    click.echo(f"🗑️  Vault '{name}' has been removed from this computer.")
 
 
 def _resolve_team_relay(server_url: str | None, token: str | None) -> tuple[str, str]:

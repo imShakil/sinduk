@@ -23,8 +23,8 @@
 So SSO needs no format break:
 
 - The optional `idp_binding` claim in identities and ops ([Phase 2](phase-2-signed-protocol.md#identity-signing-keys-not-random-uuids)).
-- Pluggable relay auth and principal-based ACLs and audit ([Phase 3](phase-3-transports.md#relay-v2)).
-- Machine identities kept separate from people ([Phase 4](phase-4-environments.md#machine-identities-for-ci)); CI workload identity is a natural extension.
+- Pluggable relay auth and principal-based ACLs and audit (Phase 3).
+- Machine identities kept separate from people (Phase 4); CI workload identity is a natural extension.
 
 ### Order
 

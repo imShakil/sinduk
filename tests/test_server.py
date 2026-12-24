@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet
 
 from sinduk.cli import cli
 from sinduk.server import SyncServerDB, create_sync_server_app
+from sinduk.server_v2 import SyncServerV2Store
 from sinduk.vault import set_user_identity
 
 
@@ -60,67 +61,21 @@ class TestSyncServerDB:
     def test_token_lifecycle(self, isolated_pacli_dir):
         db = SyncServerDB(os.path.join(isolated_pacli_dir, "server", "server.db"))
 
-        token_id, raw_token = db.create_token("Alice", role="admin")
+        app = create_sync_server_app(db)
+        raw_token = SyncServerV2Store(db).bootstrap_owner("Alice")["token"]
         assert raw_token.startswith("sinduk_tok_")
-        assert len(token_id) == 8
 
-        # Verify token
-        info = db.verify_token(raw_token)
-        assert info is not None
-        assert info["name"] == "Alice"
-        assert info["role"] == "admin"
-        assert info["active"] is True
+        def verify(token):
+            headers = {"Authorization": f"Bearer {token}"}
+            return app.test_client().get("/api/v2/auth/verify", headers=headers).status_code
 
-        # Invalid token
-        assert db.verify_token("invalid_token_123") is None
-        assert db.verify_token("") is None
+        assert verify(raw_token) == 200
+        assert verify("invalid_token_123") == 401
 
-        # List tokens
         tokens = db.list_tokens()
         assert len(tokens) == 1
-        assert tokens[0]["id"] == token_id
-
-        # Revoke token
-        assert db.revoke_token(token_id) is True
-        assert db.verify_token(raw_token) is None
-
-    def test_blob_storage_and_versioning(self, isolated_pacli_dir):
-        db = SyncServerDB(os.path.join(isolated_pacli_dir, "server", "server.db"))
-
-        blob1 = b"encrypted_vault_data_v1"
-        res1 = db.save_blob("team-alpha", blob1, updated_by="Alice")
-        assert res1["version"] == 1
-        assert res1["updated"] is True
-
-        # Fetch blob
-        data, meta = db.get_blob("team-alpha")
-        assert data == blob1
-        assert meta is not None
-        assert meta["version"] == 1
-        assert meta["updated_by"] == "Alice"
-
-        # Check status
-        status = db.get_status("team-alpha")
-        assert status is not None
-        assert status["version"] == 1
-        assert status["size"] == len(blob1)
-
-        # Save same blob (no change)
-        res_same = db.save_blob("team-alpha", blob1, updated_by="Alice")
-        assert res_same["version"] == 1
-        assert res_same["updated"] is False
-
-        # Save new blob (bump version)
-        blob2 = b"encrypted_vault_data_v2"
-        res2 = db.save_blob("team-alpha", blob2, updated_by="Bob")
-        assert res2["version"] == 2
-        assert res2["updated"] is True
-
-        data2, meta2 = db.get_blob("team-alpha")
-        assert data2 == blob2
-        assert meta2 is not None
-        assert meta2["version"] == 2
-        assert meta2["updated_by"] == "Bob"
+        assert db.revoke_token(tokens[0]["id"]) is True
+        assert verify(raw_token) == 401
 
 
 class TestSyncServerAppEndpoints:
@@ -135,61 +90,19 @@ class TestSyncServerAppEndpoints:
         assert res.get_json()["status"] == "ok"
 
         # Push without auth -> 401
-        res_unauth = client.post("/api/v1/sync/push/vault1", data=b"blob")
-        assert res_unauth.status_code == 401
-
-    def test_push_pull_flow(self, isolated_pacli_dir):
-        db = SyncServerDB(os.path.join(isolated_pacli_dir, "server", "server.db"))
-        _, token = db.create_token("TeamDev")
-        app = create_sync_server_app(db)
-        client = app.test_client()
-
-        auth_headers = {"Authorization": f"Bearer {token}"}
-
-        # 1. Status 404 before push
-        res_stat404 = client.get("/api/v1/sync/status/dev-vault", headers=auth_headers)
-        assert res_stat404.status_code == 404
-
-        # 2. Push blob
-        test_blob = b"sample_encrypted_payload"
-        res_push = client.post("/api/v1/sync/push/dev-vault", data=test_blob, headers=auth_headers)
-        assert res_push.status_code == 200
-        data = res_push.get_json()
-        assert data["success"] is True
-        assert data["version"] == 1
-        checksum = data["checksum"]
-
-        # 3. Status check
-        res_stat = client.get("/api/v1/sync/status/dev-vault", headers=auth_headers)
-        assert res_stat.status_code == 200
-        assert res_stat.get_json()["version"] == 1
-
-        # 4. Pull blob
-        res_pull = client.get("/api/v1/sync/pull/dev-vault", headers=auth_headers)
-        assert res_pull.status_code == 200
-        assert res_pull.data == test_blob
-        assert res_pull.headers.get("X-Vault-Version") == "1"
-
-        # 5. Conditional pull with ETag / If-None-Match (304)
-        res_pull_304 = client.get(
-            "/api/v1/sync/pull/dev-vault",
-            headers={"Authorization": f"Bearer {token}", "If-None-Match": checksum},
-        )
-        assert res_pull_304.status_code == 304
+        assert client.put("/api/v2/vaults/vault1/bundle", data=b"blob").status_code == 401
 
 
 class TestServerCliAndSyncClient:
     def test_token_cli_commands(self, runner, isolated_pacli_dir):
-        # Create token
-        res_create = runner.invoke(cli, ["server", "token", "create", "--name", "QA", "--role", "admin"])
-        assert res_create.exit_code == 0
-        assert "New Sync Server Token Generated" in res_create.output
-        assert "Token ID:" in res_create.output
-
-        # List tokens
+        db = SyncServerDB()
+        SyncServerV2Store(db).bootstrap_owner("QA", "qa-token")
         res_list = runner.invoke(cli, ["server", "token", "list"])
         assert res_list.exit_code == 0
-        assert "QA" in res_list.output
+        assert "qa-token" in res_list.output
+
+        # Tokens without an org principal can't push to the v2 relay, so there is no 'create'
+        assert runner.invoke(cli, ["server", "token", "create", "--name", "x"]).exit_code != 0
 
     def test_sync_config_cli(self, runner, isolated_pacli_dir):
         # Config set (offline mode with --force)
@@ -229,31 +142,22 @@ class TestSyncServerDBScalability:
         with pytest.raises(sqlite3.ProgrammingError):
             conn.execute("SELECT 1")
 
-    def test_concurrent_pushes_do_not_lose_versions(self, isolated_pacli_dir):
-        from concurrent.futures import ThreadPoolExecutor
-
-        db = self._db(isolated_pacli_dir)
-        pushes = 20
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(lambda i: db.save_blob("race", f"blob-{i}".encode(), "t"), range(pushes)))
-
-        versions = sorted(r["version"] for r in results)
-        assert versions == list(range(1, pushes + 1))
-        assert db.get_status("race")["version"] == pushes
-
     def test_oversized_push_rejected(self, isolated_pacli_dir, monkeypatch):
         monkeypatch.setenv("SINDUK_SERVER_MAX_UPLOAD_MB", "1")
         db = self._db(isolated_pacli_dir)
-        _, token = db.create_token("big")
         client = create_sync_server_app(db).test_client()
+        store = SyncServerV2Store(db)
+        owner = store.bootstrap_owner("big")
+        token = owner["token"]
+        store.grant_vault_acl("bigvault", owner["principal"]["id"], "owner")
 
-        resp = client.post(
-            "/api/v1/sync/push/bigvault",
+        resp = client.put(
+            "/api/v2/vaults/bigvault/bundle",
             data=b"x" * (1024 * 1024 + 1),
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"},
         )
         assert resp.status_code == 413
-        assert db.get_status("bigvault") is None
+        assert store.read_bundle_v2("bigvault") is None
 
     def test_invalid_upload_limit_falls_back_to_default(self, monkeypatch):
         from sinduk.server import _max_upload_bytes, DEFAULT_MAX_UPLOAD_MB
@@ -267,3 +171,66 @@ def test_is_pid_running_ignores_current_pid():
     from sinduk.commands.server import _is_pid_running
 
     assert _is_pid_running(os.getpid()) is False
+
+
+def test_relay_listens_only_locally_by_default_and_warns_otherwise(runner, monkeypatch):
+    from sinduk.commands import server as server_cli
+
+    served = []
+    monkeypatch.setattr(server_cli, "_serve_app", lambda app, host, port: served.append(host))
+    res = runner.invoke(cli, ["server", "start"])
+    assert res.exit_code == 0 and "without encryption" not in res.output
+    res = runner.invoke(cli, ["server", "start", "--host", "0.0.0.0"])
+    assert "without encryption" in res.output
+    assert served == ["127.0.0.1", "0.0.0.0"]
+
+
+@pytest.mark.parametrize(
+    "url,allowed",
+    [
+        ("https://relay.example.com", True),
+        ("http://127.0.0.1:58380", True),
+        ("http://[::1]:58380", True),
+        ("http://localhost:58380", True),
+        ("http://relay.example.com", False),
+        ("http://192.168.1.5:58380", False),
+        ("http://127.0.0.1.evil.com", False),
+        ("http://localhost@evil.com", False),
+    ],
+)
+def test_token_is_never_sent_over_plain_http_to_another_machine(url, allowed, monkeypatch):
+    from sinduk.sync_client import RelayTransport
+
+    if allowed:
+        RelayTransport(url, "tok")
+        return
+    with pytest.raises(ValueError, match="plain http"):
+        RelayTransport(url, "tok")
+    monkeypatch.setenv("SINDUK_ALLOW_HTTP", "1")
+    RelayTransport(url, "tok")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_files_with_tokens_and_secrets_are_owner_only(isolated_pacli_dir, tmp_path):
+    import stat
+
+    from sinduk import sync_client
+    from sinduk.private_files import ensure_private_dir
+    from sinduk.store import SecretStore
+
+    def mode(path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    sync_client.set_sync_config(server_url="https://relay.example.com", token="t")
+    assert mode(sync_client.SYNC_CONFIG_PATH) == 0o600
+
+    old = tmp_path / "old"
+    old.mkdir(mode=0o755)
+    db = old / "sqlite3.db"
+    db.touch(mode=0o644)
+    ensure_private_dir(str(old))
+    SecretStore(db_path=str(db))
+    relay_db = old / "server.db"
+    relay_db.touch(mode=0o644)
+    SyncServerDB(str(relay_db))
+    assert (mode(old), mode(db), mode(relay_db)) == (0o700, 0o600, 0o600)

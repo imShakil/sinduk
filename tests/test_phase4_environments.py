@@ -72,12 +72,11 @@ def test_project_env_vault_creation_and_grouping(isolated_env):
     assert all(m["project"] == "app" for m in created)
     assert [m["env"] for m in created] == ["dev", "staging", "prod"]
 
-    # Each environment has its own vault_dir, db, salt, and wrapped key
+    # Each environment has its own vault_dir, db and signed state
     for env_name in ("dev", "staging", "prod"):
         vdir = os.path.join(isolated_env["vaults_dir"], "app", env_name)
         assert os.path.isfile(os.path.join(vdir, "vault.db"))
-        assert os.path.isfile(os.path.join(vdir, "vault_salt.bin"))
-        assert os.path.isfile(os.path.join(vdir, "vault_key.enc"))
+        assert os.path.isfile(os.path.join(vdir, "v2_state.json"))
 
     # Distinct vault keys per environment
     raw_dev = vm.get_raw_vault_key("app/dev", fernet)
@@ -137,6 +136,7 @@ def test_crypto_isolation_member_of_dev_cannot_decrypt_prod(isolated_env, tmp_pa
         role="editor",
         master_fernet=alice_fernet,
         target_public_key=bob_identity["public_key"],
+        target_signing_key=bob_identity["ed25519_pk"],
     )
 
     # Switch to Bob

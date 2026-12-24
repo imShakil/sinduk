@@ -11,7 +11,7 @@ docker build -t sinduk-relay .
 docker run -d \
   --name sinduk-relay \
   -p 127.0.0.1:8742:8742 \
-  -v sinduk_server_data:/root/.config/sinduk/server \
+  -v sinduk_server_data:/data \
   sinduk-relay
 ```
 

@@ -8,7 +8,7 @@ import requests  # type: ignore
 import click
 
 from ..server_storage import ACL_PERMS, ORG_ROLES, PRINCIPAL_KINDS
-from ..sync_client import resolve_server_params
+from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
 
 _DEFAULT_SERVER_DB = os.path.expanduser("~/.config/sinduk/server/server.db")
 
@@ -17,7 +17,10 @@ def _resolve_relay_client(server_url: str | None, token: str | None) -> tuple[st
     res_url, res_token = resolve_server_params(server_url, token)
     if not res_url or not res_token:
         raise click.ClickException("Relay server URL and token are required (pass --server/--token or configure sync).")
-    return res_url.rstrip("/"), {"Authorization": f"Bearer {res_token}"}
+    clean_url, err = _normalize_and_validate_server_url(res_url)
+    if err or not clean_url:
+        raise click.ClickException(err or "Invalid relay server URL.")
+    return clean_url, {"Authorization": f"Bearer {res_token}"}
 
 
 def _handle_response(resp: requests.Response) -> dict:

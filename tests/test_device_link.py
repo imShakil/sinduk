@@ -22,12 +22,10 @@ from tests.test_v2_live_state import Client, _add
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
-    monkeypatch.setenv("SINDUK_NO_MIGRATE_HINT", "1")
     alice, bob = Client(tmp_path, "alice"), Client(tmp_path, "bob")
     with alice.active() as vm:
         vm.create_vault("prod", master_fernet=alice.fernet)
         vm.save_secret("prod", "DB_URL", "postgres://a", "token", alice.fernet)
-        vm.migrate_vault_to_v2("prod", alice.fernet)
     desktop = Client(tmp_path, "desktop")
     return alice, bob, desktop, tmp_path / "share"
 
@@ -197,23 +195,6 @@ def test_log_rejects_device_ops_by_non_admins_for_others():
         )
         with pytest.raises(MembershipError):
             replay_membership_log([*ctx["log"], op])
-
-
-def test_linking_a_v1_vault_is_refused(setup):
-    alice, _, desktop, _ = setup
-    pairing = _start_link(desktop)
-    with alice.active() as vm:
-        vm.create_vault("legacy", master_fernet=alice.fernet)
-        with pytest.raises(ValueError, match="migrate"):
-            vm.link_device(
-                "legacy",
-                target_user_id=alice.identity["user_id"],
-                device_id=pairing["device_id"],
-                device_name="desktop",
-                ed25519_pk=pairing["ed25519_pk"],
-                x25519_pk=pairing["x25519_pk"],
-                master_fernet=alice.fernet,
-            )
 
 
 def test_revoke_all_reports_per_vault_and_continues(setup):

@@ -1,7 +1,7 @@
 import os
 import sys
 import click
-from .commands.admin import init, passwd, change_master_key, version, unlock, lock, migrate
+from .commands.admin import init, passwd, change_master_key, version, unlock, lock
 from .commands.secrets import add, get, get_by_id, list, update, update_by_id, delete, delete_by_id
 from .commands.ssh import ssh
 from .commands.utils import export, import_cmd, short, cc
@@ -63,7 +63,6 @@ cli.add_command(change_master_key)
 cli.add_command(version)
 cli.add_command(unlock)
 cli.add_command(lock)
-cli.add_command(migrate)
 
 # Secrets
 cli.add_command(add)
