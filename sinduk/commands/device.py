@@ -233,6 +233,7 @@ def recovery_create(vault_name, project, env_name, as_json):
             role=VaultRole.ADMIN.value,
             master_fernet=fernet,
             target_public_key=rec["public_key"],
+            target_signing_key=rec.get("ed25519_pk"),
         )
     except (ValueError, PermissionError, RuntimeError) as e:
         raise click.ClickException(str(e))

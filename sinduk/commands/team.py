@@ -234,9 +234,26 @@ def vault_info(name):
     click.echo(f"   Owner:        {meta['owner']}")
     cstr = datetime.datetime.fromtimestamp(meta.get("created_at", 0)).strftime("%Y-%m-%d %H:%M:%S")
     click.echo(f"   Created:      {cstr}")
+    _display_trust(vm, name)
 
     _display_sync_status(meta.get("sync_status", {}))
     _display_members(vm.list_members(name))
+
+
+def _display_trust(vm: VaultManager, name: str) -> None:
+    """Show the pinned genesis hash of a v2 vault (pin it in CI with SINDUK_TRUST_GENESIS)."""
+    import json
+    import os
+    from ..trust_store import trust_from_local_state
+
+    state_path = os.path.join(vm._get_vault_dir(name), "v2_state.json")
+    if not os.path.exists(state_path):
+        return
+    with open(state_path, "r", encoding="utf-8") as f:
+        trust = trust_from_local_state(json.load(f))
+    if trust is not None:
+        click.echo(f"   Genesis:      {trust.genesis_hash}")
+        click.echo(f"   Key epoch:    {trust.key_epoch}  (membership ops: {trust.membership_len})")
 
 
 @team.command("add-member")
@@ -257,7 +274,7 @@ def vault_info(name):
 def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
     """Add a member to a vault using their 'sinduk_id_…' or user ID."""
     import base64
-    from ..core.identity import decode_sinduk_id
+    from ..core.identity import _b64u_encode, decode_sinduk_id
 
     if sinduk_id:
         try:
@@ -268,10 +285,13 @@ def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
         user_id = pub_ident.user_id
         user_name = user_name or pub_ident.name
         public_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
+        signing_key = _b64u_encode(pub_ident.ed25519_pk)
         click.echo(f"🔒 Safety code for {user_name} ({user_id}): {pub_ident.safety_code}")
     elif not user_id or not user_name:
         click.echo("❌ Provide '--id sinduk_id_…' or both USER_ID and '--name'.")
         return
+    else:
+        signing_key = None
 
     store = SecretStore()
     store.require_fernet()
@@ -282,7 +302,9 @@ def add_member(vault_name, user_id, sinduk_id, user_name, role, public_key):
 
     vm = VaultManager()
     try:
-        vm.add_member(vault_name, user_id, user_name, role, fernet, target_public_key=public_key)
+        vm.add_member(
+            vault_name, user_id, user_name, role, fernet, target_public_key=public_key, target_signing_key=signing_key
+        )
         click.echo(f"✅ Added {user_name} ({user_id}) to vault '{vault_name}' as {role}.")
         _try_auto_push(vault_name, fernet)
     except (ValueError, PermissionError, RuntimeError) as e:
@@ -557,7 +579,7 @@ def team_approve(vault_name: str, request_id: str, role: str, server_url: str | 
     import base64
     import urllib.parse
     import requests  # type: ignore
-    from ..core.identity import decode_sinduk_id
+    from ..core.identity import _b64u_encode, decode_sinduk_id
 
     res_url, res_token = _resolve_team_relay(server_url, token)
 
@@ -582,7 +604,15 @@ def team_approve(vault_name: str, request_id: str, role: str, server_url: str | 
 
     pub_ident = decode_sinduk_id(match["sinduk_id"])
     pub_key = "x25519_pk_" + base64.urlsafe_b64encode(pub_ident.x25519_pk).decode("ascii")
-    vm.add_member(vault_name, pub_ident.user_id, pub_ident.name, role, fernet, target_public_key=pub_key)
+    vm.add_member(
+        vault_name,
+        pub_ident.user_id,
+        pub_ident.name,
+        role,
+        fernet,
+        target_public_key=pub_key,
+        target_signing_key=_b64u_encode(pub_ident.ed25519_pk),
+    )
 
     v_q = urllib.parse.quote(vault_id, safe="")
     r_q = urllib.parse.quote(request_id, safe="")

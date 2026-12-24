@@ -170,7 +170,7 @@ def test_folder_sync_v2_round_trip_fork_detection_and_three_client_convergence(t
     _, h1 = push_folder_v2(shared_dir, "team-v2", log, [r_a], 1, "", alice["user_id"], alice["device_id"], a_ed)
 
     # Bob pulls seq=1, then pushes seq=2 with r_b
-    bob_pull = pull_folder_v2(shared_dir, "team-v2", local_records=[])
+    bob_pull = pull_folder_v2(shared_dir, "team-v2", local_records=[], self_user_id=bob["user_id"])
     assert bob_pull.bundle_seq == 1
     r_b = create_signed_record(vkey, vid, "k2", 1, 1, bob["user_id"], bob["device_id"], b_ed, label="B", value="2")
     _, h2 = push_folder_v2(
@@ -191,7 +191,7 @@ def test_folder_sync_v2_round_trip_fork_detection_and_three_client_convergence(t
         push_folder_v2(shared_dir, "team-v2", log, [r_a, r_c], 2, h1, carol["user_id"], carol["device_id"], c_ed)
 
     # Carol pulls h2, merges r_c, pushes seq=3 -> Alice & Bob pull and converge
-    carol_pull = pull_folder_v2(shared_dir, "team-v2", local_records=[r_c])
+    carol_pull = pull_folder_v2(shared_dir, "team-v2", local_records=[r_c], self_user_id=carol["user_id"])
     assert carol_pull.bundle_seq == 2
     assert {r["id"] for r in carol_pull.merge.records} == {"k1", "k2", "k3"}
 
@@ -206,7 +206,9 @@ def test_folder_sync_v2_round_trip_fork_detection_and_three_client_convergence(t
         carol["device_id"],
         c_ed,
     )
-    alice_final = pull_folder_v2(shared_dir, "team-v2", local_records=[r_a], last_seen_seq=1, last_seen_hash=h1)
-    bob_final = pull_folder_v2(shared_dir, "team-v2", local_records=[r_a, r_b], last_seen_seq=2, last_seen_hash=h2)
+    alice_final = pull_folder_v2(
+        shared_dir, "team-v2", local_records=[r_a], last_seen_seq=1, last_seen_hash=h1, self_user_id=alice["user_id"]
+    )
+    bob_final = pull_folder_v2(shared_dir, "team-v2", local_records=[r_a, r_b], trust=bob_pull.trust)
     assert [r["sig"] for r in alice_final.merge.records] == [r["sig"] for r in bob_final.merge.records]
     assert alice_final.bundle_hash == h3

@@ -28,7 +28,7 @@ from .core.crypto import (
     unwrap_vault_key_with_private_key,
 )
 from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_bundle  # noqa: F401
-from .core.identity import _b64u_decode, decode_recovery_identity, get_machine_identity_from_env
+from .core.identity import _b64u_decode, _b64u_encode, decode_recovery_identity, get_machine_identity_from_env
 from .log import get_logger
 
 logger = get_logger("sinduk.vault")
@@ -42,6 +42,7 @@ REGISTRY_PATH = os.path.join(VAULTS_DIR, "vault_registry.json")
 USER_IDENTITY_PATH = os.path.join(SINDUK_DIR, "user_identity.json")
 
 SQL_ADD_PUBLIC_KEY_COLUMN = "ALTER TABLE members ADD COLUMN public_key TEXT"
+SQL_ADD_SIGNING_KEY_COLUMN = "ALTER TABLE members ADD COLUMN signing_public_key TEXT"
 SQL_CREATE_LOCAL_KEY_CACHE = """
     CREATE TABLE IF NOT EXISTS local_key_cache (
         user_id TEXT PRIMARY KEY,
@@ -723,6 +724,7 @@ class VaultManager:
         role: str,
         master_fernet: Fernet,
         target_public_key: str | None = None,
+        target_signing_key: str | None = None,
     ):
         """
         Add a new member to a vault, wrapping the vault key for them.
@@ -734,6 +736,8 @@ class VaultManager:
             role: 'viewer', 'editor', or 'admin'
             master_fernet: Adder's master Fernet to unlock the vault key
             target_public_key: Optional X25519 public key (Base64 string) of the member
+            target_signing_key: Optional Ed25519 public key (base64url) from the member's sinduk_id.
+                Needed to carry the member into the signed v2 membership log.
         """
         self._check_permission(vault_name, "add_member")
 
@@ -747,11 +751,12 @@ class VaultManager:
         db_path = os.path.join(vault_dir, VAULT_DB_NAME)
         conn = sqlite3.connect(db_path)
 
-        try:
-            conn.execute(SQL_ADD_PUBLIC_KEY_COLUMN)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass
+        for alter in (SQL_ADD_PUBLIC_KEY_COLUMN, SQL_ADD_SIGNING_KEY_COLUMN):
+            try:
+                conn.execute(alter)
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
 
         # Check if already a member
         existing = conn.execute("SELECT user_id FROM members WHERE user_id = ?", (target_user_id,)).fetchone()
@@ -774,9 +779,9 @@ class VaultManager:
 
         now = int(time.time())
         conn.execute(
-            "INSERT INTO members (user_id, user_name, role, wrapped_key, added_at, public_key) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (target_user_id, target_user_name, role, wrapped_for_member, now, clean_pub or ""),
+            "INSERT INTO members (user_id, user_name, role, wrapped_key, added_at, public_key, signing_public_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (target_user_id, target_user_name, role, wrapped_for_member, now, clean_pub or "", target_signing_key),
         )
         conn.commit()
         conn.close()
@@ -1949,46 +1954,53 @@ class VaultManager:
     def _migrate_v2_members(
         self,
         member_rows: list[tuple],
+        skip_uids: set[str],
         vault_id: str,
         admin_uid: str,
         ed_priv,
         new_aead_key: bytes,
         ops: list[dict],
-        prev_h: str,
     ) -> list[str]:
-        from .core.identity import _b64u_encode
+        """
+        Append signed add_member ops for members that can be carried into the v2 log.
+
+        A v2 member is identified by the fingerprint of an Ed25519 signing key. Members added
+        from a sinduk_id have that key stored; older rows hold only an X25519 key and a random
+        user_id, so they are returned as pending_rekey and must share a sinduk_id again.
+        """
+        from .core.identity import derive_user_id
         from .core.membership import create_signed_op, op_hash
 
         pending_rekey: list[str] = []
-        for m_uid, m_name, m_role, m_pub in member_rows:
-            if m_uid == admin_uid:
+        for m_uid, m_name, m_role, m_pub, m_sign in member_rows:
+            if m_uid in skip_uids:
                 continue
-            clean_pub = (m_pub or "").strip()
-            if clean_pub.startswith("x25519_pk_"):
-                clean_pub = clean_pub[len("x25519_pk_") :]
-            if not clean_pub:
-                pending_rekey.append(m_uid)
-                continue
+            x_pub = (m_pub or "").strip()
+            if x_pub.startswith("x25519_pk_"):
+                x_pub = x_pub[len("x25519_pk_") :]
             try:
-                pub_bytes = base64.urlsafe_b64decode(clean_pub.encode("ascii"))
-                rec_pub = x25519.X25519PublicKey.from_public_bytes(pub_bytes)
-                wrapped = _b64u_encode(wrap_vault_key_for_public_key(new_aead_key, rec_pub))
-                add_op = create_signed_op(
-                    "add_member",
-                    vault_id,
-                    len(ops),
-                    prev_h,
-                    admin_uid,
-                    ed_priv,
-                    m_uid,
-                    role=m_role,
-                    public_keys={"ed25519": clean_pub, "x25519": clean_pub, "name": m_name or m_uid},
-                    wraps={m_uid: wrapped},
-                )
-                ops.append(add_op)
-                prev_h = op_hash(add_op)
+                ed_raw = _b64u_decode(m_sign or "")
+                x_raw = _b64u_decode(x_pub)
+                if not x_raw or derive_user_id(ed_raw) != m_uid:
+                    raise ValueError("no matching signing key")
             except Exception:
                 pending_rekey.append(m_uid)
+                continue
+            rec_pub = x25519.X25519PublicKey.from_public_bytes(x_raw)
+            wrapped = _b64u_encode(wrap_vault_key_for_public_key(new_aead_key, rec_pub))
+            add_op = create_signed_op(
+                "add_member",
+                vault_id,
+                len(ops),
+                op_hash(ops[-1]),
+                admin_uid,
+                ed_priv,
+                m_uid,
+                role=m_role,
+                public_keys={"ed25519": _b64u_encode(ed_raw), "x25519": _b64u_encode(x_raw), "name": m_name or m_uid},
+                wraps={m_uid: wrapped},
+            )
+            ops.append(add_op)
         return pending_rekey
 
     def migrate_vault_to_v2(self, vault_name: str, master_fernet: Fernet) -> dict:
@@ -1997,8 +2009,8 @@ class VaultManager:
         Members without an X25519 public key are marked as pending_rekey.
         """
         from .core.crypto import generate_vault_aead_key
-        from .core.identity import _b64u_encode, load_device_keys
-        from .core.membership import create_signed_op, op_hash
+        from .core.identity import load_device_keys
+        from .core.membership import create_signed_op, replay_membership_log
         from .core.records import create_signed_record
 
         self._check_permission(vault_name, "rotate_key")
@@ -2007,6 +2019,7 @@ class VaultManager:
         if not meta:
             raise ValueError(f"Vault '{vault_name}' not found")
 
+        legacy_uid = get_user_identity().get("user_id", "")
         identity = self._ensure_v2_device_identity(master_fernet)
         ed_priv, x_priv = load_device_keys(identity, master_fernet)
         admin_uid = identity["user_id"]
@@ -2016,7 +2029,14 @@ class VaultManager:
         db_path = os.path.join(vault_dir, VAULT_DB_NAME)
         conn = sqlite3.connect(db_path)
         secret_rows = conn.execute("SELECT id, label, value_encrypted, type, update_time FROM secrets").fetchall()
-        member_rows = conn.execute("SELECT user_id, user_name, role, public_key FROM members").fetchall()
+        try:
+            conn.execute(SQL_ADD_SIGNING_KEY_COLUMN)
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
+        member_rows = conn.execute(
+            "SELECT user_id, user_name, role, public_key, signing_public_key FROM members"
+        ).fetchall()
         conn.close()
 
         new_aead_key = generate_vault_aead_key()
@@ -2043,7 +2063,7 @@ class VaultManager:
         )
         ops = [genesis]
         pending_rekey = self._migrate_v2_members(
-            member_rows, meta["id"], admin_uid, ed_priv, new_aead_key, ops, op_hash(genesis)
+            member_rows, {admin_uid, legacy_uid}, meta["id"], admin_uid, ed_priv, new_aead_key, ops
         )
 
         v2_records = [
@@ -2064,6 +2084,11 @@ class VaultManager:
             for sid, label, val_enc, stype, utime in secret_rows
         ]
 
+        # Refuse to write a log this client could not itself verify, and pin it as trusted.
+        from .core.trust import trust_from_log
+
+        trust = trust_from_log(ops, replay_membership_log(ops, expected_vault_id=meta["id"]))
+
         self._cache_local_vault_key(db_path, admin_uid, new_aead_key, master_fernet)
         v2_state_path = os.path.join(vault_dir, "v2_state.json")
         with open(v2_state_path, "w", encoding="utf-8") as f:
@@ -2075,6 +2100,7 @@ class VaultManager:
                     "pending_rekey": pending_rekey,
                     "bundle_seq": 0,
                     "last_bundle_hash": "",
+                    "trust": trust.to_dict(),
                 },
                 f,
                 indent=2,

@@ -150,20 +150,31 @@ def _pull_v2_folder_if_present(vault_name: str, source_path: str) -> bool:
         with open(state_path, "r", encoding="utf-8") as f:
             local_state = json.load(f)
 
+    from ..trust_store import check_pinned_genesis, trust_from_local_state
+
+    trust = trust_from_local_state(local_state)
     res = pull_folder_v2(
         source_path,
         vault_name,
         local_records=local_state.get("records", []),
         expected_vault_id=local_state.get("vault_id"),
-        last_seen_seq=int(local_state.get("bundle_seq", 0)),
-        last_seen_hash=local_state.get("last_bundle_hash", ""),
+        trust=trust,
+        self_user_id=(get_user_identity() or {}).get("user_id"),
     )
+    if trust is None:
+        check_pinned_genesis(res.membership_log)
+    # Local records the remote log no longer accepts (e.g. written before a key rotation)
+    # are kept aside instead of being dropped, so their author can re-create them.
+    rejected = [*local_state.get("rejected_records", []), *res.merge.rejected_local]
     new_state = {
+        **local_state,
         "vault_id": local_state.get("vault_id") or res.membership_log[0]["vault_id"],
         "membership_log": res.membership_log,
         "records": res.merge.records,
         "bundle_seq": res.bundle_seq,
         "last_bundle_hash": res.bundle_hash,
+        "trust": res.trust.to_dict(),
+        "rejected_records": rejected,
     }
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump(new_state, f, indent=2)
@@ -171,6 +182,9 @@ def _pull_v2_folder_if_present(vault_name: str, source_path: str) -> bool:
     click.echo(f"✅ Pulled Bundle v2 for '{vault_name}' (seq {res.bundle_seq}, {len(res.merge.records)} records).")
     if res.merge.conflicts:
         click.echo(f"⚠️  Conflicts resolved deterministically for: {', '.join(res.merge.conflicts)}")
+    if res.merge.rejected_local:
+        ids = ", ".join(str(r.get("id")) for r in res.merge.rejected_local)
+        click.echo(f"⚠️  Local changes no longer valid under the team's current key were set aside: {ids}")
     return True
 
 
@@ -202,8 +216,14 @@ def _push_v2_folder_if_migrated(vault_name: str, target_path: str, store_fernet)
         author_device_id=identity["device_id"],
         author_ed_priv=ed_priv,
     )
+    from ..core.membership import replay_membership_log
+    from ..core.trust import trust_from_log
+
     v2_state["bundle_seq"] = next_seq
     v2_state["last_bundle_hash"] = new_hash
+    v2_state["trust"] = trust_from_log(
+        v2_state["membership_log"], replay_membership_log(v2_state["membership_log"]), next_seq, new_hash
+    ).to_dict()
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump(v2_state, f, indent=2)
 
