@@ -260,3 +260,10 @@ class TestSyncServerDBScalability:
 
         monkeypatch.setenv("SINDUK_SERVER_MAX_UPLOAD_MB", "lots")
         assert _max_upload_bytes() == DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
+
+
+def test_is_pid_running_ignores_current_pid():
+    """A stale server.pid matching os.getpid() (e.g. PID 1 in Docker) must not block startup."""
+    from sinduk.commands.server import _is_pid_running
+
+    assert _is_pid_running(os.getpid()) is False

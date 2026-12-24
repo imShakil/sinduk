@@ -33,6 +33,8 @@ DEFAULT_PORT = 58380
 
 
 def _is_pid_running(pid):
+    if pid == os.getpid():
+        return False
     try:
         os.kill(pid, 0)
         return True
