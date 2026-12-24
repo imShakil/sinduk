@@ -8,6 +8,7 @@ ADMIN_ASSETS_DIR = os.path.join(_WEB_DIR, "static")
 # The relay serves only what the console needs, not the client UI that lives in the same folder.
 ADMIN_ASSETS = frozenset(
     {
+        "icons.js",
         "ui.css",
         "ui.js",
         "relay_admin.css",

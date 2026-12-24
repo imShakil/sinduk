@@ -2,6 +2,8 @@
    Sinduk Web UI — app.js
    ======================================================================== */
 
+const { esc, icon } = UI;
+
 const S = {
   secrets: [],
   vaults: [],
@@ -22,14 +24,14 @@ const S = {
   revealTimer: null,
   sshOutputPoller: null,
   envFile: null,
-  theme: 'dark',
 };
 
 // ------------------------------------------------------------------
 // Boot
 // ------------------------------------------------------------------
 document.addEventListener('DOMContentLoaded', async () => {
-  initTheme();
+  UI.renderIcons();
+  UI.initTheme();
   UI.bindActions();
   bindBackdrops();
   bindDropZone('env-upload-zone', 'env-file-input', loadEnvFile);
@@ -74,44 +76,6 @@ function bindDropZone(zoneId, inputId, onFile) {
     zone.classList.remove('drag-over');
     if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]);
   });
-}
-
-// ------------------------------------------------------------------
-// Theme
-// ------------------------------------------------------------------
-function initTheme() {
-  let theme = localStorage.getItem('sinduk.theme') || localStorage.getItem('pacli.theme');
-  if (!theme) {
-    theme = globalThis.matchMedia?.('(prefers-color-scheme: light)').matches
-      ? 'light'
-      : 'dark';
-  }
-  applyTheme(theme);
-}
-
-function applyTheme(theme) {
-  const normalized = theme === 'light' ? 'light' : 'dark';
-  const prevTheme = S.theme;
-  S.theme = normalized;
-  document.documentElement.dataset.theme = normalized;
-  localStorage.setItem('sinduk.theme', normalized);
-  updateThemeToggleButton(prevTheme !== normalized);
-}
-
-function toggleTheme() {
-  applyTheme(S.theme === 'dark' ? 'light' : 'dark');
-}
-
-function updateThemeToggleButton(animateIcon = false) {
-  const btn = document.getElementById('theme-toggle-btn');
-  if (!btn) return;
-  if (S.theme === 'dark') {
-    btn.setAttribute('aria-label', 'Switch to light theme');
-    btn.title = 'Switch to light theme';
-  } else {
-    btn.setAttribute('aria-label', 'Switch to dark theme');
-    btn.title = 'Switch to dark theme';
-  }
 }
 
 // Mobile menu drawer
@@ -245,7 +209,7 @@ function renderVaultFolders() {
   const personalCard = `
     <div class="vault-folder-card" data-click="openVaultFolder('')">
       <div class="vault-folder-top">
-        <span class="vault-folder-icon">🔒</span>
+        <span class="vault-folder-icon">${icon('lock')}</span>
         <span class="badge badge-vault">personal</span>
       </div>
       <div class="vault-folder-name">Personal Store</div>
@@ -255,7 +219,7 @@ function renderVaultFolders() {
   const vaultCards = S.vaults.map(v => `
     <div class="vault-folder-card" data-click="openVaultFolder($id)" data-id="${esc(v.name)}">
       <div class="vault-folder-top">
-        <span class="vault-folder-icon">📁</span>
+        <span class="vault-folder-icon">${icon('folder')}</span>
         <span class="badge badge-vault">${esc(v.role)}</span>
       </div>
       <div class="vault-folder-name">${esc(v.name)}</div>
@@ -285,7 +249,7 @@ function updateExplorerVisibility() {
     secretsGrid?.classList.remove('hidden');
     sep?.classList.remove('hidden');
     if (cur) {
-      cur.textContent = S.currentVault ? `📁 ${S.currentVault}` : '🔒 Personal Store';
+      cur.textContent = S.currentVault ? `${S.currentVault}` : 'Personal Store';
       cur.classList.remove('hidden');
     }
     actions?.classList.remove('hidden');
@@ -315,8 +279,8 @@ function setViewMode(mode) {
 function renderVaultSelect() {
   const sel = document.getElementById('vault-select');
   if (!sel) return;
-  sel.innerHTML = '<option value="">🔒 Personal Store</option>' +
-    S.vaults.map(v => `<option value="${esc(v.name)}" ${S.currentVault === v.name ? 'selected' : ''}>🗄️ ${esc(v.name)} (${esc(v.role)})</option>`).join('');
+  sel.innerHTML = '<option value="">Personal Store</option>' +
+    S.vaults.map(v => `<option value="${esc(v.name)}" ${S.currentVault === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.role)})</option>`).join('');
 
   const badgeRow = document.getElementById('vault-badge-row');
   const roleBadge = document.getElementById('vault-role-badge');
@@ -382,7 +346,7 @@ function renderGrid() {
   });
 
   if (!visible.length) {
-    grid.innerHTML = `<div class="empty-state"><div class="es-icon">🔍</div><h3>${S.query ? 'No results found' : 'No secrets yet'}</h3><p>${S.query ? 'Try a different search.' : 'Click "+ Add Secret" to get started.'}</p></div>`;
+    grid.innerHTML = `<div class="empty-state"><div class="es-icon">${icon('search')}</div><h3>${S.query ? 'No results found' : 'No secrets yet'}</h3><p>${S.query ? 'Try a different search.' : 'Click "+ Add Secret" to get started.'}</p></div>`;
     return;
   }
 
@@ -402,7 +366,7 @@ function renderGrid() {
           </thead>
           <tbody>
             ${visible.map(s => {
-              const typeIcon = { password: '🔑', token: '🪙', ssh: '🖥️' }[s.type] || '🔐';
+              const typeIcon = icon({ password: 'key-round', token: 'key', ssh: 'server' }[s.type] || 'lock');
               return `
                 <tr class="secrets-table-row" data-click="openViewModal($id)" data-id="${esc(s.id)}">
                   <td class="secrets-table-name">${esc(s.label)}</td>
@@ -410,11 +374,11 @@ function renderGrid() {
                   <td class="secrets-table-date">${esc(s.update_date || '—')}</td>
                   <td class="secrets-table-date">${esc(s.creation_date || '—')}</td>
                   <td class="secrets-table-actions" data-click="">
-                    <button type="button" class="card-action-btn" title="View" data-click="openViewModal($id)" data-id="${esc(s.id)}">👁️</button>
-                    <button type="button" class="card-action-btn" title="Copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">📋</button>
-                    <button type="button" class="card-action-btn" title="Edit" data-click="quickEdit($id)" data-id="${esc(s.id)}">✏️</button>
-                    <button type="button" class="card-action-btn" title="Delete" data-click="quickDelete($id)" data-id="${esc(s.id)}">🗑️</button>
-                    ${s.type === 'ssh' ? `<button type="button" class="card-action-btn" title="Connect SSH" data-click="quickSSH($id)" data-id="${esc(s.id)}">⌨️</button>` : ''}
+                    <button type="button" class="card-action-btn" title="View" data-click="openViewModal($id)" data-id="${esc(s.id)}">${icon('eye')}</button>
+                    <button type="button" class="card-action-btn" title="Copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">${icon('copy')}</button>
+                    <button type="button" class="card-action-btn" title="Edit" data-click="quickEdit($id)" data-id="${esc(s.id)}">${icon('pencil')}</button>
+                    <button type="button" class="card-action-btn" title="Delete" data-click="quickDelete($id)" data-id="${esc(s.id)}">${icon('trash-2')}</button>
+                    ${s.type === 'ssh' ? `<button type="button" class="card-action-btn" title="Connect SSH" data-click="quickSSH($id)" data-id="${esc(s.id)}">${icon('terminal')}</button>` : ''}
                   </td>
                 </tr>`;
             }).join('')}
@@ -425,7 +389,7 @@ function renderGrid() {
   }
 
   grid.innerHTML = visible.map(s => {
-    const typeIcon = { password: '🔑', token: '🪙', ssh: '🖥️' }[s.type] || '🔐';
+    const typeIcon = icon({ password: 'key-round', token: 'key', ssh: 'server' }[s.type] || 'lock');
     return `
     <div class="secret-card" data-click="openViewModal($id)" data-id="${esc(s.id)}">
       <div class="secret-card-top">
@@ -434,8 +398,8 @@ function renderGrid() {
       </div>
       <div class="secret-card-meta">Updated ${esc(s.update_date)}</div>
       <div class="secret-card-actions" data-click="">
-        <button class="card-action-btn" title="Quick copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">📋</button>
-        ${s.type === 'ssh' ? `<button class="card-action-btn" title="Connect SSH" data-click="quickSSH($id)" data-id="${esc(s.id)}">⌨️</button>` : ''}
+        <button class="card-action-btn" title="Quick copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">${icon('copy')}</button>
+        ${s.type === 'ssh' ? `<button class="card-action-btn" title="Connect SSH" data-click="quickSSH($id)" data-id="${esc(s.id)}">${icon('terminal')}</button>` : ''}
       </div>
     </div>
   `;
@@ -509,9 +473,9 @@ async function quickCopy(id) {
 
   try {
     await navigator.clipboard.writeText(text);
-    showToast('📋 Copied to clipboard!');
+    showToast('Copied to clipboard!');
   } catch {
-    showToast('❌ Clipboard denied', 'error');
+    showToast('Clipboard denied', 'error');
   }
 }
 
@@ -549,9 +513,9 @@ function handleGeneratePassword() {
     input.value = pwd;
     input.type = 'text';
     const toggleBtn = input.parentElement?.querySelector('.pw-toggle');
-    if (toggleBtn) toggleBtn.textContent = '🙈';
+    if (toggleBtn) toggleBtn.innerHTML = icon('eye-off');
     updateStrength(pwd);
-    showToast('🎲 Strong password generated!');
+    showToast('Strong password generated!');
   }
 }
 
@@ -731,26 +695,26 @@ function renderPasswordTypeForm(container, existingValue) {
       <div class="field">
         <label for="edit-domain">Domain / Login URL <span class="optional-tag">optional — e.g. github.com or aws.amazon.com</span></label>
         <div class="input-with-icon-wrap">
-          <span class="field-leading-icon">🌐</span>
+          <span class="field-leading-icon">${icon('globe')}</span>
           <input type="text" id="edit-domain" placeholder="e.g. github.com or https://aws.amazon.com" value="${esc(domain)}" autocomplete="off" />
         </div>
       </div>
       <div class="field">
         <label for="edit-username">Username / Email / Account</label>
         <div class="input-with-icon-wrap">
-          <span class="field-leading-icon">👤</span>
+          <span class="field-leading-icon">${icon('user')}</span>
           <input type="text" id="edit-username" placeholder="username or email" value="${esc(user)}" autocomplete="off" />
         </div>
       </div>
       <div class="field">
         <div class="field-label-row">
           <label for="edit-password">Password <span class="required-tag">*</span></label>
-          <button type="button" class="btn btn-ghost btn-xs btn-gen-pw" data-click="handleGeneratePassword()" title="Generate strong random password">🎲 Generate Strong</button>
+          <button type="button" class="btn btn-ghost btn-xs btn-gen-pw" data-click="handleGeneratePassword()" title="Generate strong random password">${icon('wand-sparkles')} Generate Strong</button>
         </div>
         <div class="pw-input-wrap">
           <input type="password" id="edit-password" placeholder="password" value="${esc(pass)}"
             data-input="updateStrength(this.value)" autocomplete="new-password" />
-          <button type="button" class="pw-toggle" data-click="togglePwVisibility('edit-password', this)">👁</button>
+          <button type="button" class="pw-toggle" data-click="togglePwVisibility('edit-password', this)">${icon('eye')}</button>
         </div>
         <div id="strength-bar-wrap" class="strength-wrap">
           <div id="strength-bar" class="strength-bar"></div>
@@ -767,7 +731,7 @@ function renderTokenTypeForm(container, existingValue) {
       <div class="field">
         <label for="edit-token-id">Key ID / Client ID <span class="optional-tag">optional — for OAuth, API key pairs</span></label>
         <div class="input-with-icon-wrap">
-          <span class="field-leading-icon">🏷️</span>
+          <span class="field-leading-icon">${icon('tag')}</span>
           <input type="text" id="edit-token-id" placeholder="e.g. client_id, key_id, access_key..." value="${esc(tokenId)}" autocomplete="off" />
         </div>
       </div>
@@ -776,7 +740,7 @@ function renderTokenTypeForm(container, existingValue) {
         <div class="pw-input-wrap">
           <textarea id="edit-token" rows="4" placeholder="Paste your token, API key, JWT, or private secret here"
             data-input="updateStrength(this.value)">${esc(token)}</textarea>
-          <button type="button" class="pw-toggle textarea-toggle" data-click="toggleTokenVisibility()">👁</button>
+          <button type="button" class="pw-toggle textarea-toggle" data-click="toggleTokenVisibility()">${icon('eye')}</button>
         </div>
         <div id="strength-bar-wrap" class="strength-wrap">
           <div id="strength-bar" class="strength-bar"></div>
@@ -816,7 +780,7 @@ function renderSSHTypeForm(container, existingValue) {
         <label for="ssh-edit-password">Password <span class="optional-tag">optional — for password auth</span></label>
         <div class="pw-input-wrap">
           <input type="password" id="ssh-edit-password" placeholder="SSH password (leave blank for key auth)" value="${esc(password)}" autocomplete="new-password" />
-          <button type="button" class="pw-toggle" data-click="togglePwVisibility('ssh-edit-password', this)">👁</button>
+          <button type="button" class="pw-toggle" data-click="togglePwVisibility('ssh-edit-password', this)">${icon('eye')}</button>
         </div>
       </div>
       <div class="ssh-edit-preview" id="ssh-preview">
@@ -869,8 +833,8 @@ function onEditTypeChange() {
 function togglePwVisibility(inputId, btn) {
   const input = document.getElementById(inputId);
   if (!input) return;
-  if (input.type === 'password') { input.type = 'text'; if (btn) btn.textContent = '🙈'; }
-  else { input.type = 'password'; if (btn) btn.textContent = '👁'; }
+  if (input.type === 'password') { input.type = 'text'; if (btn) btn.innerHTML = icon('eye-off'); }
+  else { input.type = 'password'; if (btn) btn.innerHTML = icon('eye'); }
 }
 
 function toggleTokenVisibility() {
@@ -879,10 +843,10 @@ function toggleTokenVisibility() {
   const btn = ta.parentElement.querySelector('.pw-toggle');
   if (ta.classList.contains('token-hidden')) {
     ta.classList.remove('token-hidden');
-    if (btn) btn.textContent = '🙈';
+    if (btn) btn.innerHTML = icon('eye-off');
   } else {
     ta.classList.add('token-hidden');
-    if (btn) btn.textContent = '👁';
+    if (btn) btn.innerHTML = icon('eye');
   }
 }
 
@@ -977,7 +941,7 @@ async function saveSecret() {
     res = await api('POST', '/api/secrets', { label, type, secret });
   }
 
-  if (res?.success) { closeEditModal(); await loadSecrets(); showToast('✅ Secret saved!'); }
+  if (res?.success) { closeEditModal(); await loadSecrets(); showToast('Secret saved!'); }
   else showMsg('edit-error', 'error', res?.error || 'Save failed.');
 }
 
@@ -1025,7 +989,7 @@ function setRevealMasked() {
   const el = document.getElementById('reveal-text');
   el.textContent = '••••••••••••••••';
   el.classList.add('masked');
-  document.getElementById('reveal-toggle-btn').textContent = '👁 Show';
+  document.getElementById('reveal-toggle-btn').innerHTML = `${icon('eye')} Show`;
   clearTimeout(S.revealTimer);
 }
 
@@ -1035,20 +999,20 @@ function formatPasswordDisplay(text, { domainBtn, userBtn } = {}) {
 
   if (domain) {
     const cleanUrl = /^https?:\/\//i.test(domain) ? domain : `https://${domain}`;
-    html += `<div class="reveal-structured-row"><span class="reveal-field-label">🌐 Domain:</span><a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer" class="reveal-domain-link">${esc(domain)} ↗</a></div>`;
+    html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('globe')} Domain:</span><a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer" class="reveal-domain-link">${esc(domain)} ↗</a></div>`;
   }
   if (domainBtn) {
     domainBtn.style.display = domain ? 'inline-flex' : 'none';
   }
 
   if (user) {
-    html += `<div class="reveal-structured-row"><span class="reveal-field-label">👤 User:</span><span>${esc(user)}</span></div>`;
+    html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('user')} User:</span><span>${esc(user)}</span></div>`;
   }
   if (userBtn) {
     userBtn.style.display = user ? 'inline-flex' : 'none';
   }
 
-  html += `<div class="reveal-structured-row"><span class="reveal-field-label">🔑 Pass:</span><span class="reveal-pw-val">${esc(pass)}</span></div>`;
+  html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('key-round')} Pass:</span><span class="reveal-pw-val">${esc(pass)}</span></div>`;
   return html;
 }
 
@@ -1061,8 +1025,8 @@ function formatTokenDisplay(text, buttons = {}) {
     return `<pre class="reveal-token-pre"><code>${esc(token)}</code></pre>`;
   }
   return `
-    <div class="reveal-structured-row"><span class="reveal-field-label">🏷️ Key ID:</span><span>${esc(tokenId)}</span></div>
-    <div class="reveal-structured-row"><span class="reveal-field-label">🪙 Secret:</span><span class="reveal-pw-val">${esc(token)}</span></div>
+    <div class="reveal-structured-row"><span class="reveal-field-label">${icon('tag')} Key ID:</span><span>${esc(tokenId)}</span></div>
+    <div class="reveal-structured-row"><span class="reveal-field-label">${icon('key')} Secret:</span><span class="reveal-pw-val">${esc(token)}</span></div>
   `;
 }
 
@@ -1087,7 +1051,7 @@ function setRevealVisible(text, type) {
   }
 
   el.classList.remove('masked');
-  document.getElementById('reveal-toggle-btn').textContent = '🙈 Hide';
+  document.getElementById('reveal-toggle-btn').innerHTML = `${icon('eye-off')} Hide`;
   clearTimeout(S.revealTimer);
   S.revealTimer = setTimeout(setRevealMasked, 30000);
 }
@@ -1106,10 +1070,10 @@ function formatSSHDisplay(raw) {
   const userHost = user ? `${user}@${host}` : host;
   const serverDisplay = port && String(port) !== '22' ? `${userHost}:${port}` : userHost;
 
-  let html = `<div class="reveal-structured-row"><span class="reveal-field-label">🖥️ Server:</span><span>${esc(serverDisplay)}</span></div>`;
-  if (keyPath) html += `<div class="reveal-structured-row"><span class="reveal-field-label">🔑 Key:</span><span>${esc(keyPath)}</span></div>`;
-  if (opts) html += `<div class="reveal-structured-row"><span class="reveal-field-label">⚙️ Opts:</span><span>${esc(opts)}</span></div>`;
-  if (password) html += `<div class="reveal-structured-row"><span class="reveal-field-label">🔒 Pass:</span><span>${esc(password)}</span></div>`;
+  let html = `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('server')} Server:</span><span>${esc(serverDisplay)}</span></div>`;
+  if (keyPath) html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('key-round')} Key:</span><span>${esc(keyPath)}</span></div>`;
+  if (opts) html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('settings')} Opts:</span><span>${esc(opts)}</span></div>`;
+  if (password) html += `<div class="reveal-structured-row"><span class="reveal-field-label">${icon('lock')} Pass:</span><span>${esc(password)}</span></div>`;
   html += `<div class="reveal-cmd-box"><code>${esc(connCmd)}</code></div>`;
   return html;
 }
@@ -1155,7 +1119,7 @@ async function copySecret() {
 
   try {
     await navigator.clipboard.writeText(copyText);
-    showMsg('view-msg', 'success', '📋 Copied to clipboard!');
+    showMsg('view-msg', 'success', 'Copied to clipboard!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch {
     showMsg('view-msg', 'error', 'Clipboard access denied.');
@@ -1168,7 +1132,7 @@ async function copyFullSecret() {
   if (text === null) return showMsg('view-msg', 'error', 'Failed to retrieve secret.');
   try {
     await navigator.clipboard.writeText(text);
-    showMsg('view-msg', 'success', '📋 Full secret copied!');
+    showMsg('view-msg', 'success', 'Full secret copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch {
     showMsg('view-msg', 'error', 'Clipboard access denied.');
@@ -1185,7 +1149,7 @@ async function copyUsername() {
   if (!user) return;
   try {
     await navigator.clipboard.writeText(user);
-    showMsg('view-msg', 'success', '👤 Username copied!');
+    showMsg('view-msg', 'success', 'Username copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch { }
 }
@@ -1200,7 +1164,7 @@ async function copyDomain() {
   if (!domain) return;
   try {
     await navigator.clipboard.writeText(domain);
-    showMsg('view-msg', 'success', '🌐 Domain copied!');
+    showMsg('view-msg', 'success', 'Domain copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch { }
 }
@@ -1215,7 +1179,7 @@ async function copyTokenId() {
   if (!tokenId) return;
   try {
     await navigator.clipboard.writeText(tokenId);
-    showMsg('view-msg', 'success', '🏷️ Key ID copied!');
+    showMsg('view-msg', 'success', 'Key ID copied!');
     setTimeout(() => hide('view-msg'), 2500);
   } catch { }
 }
@@ -1234,7 +1198,7 @@ async function deleteSecret() {
     ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(S.currentId)}`
     : `/api/secrets/${encodeURIComponent(S.currentId)}`;
   const res = await api('DELETE', endpoint);
-  if (res?.success) { closeViewModal(); await loadSecrets(); showToast('🗑️ Deleted'); }
+  if (res?.success) { closeViewModal(); await loadSecrets(); showToast('Deleted'); }
   else showMsg('view-msg', 'error', res?.error || 'Delete failed.');
 }
 
@@ -1572,7 +1536,7 @@ async function doEnvImport() {
   }
 
   const failText = errors ? `, ${errors} failed` : '';
-  showMsg('env-msg', 'success', `✅ ${imported} imported${failText}.`);
+  showMsg('env-msg', 'success', `${imported} imported${failText}.`);
   await loadSecrets();
   setTimeout(() => closeEnvModal(), 2000);
 }
@@ -1607,7 +1571,7 @@ async function doBackupExport() {
     a.download = `sinduk_backup_${new Date().toISOString().slice(0, 10)}.sinduk`;
     a.click();
     URL.revokeObjectURL(url);
-    showMsg('backup-export-msg', 'success', '✅ Backup downloaded! Store it somewhere safe.');
+    showMsg('backup-export-msg', 'success', 'Backup downloaded! Store it somewhere safe.');
   } catch (e) {
     showMsg('backup-export-msg', 'error', 'Export failed: ' + e.message);
   }
@@ -1619,7 +1583,7 @@ function onFileSelected(input) {
 
 function setBackupFile(file) {
   S.backupFile = file;
-  document.getElementById('upload-zone-label').textContent = `📄 ${file.name}`;
+  document.getElementById('upload-zone-label').textContent = `${file.name}`;
 }
 
 async function doBackupImport() {
@@ -1639,7 +1603,7 @@ async function doBackupImport() {
     const data = await resp.json();
     if (!resp.ok) return showMsg('backup-import-msg', 'error', data.error || 'Import failed.');
     showMsg('backup-import-msg', 'success',
-      `✅ Import done: ${data.imported} imported, ${data.skipped} skipped, ${data.errors} errors.`);
+      `Import done: ${data.imported} imported, ${data.skipped} skipped, ${data.errors} errors.`);
     await loadSecrets();
   } catch (e) {
     showMsg('backup-import-msg', 'error', 'Import failed: ' + e.message);
@@ -1701,7 +1665,7 @@ async function doCreateVault() {
     closeNewVaultModal();
     await loadVaults();
     await openVaultFolder(name);
-    showToast(`✅ Vault '${name}' created!`);
+    showToast(`Vault '${name}' created!`);
   } else {
     showMsg('new-vault-error', 'error', res?.error || 'Failed to create vault.');
   }
@@ -1712,7 +1676,7 @@ async function doCreateVault() {
 // ------------------------------------------------------------------
 async function openTeamModal() {
   if (!S.currentVault) return;
-  document.getElementById('team-modal-title').textContent = `👥 Team: ${S.currentVault}`;
+  document.getElementById('team-modal-title').textContent = `Team: ${S.currentVault}`;
   hide('add-member-form');
   hide('team-msg');
   show('team-backdrop');
@@ -1867,7 +1831,7 @@ async function doAddMember() {
   if (res?.success) {
     toggleAddMemberForm();
     await loadTeamDetails();
-    showToast(`✅ ${res.message}`);
+    showToast(`${res.message}`);
   } else {
     showMsg('add-member-error', 'error', res?.error || 'Failed to add member.');
   }
@@ -1876,7 +1840,7 @@ async function doAddMember() {
 async function doChangeMemberRole(userId, newRole) {
   const res = await api('PUT', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${encodeURIComponent(userId)}/role`, { role: newRole });
   if (res?.success) {
-    showToast(`✅ Role updated to ${newRole}`);
+    showToast(`Role updated to ${newRole}`);
     await loadTeamDetails();
   } else {
     showMsg('team-msg', 'error', res?.error || 'Failed to update role.');
@@ -1896,7 +1860,7 @@ async function doRemoveMember(userId) {
   if (!confirmed) return;
   const res = await api('DELETE', `/api/vaults/${encodeURIComponent(S.currentVault)}/members/${encodeURIComponent(userId)}`);
   if (res?.success) {
-    showToast('🗑️ Member removed');
+    showToast('Member removed');
     await loadTeamDetails();
   } else {
     showMsg('team-msg', 'error', res?.error || 'Failed to remove member.');
@@ -1921,7 +1885,7 @@ async function doDeleteCurrentVault() {
     S.view = 'folders';
     await loadVaults();
     await loadSecrets();
-    showToast('🗑️ Vault deleted.');
+    showToast('Vault deleted.');
   } else {
     showMsg('team-msg', 'error', res?.error || 'Failed to delete vault.');
   }
@@ -1932,7 +1896,7 @@ async function doDeleteCurrentVault() {
 // ------------------------------------------------------------------
 async function openAuditModal() {
   if (!S.currentVault) return;
-  document.getElementById('audit-modal-title').textContent = `📋 Audit Log: ${S.currentVault}`;
+  document.getElementById('audit-modal-title').textContent = `Audit Log: ${S.currentVault}`;
   show('audit-backdrop');
   await loadAuditLog();
 }
@@ -1989,7 +1953,7 @@ function closeSyncModal() { hide('sync-backdrop'); }
 async function loadSyncSettings() {
   const ind = document.getElementById('sync-server-status-indicator');
   const banner = document.getElementById('sync-server-status-banner');
-  if (ind) ind.textContent = '⚪ Checking connection…';
+  if (ind) ind.textContent = 'Checking connection…';
 
   const res = await api('GET', '/api/sync/config');
   if (res) {
@@ -2001,13 +1965,13 @@ async function loadSyncSettings() {
 
     if (res.connected) {
       if (banner) banner.className = 'alert alert-success';
-      if (ind) ind.textContent = `🟢 Connected to sync server (${res.server_url})`;
+      if (ind) ind.textContent = `Connected to sync server (${res.server_url})`;
     } else if (res.server_url) {
       if (banner) banner.className = 'alert alert-warning';
-      if (ind) ind.textContent = `🔴 Configured but server unreachable (${res.server_url})`;
+      if (ind) ind.textContent = `Configured but server unreachable (${res.server_url})`;
     } else {
       if (banner) banner.className = 'alert alert-info';
-      if (ind) ind.textContent = '⚪ No sync server configured yet.';
+      if (ind) ind.textContent = 'No sync server configured yet.';
     }
   }
 }
@@ -2019,7 +1983,7 @@ async function saveSyncSettings() {
 
   const res = await api('POST', '/api/sync/config', { server_url, token: token || undefined });
   if (res?.success) {
-    showToast('✅ Sync server settings saved!');
+    showToast('Sync server settings saved!');
     await loadSyncSettings();
     await loadVaults();
     setTimeout(closeSyncModal, 800);
@@ -2042,15 +2006,15 @@ async function loadVaultSyncStatus() {
   const server = res.server;
 
   if (server?.error) {
-    statusEl.textContent = `⚠️ Server: ${server.error}`;
+    statusEl.textContent = `Server: ${server.error}`;
   } else if (server && server.version) {
     const pushedStr = local.last_push_at ? ` (last pushed seq ${local.last_push_version || '?'})` : '';
-    statusEl.textContent = `🟢 Relay bundle: seq ${server.version}${pushedStr}`;
+    statusEl.textContent = `Relay bundle: seq ${server.version}${pushedStr}`;
   } else if (local.last_push_at) {
     const pDate = new Date(local.last_push_at * 1000).toLocaleString();
-    statusEl.textContent = `☁️ Last pushed: ${pDate} (v${local.last_push_version || 1})`;
+    statusEl.textContent = `Last pushed: ${pDate} (v${local.last_push_version || 1})`;
   } else {
-    statusEl.textContent = '⚪ Not yet synced to server.';
+    statusEl.textContent = 'Not yet synced to server.';
   }
 }
 
@@ -2149,7 +2113,6 @@ async function api(method, url, body) {
 function val(id) { return document.getElementById(id)?.value?.trim() || ''; }
 function show(id) { document.getElementById(id)?.classList.remove('hidden'); }
 function hide(id) { document.getElementById(id)?.classList.add('hidden'); }
-const esc = UI.esc;
 
 function showMsg(id, type, text) {
   const el = document.getElementById(id);

@@ -328,3 +328,16 @@ def test_relay_serves_only_the_admin_console_assets(tmp_path):
         assert client.get(f"/admin/assets/{name}").status_code == 200, name
     for name in ("app.js", "../templates/index.html", "../../store.py"):
         assert client.get(f"/admin/assets/{name}").status_code == 404
+
+
+def test_every_icon_used_exists():
+    def read(*parts):
+        with open(os.path.join(*parts), encoding="utf-8") as f:
+            return f.read()
+
+    known = set(re.findall(r"^  '([\w-]+)':", read(STATIC, "icons.js"), re.M))
+    used = set()
+    for name in ("index.html", "relay_admin.html"):
+        used |= set(re.findall(r'data-icon="([\w-]+)"', read(TEMPLATES, name)))
+    used |= set(re.findall(r"icon\('([\w-]+)'\)", read(STATIC, "app.js")))
+    assert used and used <= known

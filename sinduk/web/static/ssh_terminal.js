@@ -105,9 +105,9 @@ async function copySSHOutput() {
     }
     try {
         await navigator.clipboard.writeText(text);
-        showToast('📋 Terminal output copied!');
+        showToast('Terminal output copied!');
     } catch {
-        showToast('❌ Clipboard access denied', 'error');
+        showToast('Clipboard access denied', 'error');
     }
 }
 

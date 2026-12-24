@@ -13,6 +13,42 @@ const UI = (() => {
     return node;
   }
 
+  /** Inline SVG markup for an icon in icons.js. Decorative: the control needs its own label. */
+  function icon(name) {
+    if (!ICONS[name]) throw new Error(`Unknown icon: ${name}`);
+    return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+  }
+
+  /** Fill in <i data-icon="name"></i> placeholders written in the page templates. */
+  function renderIcons(root = document) {
+    for (const node of root.querySelectorAll('i[data-icon]')) node.outerHTML = icon(node.dataset.icon);
+  }
+
+  // ---------------------------------------------------------------- theme
+
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    const next = theme === 'dark' ? 'light' : 'dark';
+    for (const btn of document.querySelectorAll('[data-theme-toggle]')) {
+      btn.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
+      btn.title = `Switch to ${next} theme`;
+      btn.setAttribute('aria-label', btn.title);
+    }
+  }
+
+  function initTheme() {
+    const saved = localStorage.getItem('sinduk.theme');
+    const system = globalThis.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    applyTheme(saved === 'light' || saved === 'dark' ? saved : system);
+    for (const btn of document.querySelectorAll('[data-theme-toggle]')) {
+      btn.addEventListener('click', () => {
+        const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+        localStorage.setItem('sinduk.theme', theme);
+        applyTheme(theme);
+      });
+    }
+  }
+
   async function copy(text) {
     try {
       await navigator.clipboard.writeText(text);
@@ -44,7 +80,7 @@ const UI = (() => {
   }
 
   function button(label, className, onclick) {
-    return el('button', { type: 'button', className: `ui-btn ${className}`, textContent: label, onclick });
+    return el('button', { type: 'button', className: `btn ${className}`, textContent: label, onclick });
   }
 
   /**
@@ -53,8 +89,8 @@ const UI = (() => {
    */
   async function confirm({ title, message, confirmLabel = 'Confirm', danger = false, typeToConfirm = '' }) {
     const ok = await openDialog(close => {
-      const go = button(confirmLabel, danger ? 'ui-btn-danger' : 'ui-btn-primary', () => close(true));
-      const cancel = button('Cancel', '', () => close(false));
+      const go = button(confirmLabel, danger ? 'btn-danger-solid' : 'btn-primary', () => close(true));
+      const cancel = button('Cancel', 'btn-ghost', () => close(false));
       let typed = null;
       if (typeToConfirm) {
         go.disabled = true;
@@ -79,7 +115,7 @@ const UI = (() => {
       const field = el('input', { type: 'text', readOnly: true, value, className: 'ui-secret' });
       field.setAttribute('aria-label', title);
       field.addEventListener('focus', () => field.select());
-      const copyBtn = button('Copy', 'ui-btn-primary', async () => {
+      const copyBtn = button('Copy', 'btn-primary', async () => {
         if (await copy(value)) copyBtn.textContent = 'Copied';
         else { field.focus(); copyBtn.textContent = 'Press ⌘/Ctrl+C'; }
       });
@@ -87,7 +123,7 @@ const UI = (() => {
         el('h2', { textContent: title }),
         el('p', { textContent: message }),
         el('div', { className: 'ui-secret-row' }, field, copyBtn),
-        el('div', { className: 'ui-dialog-actions' }, button("I've saved it", '', () => close(true))),
+        el('div', { className: 'ui-dialog-actions' }, button("I've saved it", 'btn-ghost', () => close(true))),
       ];
     }, { dismissable: false });
   }
@@ -95,7 +131,7 @@ const UI = (() => {
   const notify = (title, message) => openDialog(close => [
     el('h2', { textContent: title }),
     el('p', { textContent: message }),
-    el('div', { className: 'ui-dialog-actions' }, button('OK', 'ui-btn-primary', () => close(true))),
+    el('div', { className: 'ui-dialog-actions' }, button('OK', 'btn-primary', () => close(true))),
   ]);
 
   // ---------------------------------------------------------------- event delegation
@@ -142,5 +178,5 @@ const UI = (() => {
     delegate('keydown', 'data-enter', e => e.key === 'Enter' && !e.isComposing);
   }
 
-  return { esc, copy, confirm, showOnce, notify, bindActions };
+  return { esc, icon, renderIcons, initTheme, copy, confirm, showOnce, notify, bindActions };
 })();

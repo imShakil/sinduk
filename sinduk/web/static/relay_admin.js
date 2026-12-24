@@ -3,18 +3,11 @@
 let adminToken = "";
 let cachedAudit = [];
 
-function showBanner(kind, message, codeText = "") {
+function showBanner(kind, message) {
   const b = document.getElementById("banner");
   const msg = document.getElementById("bannerMsg");
-  b.className = "banner show " + kind;
-  const nodes = [document.createTextNode(message)];
-  if (codeText) {
-    nodes.push(document.createTextNode(" "));
-    const code = document.createElement("code");
-    code.textContent = codeText;
-    nodes.push(code);
-  }
-  msg.replaceChildren(...nodes);
+  b.className = "alert banner show " + (kind === "ok" ? "alert-success" : "alert-error");
+  msg.textContent = message;
 }
 
 function textCell(value, mono = false) {
@@ -24,10 +17,22 @@ function textCell(value, mono = false) {
   return td;
 }
 
-function badgeCell(cls, label) {
+const BADGES = { active: "badge-ok", completed: "badge-ok", pending: "badge-warn", completed_unverified: "badge-warn" };
+const ROLES = { owner: "Owner", org_admin: "Org admin", member: "Member", auditor: "Auditor", machine: "Machine" };
+const PERMS = { read: "Read only", write: "Read and write", owner: "Owner" };
+const OFFBOARDING = { pending: "In progress", completed: "Completed", completed_unverified: "Completed without proof" };
+
+function timeCell(seconds) {
+  const date = new Date((seconds || 0) * 1000);
+  const td = textCell(date.toLocaleString(), true);
+  td.title = date.toISOString();
+  return td;
+}
+
+function badgeCell(status, label) {
   const td = document.createElement("td");
   const span = document.createElement("span");
-  span.className = "badge " + cls;
+  span.className = "badge " + (BADGES[status] || "badge-bad");
   span.textContent = label;
   td.appendChild(span);
   return td;
@@ -37,7 +42,7 @@ function actionCell(label, cls, onClick) {
   const td = document.createElement("td");
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = cls + " sm";
+  btn.className = "btn btn-xs " + cls;
   btn.textContent = label;
   btn.addEventListener("click", onClick);
   td.appendChild(btn);
@@ -87,7 +92,7 @@ function renderAudit() {
   body.replaceChildren(
     ...rows.map((x) =>
       makeRow([
-        textCell(new Date((x.timestamp || 0) * 1000).toISOString(), true),
+        timeCell(x.timestamp),
         textCell(x.action),
         textCell(x.vault_name, true),
         textCell(x.principal_id || x.token_label, true),
@@ -114,9 +119,9 @@ async function refreshAll() {
     cachedAudit = au.audit || [];
 
     const badge = document.getElementById("connBadge");
-    badge.className = "badge active";
+    badge.className = "badge badge-ok";
     badge.textContent = "Connected";
-    document.getElementById("statusText").textContent = "Authenticated to Relay v2";
+    document.getElementById("statusText").textContent = location.host;
 
     const activePrincipals = principals.filter((x) => x.active).length;
     const pendingOff = offboarding.filter((x) => x.status === "pending").length;
@@ -139,13 +144,13 @@ async function refreshAll() {
             makeRow([
               textCell(x.id, true),
               textCell(x.name),
-              textCell(x.kind),
-              textCell(x.org_role),
-              badgeCell(x.active ? "active" : "inactive", x.active ? "active" : "inactive"),
-              x.active ? actionCell("Offboard", "danger", () => offboard(x)) : textCell("—"),
+              textCell(x.kind === "machine" ? "Machine" : "Person"),
+              textCell(ROLES[x.org_role] || x.org_role),
+              badgeCell(x.active ? "active" : "inactive", x.active ? "Active" : "Offboarded"),
+              x.active ? actionCell("Offboard", "btn-danger", () => offboard(x)) : textCell(""),
             ])
           )
-        : [emptyRow(6, "No principals found.")])
+        : [emptyRow(6, "No one here yet.")])
     );
 
     document.getElementById("offboardingBody").replaceChildren(
@@ -156,14 +161,12 @@ async function refreshAll() {
               textCell(x.name),
               badgeCell(
                 x.status,
-                (x.status === "pending" ? "offboarding pending" : x.status) +
-                  " (" + (x.vaults || []).filter((v) => v.removal_verified).length + "/" +
-                  (x.vaults || []).length + " vaults proven)"
+                `${OFFBOARDING[x.status] || x.status} · ${(x.vaults || []).filter((v) => v.removal_verified).length} of ${(x.vaults || []).length} vaults proven`
               ),
-              textCell(new Date((x.requested_at || 0) * 1000).toISOString(), true),
+              timeCell(x.requested_at),
               x.status === "pending"
-                ? actionCell("Mark Completed", "secondary", () => completeOffboard(x.principal_id))
-                : textCell("—"),
+                ? actionCell("Finish", "btn-ghost", () => completeOffboard(x.principal_id))
+                : textCell(""),
             ])
           )
         : [emptyRow(5, "No offboarding records.")])
@@ -176,8 +179,8 @@ async function refreshAll() {
               textCell(x.id, true),
               textCell(x.principal_name || x.principal_id),
               textCell(x.fingerprint, true),
-              badgeCell(x.status, x.status),
-              x.status === "active" ? actionCell("Revoke", "danger", () => revokeDevice(x)) : textCell("—"),
+              badgeCell(x.status, x.status === "active" ? "Active" : "Revoked"),
+              x.status === "active" ? actionCell("Revoke", "btn-danger", () => revokeDevice(x)) : textCell(""),
             ])
           )
         : [emptyRow(5, "No registered devices.")])
@@ -189,18 +192,18 @@ async function refreshAll() {
             makeRow([
               textCell(x.vault_id, true),
               textCell(x.principal_name || x.principal_id),
-              textCell(x.perm),
-              actionCell("Revoke", "danger", () => revokeAcl(x)),
+              textCell(PERMS[x.perm] || x.perm),
+              actionCell("Revoke", "btn-danger", () => revokeAcl(x)),
             ])
           )
-        : [emptyRow(4, "No vault ACL entries.")])
+        : [emptyRow(4, "No one has access to a vault yet.")])
     );
 
     renderAudit();
   } catch (err) {
     const badge = document.getElementById("connBadge");
-    badge.className = "badge revoked";
-    badge.textContent = "Error";
+    badge.className = "badge badge-bad";
+    badge.textContent = "Not connected";
     document.getElementById("statusText").textContent = err.message;
     showBanner("err", "Failed to load console data: " + err.message);
   }
@@ -254,7 +257,7 @@ async function revokeDevice(device) {
   if (!confirmed) return;
   try {
     await api("/api/v2/org/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
-    showBanner("ok", "Device revoked on relay.");
+    showBanner("ok", "Device revoked.");
     refreshAll();
   } catch (err) { showBanner("err", err.message); }
 }
@@ -270,7 +273,7 @@ async function revokeAcl(entry) {
   if (!confirmed) return;
   try {
     await api("/api/v2/vaults/" + encodeURIComponent(v) + "/acl/" + encodeURIComponent(p), { method: "DELETE" });
-    showBanner("ok", "Vault ACL revoked.");
+    showBanner("ok", "Access revoked.");
     refreshAll();
   } catch (err) { showBanner("err", err.message); }
 }
@@ -287,10 +290,15 @@ for (const btn of document.querySelectorAll(".nav-btn")) {
 document.getElementById("bannerClose").addEventListener("click", () => {
   document.getElementById("banner").classList.remove("show");
 });
-document.getElementById("connectBtn").addEventListener("click", () => {
+function connect() {
   adminToken = document.getElementById("tokenInput").value.trim();
   refreshAll();
-});
+}
+
+UI.renderIcons();
+UI.initTheme();
+UI.bindActions();
+document.getElementById("connectBtn").addEventListener("click", connect);
 document.getElementById("refreshBtn").addEventListener("click", refreshAll);
 document.getElementById("auditFilter").addEventListener("input", renderAudit);
 
@@ -341,7 +349,7 @@ document.getElementById("grantAclBtn").addEventListener("click", async () => {
         perm: document.getElementById("aPerm").value,
       }),
     });
-    showBanner("ok", "Vault ACL granted.");
+    showBanner("ok", "Access granted.");
     refreshAll();
   } catch (err) { showBanner("err", err.message); }
 });

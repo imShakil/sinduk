@@ -11,123 +11,124 @@
   <div class="layout">
     <aside>
       <div class="brand">
-        <div class="brand-icon">🔐</div>
+        <i data-icon="vault"></i>
         <div>
           <div class="brand-title">Sinduk Relay</div>
-          <div class="brand-sub">Org Admin Console</div>
+          <div class="brand-sub">Admin console</div>
         </div>
       </div>
       <nav aria-label="Console sections">
         <button type="button" class="nav-btn active" data-tab="people">
-          <span>People</span><span id="cntPeople" class="nav-count">0</span>
+          <i data-icon="users"></i><span>People</span><span id="cntPeople" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="offboarding">
-          <span>Offboarding</span><span id="cntOffboard" class="nav-count">0</span>
+          <i data-icon="user-minus"></i><span>Offboarding</span><span id="cntOffboard" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="devices">
-          <span>Devices</span><span id="cntDevices" class="nav-count">0</span>
+          <i data-icon="laptop"></i><span>Devices</span><span id="cntDevices" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="acls">
-          <span>Vault ACLs</span><span id="cntAcls" class="nav-count">0</span>
+          <i data-icon="shield-check"></i><span>Vault access</span><span id="cntAcls" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="audit">
-          <span>Audit Log</span><span id="cntAudit" class="nav-count">0</span>
+          <i data-icon="scroll-text"></i><span>Audit log</span><span id="cntAudit" class="nav-count">0</span>
         </button>
       </nav>
     </aside>
 
     <div class="main-col">
       <header>
-        <div style="display:flex;align-items:center;gap:10px;">
-          <span id="connBadge" class="badge inactive">Disconnected</span>
-          <span id="statusText" style="font-size:12px;color:var(--muted);">Enter an org admin bearer token to connect</span>
+        <div class="conn">
+          <span id="connBadge" class="badge badge-warn">Not connected</span>
+          <span id="statusText">Enter an org admin token to connect</span>
         </div>
         <div class="auth-bar">
-          <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="Bearer token (sinduk_tok_...)" />
-          <button id="connectBtn" type="button">Connect</button>
-          <button id="refreshBtn" type="button" class="secondary">Refresh</button>
+          <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="Admin token (sinduk_tok_…)" autocomplete="off" data-enter="connect()" />
+          <button id="connectBtn" type="button" class="btn btn-primary btn-sm">Connect</button>
+          <button id="refreshBtn" type="button" class="btn btn-ghost btn-icon" title="Refresh" aria-label="Refresh"><i data-icon="refresh-cw"></i></button>
+          <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
         </div>
       </header>
 
       <main>
-        <output id="banner" class="banner">
+        <output id="banner" class="alert banner">
           <div id="bannerMsg"></div>
-          <button id="bannerClose" type="button" class="secondary sm">Dismiss</button>
+          <button id="bannerClose" type="button" class="btn btn-ghost btn-xs">Dismiss</button>
         </output>
 
         <section class="stats" aria-label="Organization summary">
-          <div class="stat-card"><div class="stat-label">Active Principals</div><div id="statPrincipals" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Pending Offboardings</div><div id="statOffboarding" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Active Devices</div><div id="statDevices" class="stat-val">—</div></div>
-          <div class="stat-card"><div class="stat-label">Vault ACLs</div><div id="statAcls" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Active people and machines</div><div id="statPrincipals" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Offboarding in progress</div><div id="statOffboarding" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Active devices</div><div id="statDevices" class="stat-val">—</div></div>
+          <div class="stat-card"><div class="stat-label">Vault access grants</div><div id="statAcls" class="stat-val">—</div></div>
         </section>
 
         <section id="panel-people" class="card panel active">
-          <div class="card-head"><h2>People &amp; Principals</h2></div>
+          <div class="card-head"><h2>People and machines</h2><p>Who can connect to this relay. This gives no access to secrets.</p></div>
           <div class="form-row">
             <input id="pName" aria-label="Principal name" placeholder="Name (e.g. alice)" />
-            <select id="pKind" aria-label="Principal kind"><option value="person">person</option><option value="machine">machine</option></select>
-            <select id="pRole" aria-label="Organization role"><option value="member">member</option><option value="org_admin">org_admin</option><option value="auditor">auditor</option><option value="machine">machine</option></select>
-            <button id="addPrincipalBtn" type="button">Add Principal</button>
+            <select id="pKind" aria-label="Principal kind"><option value="person">Person</option><option value="machine">Machine (CI)</option></select>
+            <select id="pRole" aria-label="Organization role"><option value="member">Member</option><option value="org_admin">Org admin</option><option value="auditor">Auditor (read-only)</option><option value="machine">Machine</option></select>
+            <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm">Add</button>
           </div>
           <div class="table-wrap">
             <table>
               <caption>Organization principals, roles, and relay status</caption>
-              <thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Org Role</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+              <thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="principalsBody"><tr><td colspan="6" class="empty">Connect with an org admin token to load principals.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-offboarding" class="card panel">
-          <div class="card-head"><h2>Offboarding Status</h2></div>
+          <div class="card-head"><h2>Offboarding</h2><p>Finished once every vault has a signed removal and a new key.</p></div>
           <div class="table-wrap">
             <table>
               <caption>Pending and completed principal offboardings</caption>
-              <thead><tr><th scope="col">Principal</th><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Requested</th><th scope="col">Actions</th></tr></thead>
+              <thead><tr><th scope="col">Principal</th><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Requested</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="offboardingBody"><tr><td colspan="5" class="empty">No offboarding records.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-devices" class="card panel">
-          <div class="card-head"><h2>Devices</h2></div>
+          <div class="card-head"><h2>Devices</h2><p>Laptops and servers registered for a person.</p></div>
           <div class="form-row">
             <input id="dId" aria-label="Device ID" placeholder="Device ID (dev_...)" />
             <input id="dPrincipal" aria-label="Device principal ID" placeholder="Principal ID" />
             <input id="dFp" aria-label="Device fingerprint" placeholder="Fingerprint" />
-            <button id="registerDeviceBtn" type="button">Register Device</button>
+            <button id="registerDeviceBtn" type="button" class="btn btn-primary btn-sm">Register</button>
           </div>
           <div class="table-wrap">
             <table>
               <caption>Registered devices and revocation state</caption>
-              <thead><tr><th scope="col">Device ID</th><th scope="col">Principal</th><th scope="col">Fingerprint</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+              <thead><tr><th scope="col">Device ID</th><th scope="col">Principal</th><th scope="col">Fingerprint</th><th scope="col">Status</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="devicesBody"><tr><td colspan="5" class="empty">No registered devices.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-acls" class="card panel">
-          <div class="card-head"><h2>Vault ACLs</h2></div>
+          <div class="card-head"><h2>Vault access</h2><p>Who may sync which vault. Only vault members can decrypt it.</p></div>
           <div class="form-row">
-            <input id="aVault" aria-label="Vault ID" placeholder="Vault ID (e.g. app/prod)" />
+            <input id="aVault" aria-label="Vault ID" placeholder="Vault name, e.g. app/prod" />
             <input id="aPrincipal" aria-label="ACL principal ID" placeholder="Principal ID" />
             <select id="aPerm" aria-label="ACL permission"><option value="read">Read only</option><option value="write">Read and write</option><option value="owner">Owner (can also grant access)</option></select>
-            <button id="grantAclBtn" type="button">Grant ACL</button>
+            <button id="grantAclBtn" type="button" class="btn btn-primary btn-sm">Grant access</button>
           </div>
           <div class="table-wrap">
             <table>
               <caption>Vault access control list entries</caption>
-              <thead><tr><th scope="col">Vault</th><th scope="col">Principal</th><th scope="col">Permission</th><th scope="col">Actions</th></tr></thead>
-              <tbody id="aclBody"><tr><td colspan="4" class="empty">No vault ACL entries.</td></tr></tbody>
+              <thead><tr><th scope="col">Vault</th><th scope="col">Principal</th><th scope="col">Permission</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <tbody id="aclBody"><tr><td colspan="4" class="empty">No one has access to a vault yet.</td></tr></tbody>
             </table>
           </div>
         </section>
 
         <section id="panel-audit" class="card panel">
           <div class="card-head">
-            <h2>Server Audit Log</h2>
-            <input id="auditFilter" aria-label="Filter audit log" placeholder="Filter by action, vault, or principal..." />
+            <h2>Audit log</h2>
+            <input id="auditFilter" aria-label="Filter audit log" placeholder="Filter by action, vault or person" />
           </div>
           <div class="table-wrap">
             <table>
@@ -141,6 +142,7 @@
     </div>
   </div>
 
+  <script src="/admin/assets/icons.js"></script>
   <script src="/admin/assets/ui.js"></script>
   <script src="/admin/assets/relay_admin.js"></script>
 </body>
