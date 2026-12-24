@@ -27,7 +27,7 @@ Org admin (console/CLI)             Relay                        Vault admin's c
                                     flag Alice in every vault     + rotate_key, pushes
 ```
 
-- Offboarding revokes relay access **immediately** (an org-layer action). Cryptographic removal and key rotation follow when a vault admin's client next syncs. The console shows **"offboarding pending"** until every affected vault has a signed `remove_member`.
+- Offboarding revokes relay access **immediately** (an org-layer action). Cryptographic removal and key rotation follow when a vault admin's client next syncs. The console shows **"offboarding pending"** until every affected vault's bundle on the relay carries a signed `remove_member` for that person followed by `rotate_key` (checked against the vault's genesis pinned when offboarding began). Resolving relay requests never completes it; an admin override is recorded as `completed_unverified`.
 - A relay or org-admin compromise can create bogus *requests* but cannot grant decryption. Requests are only suggestions until a vault admin signs them.
 
 ### Where each part is managed

@@ -14,6 +14,7 @@ from typing import Protocol
 
 from flask import Flask, Response, g, jsonify, request
 
+from .core.offboarding import bundle_genesis_hash, removal_verified
 from .core.transport import TransportError, validate_vault_id
 from .server_storage import (
     ACL_PERMS,
@@ -209,7 +210,7 @@ class SyncServerV2Store:
         if_none_match: str | None = None,
     ) -> tuple[str, int]:
         bundle_seq = inspect_bundle_v2_seq(blob)
-        return self.blobs.put_blob(
+        result = self.blobs.put_blob(
             vault_id=vault_id,
             blob=blob,
             updated_by=updated_by,
@@ -217,6 +218,8 @@ class SyncServerV2Store:
             if_match=if_match,
             if_none_match=if_none_match,
         )
+        self._refresh_offboarding(only_vault=vault_id)
+        return result
 
     def create_invite(self, vault_id: str, invite_id: str, secret_hash: str, created_by: str, expires_at: int) -> dict:
         return self.meta.create_invite(vault_id, invite_id, secret_hash, created_by, expires_at)
@@ -278,14 +281,73 @@ class SyncServerV2Store:
     def list_all_vault_acl(self) -> list[dict]:
         return self.meta.list_all_vault_acl()
 
-    def offboard_principal(self, principal_id: str, vault_ids: list[str] | None = None) -> dict:
-        return self.meta.offboard_principal(principal_id, vault_ids=vault_ids)
+    def offboard_principal(
+        self, principal_id: str, vault_ids: list[str] | None = None, sinduk_user_id: str | None = None
+    ) -> dict:
+        res = self.meta.offboard_principal(principal_id, vault_ids=vault_ids, sinduk_user_id=sinduk_user_id)
+        # Pin each vault's genesis now, so a later upload of a forged vault cannot fake the removal.
+        for req in self.meta.list_offboarding_vault_requests(principal_id):
+            if req["id"] in res["vault_requests"]:
+                current = self.blobs.get_blob(req["vault_id"])
+                if current is not None:
+                    self.meta.set_vault_request_genesis(req["id"], bundle_genesis_hash(current[0]))
+        return res
 
-    def complete_offboarding(self, principal_id: str) -> dict:
-        return self.meta.complete_offboarding(principal_id)
+    def offboarding_progress(self, principal_id: str) -> list[dict]:
+        """Per-vault offboarding steps; a step is verified only by a signed removal in the bundle (#153)."""
+        return [
+            {
+                "vault_id": r["vault_id"],
+                "request_id": r["id"],
+                "request_status": r["status"],
+                "removal_verified": r["removal_verified_at"] is not None,
+            }
+            for r in self.meta.list_offboarding_vault_requests(principal_id)
+        ]
+
+    def _refresh_offboarding(self, only_vault: str | None = None) -> None:
+        for off in self.meta.list_offboarding():
+            if off["status"] != "pending":
+                continue
+            principal = self.meta.get_principal(off["principal_id"]) or {}
+            subject = principal.get("sinduk_user_id") or ""
+            requests = self.meta.list_offboarding_vault_requests(off["principal_id"])
+            for req in requests:
+                if req["removal_verified_at"] is not None or (only_vault and req["vault_id"] != only_vault):
+                    continue
+                current = self.blobs.get_blob(req["vault_id"])
+                if current is not None and removal_verified(current[0], subject, req["genesis_hash"] or None):
+                    self.meta.mark_vault_request_verified(req["id"])
+            if subject and self._all_removals_verified(off["principal_id"]):
+                self.meta.complete_offboarding(off["principal_id"])
+
+    def _all_removals_verified(self, principal_id: str) -> bool:
+        steps = self.offboarding_progress(principal_id)
+        return bool(steps) and all(s["removal_verified"] for s in steps)
+
+    def complete_offboarding(self, principal_id: str, force: bool = False) -> dict:
+        """
+        Complete offboarding once every vault's bundle proves the removal. ``force`` records an
+        admin's manual sign-off as 'completed_unverified' so it is never mistaken for a proven one.
+        """
+        self._refresh_offboarding()
+        if not any(o["principal_id"] == principal_id for o in self.meta.list_offboarding()):
+            raise LookupError(f"Offboarding request not found for: {principal_id}")
+        if self._all_removals_verified(principal_id):
+            return self.meta.complete_offboarding(principal_id)
+        if not force:
+            unverified = [s["vault_id"] for s in self.offboarding_progress(principal_id) if not s["removal_verified"]]
+            raise PermissionError(
+                "No signed removal and key rotation seen yet for: " + (", ".join(unverified) or "(no vaults)")
+            )
+        return self.meta.complete_offboarding(principal_id, status="completed_unverified")
 
     def list_offboarding(self) -> list[dict]:
-        return self.meta.list_offboarding()
+        self._refresh_offboarding()
+        rows = self.meta.list_offboarding()
+        for row in rows:
+            row["vaults"] = self.offboarding_progress(row["principal_id"])
+        return rows
 
     def create_vault_request(
         self,
@@ -782,8 +844,9 @@ def _handle_offboard_principal(store: SyncServerV2Store, principal_id: str):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
     body = request.get_json(silent=True) or {}
     vault_ids = body.get("vault_ids")
+    sinduk_user_id = str(body.get("sinduk_user_id") or "").strip() or None
     try:
-        res = store.offboard_principal(principal_id, vault_ids=vault_ids)
+        res = store.offboard_principal(principal_id, vault_ids=vault_ids, sinduk_user_id=sinduk_user_id)
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
     except (ValueError, TransportError) as e:
@@ -856,8 +919,11 @@ def _handle_complete_offboarding(store: SyncServerV2Store, principal_id: str):
     identity: AuthIdentity = g.v2_identity
     if not _can_manage_org_principals(identity):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
     try:
-        res = store.complete_offboarding(principal_id)
+        res = store.complete_offboarding(principal_id, force=body.get("force") is True)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 409
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
     store.log_audit(

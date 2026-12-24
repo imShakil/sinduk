@@ -494,7 +494,12 @@
                 makeRow([
                   textCell(x.principal_id, true),
                   textCell(x.name),
-                  badgeCell(x.status, x.status === "pending" ? "offboarding pending" : x.status),
+                  badgeCell(
+                    x.status,
+                    (x.status === "pending" ? "offboarding pending" : x.status) +
+                      " (" + (x.vaults || []).filter((v) => v.removal_verified).length + "/" +
+                      (x.vaults || []).length + " vaults proven)"
+                  ),
                   textCell(new Date((x.requested_at || 0) * 1000).toISOString(), true),
                   x.status === "pending"
                     ? actionCell("Mark Completed", "secondary", () => completeOffboard(x.principal_id))
@@ -550,8 +555,17 @@
     }
     async function completeOffboard(id) {
       try {
-        await api("/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard/complete", { method: "POST" });
-        showBanner("ok", "Offboarding marked completed.");
+        const path = "/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard/complete";
+        try {
+          await api(path, { method: "POST" });
+          showBanner("ok", "Offboarding completed: every vault has a signed removal and key rotation.");
+        } catch (err) {
+          // A signed removal is not on the relay yet (#153); only an explicit override marks it done.
+          const msg = err.message + "\n\nMark as completed without proof? It will be recorded as 'completed_unverified'.";
+          if (!window.confirm(msg)) return;
+          await api(path, { method: "POST", body: JSON.stringify({ force: true }) });
+          showBanner("ok", "Offboarding marked completed_unverified.");
+        }
         refreshAll();
       } catch (err) { showBanner("err", err.message); }
     }

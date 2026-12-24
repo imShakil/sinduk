@@ -198,9 +198,14 @@ def test_relay_admin_console_and_lifecycle_endpoints(tmp_path):
     off_list = client.get("/api/v2/org/offboarding", headers=headers).get_json()["offboarding"]
     assert off_list[0]["status"] == "pending"
 
+    # No signed removal on the relay: completion is refused unless forced, and then flagged (#153).
     comp_res = client.post(f"/api/v2/org/principals/{bob['id']}/offboard/complete", headers=headers)
+    assert comp_res.status_code == 409
+    comp_res = client.post(
+        f"/api/v2/org/principals/{bob['id']}/offboard/complete", headers=headers, json={"force": True}
+    )
     assert comp_res.status_code == 200
-    assert comp_res.get_json()["offboarding"]["status"] == "completed"
+    assert comp_res.get_json()["offboarding"]["status"] == "completed_unverified"
 
 
 def test_org_recover_owner_cli_and_store(tmp_path):

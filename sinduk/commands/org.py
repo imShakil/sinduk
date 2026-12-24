@@ -198,13 +198,22 @@ def org_audit(limit: int, server_url: str | None, token: str | None):
 @org.command("offboard")
 @click.argument("principal_id")
 @click.option("--vaults", default="", help="Comma-separated vault IDs to queue remove_member requests for.")
+@click.option(
+    "--user-id",
+    "sinduk_user_id",
+    default="",
+    help="The person's vault identity (sdk_…). Offboarding completes only once each vault's bundle "
+    "carries a signed removal of this identity followed by a key rotation.",
+)
 @click.option("--server", "server_url", default=None, help="Relay server URL.")
 @click.option("--token", default=None, help="Bearer token.")
-def org_offboard(principal_id: str, vaults: str, server_url: str | None, token: str | None):
+def org_offboard(principal_id: str, vaults: str, sinduk_user_id: str, server_url: str | None, token: str | None):
     """Immediately revoke relay access for PRINCIPAL_ID and queue vault offboarding."""
     base_url, headers = _resolve_relay_client(server_url, token)
     p_q = urllib.parse.quote(principal_id, safe="")
-    payload = {}
+    payload: dict = {}
+    if sinduk_user_id.strip():
+        payload["sinduk_user_id"] = sinduk_user_id.strip()
     if vaults.strip():
         payload["vault_ids"] = [v.strip() for v in vaults.split(",") if v.strip()]
     resp = requests.post(
@@ -218,4 +227,8 @@ def org_offboard(principal_id: str, vaults: str, server_url: str | None, token: 
     click.echo(
         f"🚫 Offboarding '{principal_id}': status={off.get('status')}, "
         f"pending_vault_requests={len(off.get('vault_requests', []))}"
+    )
+    click.echo(
+        "   Completes when each vault's admin pushes a signed removal + key rotation "
+        "('sinduk team remove-member' then 'sinduk sync push')."
     )

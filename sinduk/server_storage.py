@@ -201,12 +201,30 @@ class MetaStore(Protocol):
         """List all vault ACL entries across the org."""
         ...
 
-    def offboard_principal(self, principal_id: str, vault_ids: list[str] | None = None) -> dict[str, Any]:
+    def offboard_principal(
+        self, principal_id: str, vault_ids: list[str] | None = None, sinduk_user_id: str | None = None
+    ) -> dict[str, Any]:
         """Deactivate a principal, revoke its tokens, and mark offboarding pending."""
         ...
 
-    def complete_offboarding(self, principal_id: str) -> dict[str, Any]:
-        """Mark a principal's offboarding as completed."""
+    def complete_offboarding(self, principal_id: str, status: str = "completed") -> dict[str, Any]:
+        """Mark a principal's offboarding as completed (or 'completed_unverified' when forced)."""
+        ...
+
+    def set_vault_request_genesis(self, request_id: str, genesis_hash: str) -> None:
+        """Record the vault's genesis hash when an offboarding removal request was queued."""
+        ...
+
+    def mark_vault_request_verified(self, request_id: str) -> None:
+        """Record that a signed removal for the request's subject was seen in the vault's bundle."""
+        ...
+
+    def set_principal_sinduk_user_id(self, principal_id: str, sinduk_user_id: str) -> dict[str, Any]:
+        """Link a principal to their vault identity (sdk_…)."""
+        ...
+
+    def list_offboarding_vault_requests(self, principal_id: str) -> list[dict[str, Any]]:
+        """The remove_member vault requests created for a principal's offboarding."""
         ...
 
     def list_offboarding(self) -> list[dict[str, Any]]:
@@ -348,6 +366,10 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                     created_at INTEGER NOT NULL
                 )
                 """)
+            principal_cols = {r[1] for r in conn.execute("PRAGMA table_info(principals)").fetchall()}
+            if "sinduk_user_id" not in principal_cols:
+                # The vault identity (sdk_…) of a person, used to verify their signed removal (#153).
+                conn.execute("ALTER TABLE principals ADD COLUMN sinduk_user_id TEXT")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY,
@@ -432,6 +454,12 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                     resolved_at INTEGER
                 )
                 """)
+            vreq_cols = {r[1] for r in conn.execute("PRAGMA table_info(vault_requests)").fetchall()}
+            if "genesis_hash" not in vreq_cols:
+                # Offboarding proof (#153): the vault's genesis when offboarding began, and when a
+                # signed removal + rotation for the subject was seen in the vault's bundle.
+                conn.execute("ALTER TABLE vault_requests ADD COLUMN genesis_hash TEXT NOT NULL DEFAULT ''")
+                conn.execute("ALTER TABLE vault_requests ADD COLUMN removal_verified_at INTEGER")
             conn.commit()
 
     def _issue_token_for_principal(
@@ -572,7 +600,8 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     def list_principals(self) -> list[dict[str, Any]]:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id, kind, name, org_role, active, created_at FROM principals ORDER BY created_at ASC"
+                "SELECT id, kind, name, org_role, active, created_at, sinduk_user_id "
+                "FROM principals ORDER BY created_at ASC"
             ).fetchall()
             return [
                 {
@@ -582,6 +611,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                     "org_role": r["org_role"],
                     "active": bool(r["active"]),
                     "created_at": r["created_at"],
+                    "sinduk_user_id": r["sinduk_user_id"],
                 }
                 for r in rows
             ]
@@ -589,7 +619,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     def get_principal(self, principal_id: str) -> dict[str, Any] | None:
         with self._conn() as conn:
             r = conn.execute(
-                "SELECT id, kind, name, org_role, active, created_at FROM principals WHERE id = ?",
+                "SELECT id, kind, name, org_role, active, created_at, sinduk_user_id FROM principals WHERE id = ?",
                 (principal_id,),
             ).fetchone()
             if r is None:
@@ -601,6 +631,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 "org_role": r["org_role"],
                 "active": bool(r["active"]),
                 "created_at": r["created_at"],
+                "sinduk_user_id": r["sinduk_user_id"],
             }
 
     def set_org_role(self, principal_id: str, org_role: str) -> dict[str, Any]:
@@ -909,7 +940,11 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 """).fetchall()
             return [dict(r) for r in rows]
 
-    def offboard_principal(self, principal_id: str, vault_ids: list[str] | None = None) -> dict[str, Any]:
+    def offboard_principal(
+        self, principal_id: str, vault_ids: list[str] | None = None, sinduk_user_id: str | None = None
+    ) -> dict[str, Any]:
+        if sinduk_user_id:
+            self.set_principal_sinduk_user_id(principal_id, sinduk_user_id)
         now = int(time.time())
         with self._conn() as conn:
             p = conn.execute("SELECT id, name FROM principals WHERE id = ?", (principal_id,)).fetchone()
@@ -957,17 +992,55 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 "vault_requests": created_requests,
             }
 
-    def complete_offboarding(self, principal_id: str) -> dict[str, Any]:
+    def complete_offboarding(self, principal_id: str, status: str = "completed") -> dict[str, Any]:
+        if status not in ("completed", "completed_unverified"):
+            raise ValueError(f"Invalid offboarding status: {status!r}")
         now = int(time.time())
         with self._conn() as conn:
             cur = conn.execute(
-                "UPDATE offboarding_requests SET status = 'completed', completed_at = ? WHERE principal_id = ?",
-                (now, principal_id),
+                "UPDATE offboarding_requests SET status = ?, completed_at = ? WHERE principal_id = ?",
+                (status, now, principal_id),
             )
             conn.commit()
             if cur.rowcount == 0:
                 raise LookupError(f"Offboarding request not found for: {principal_id}")
-            return {"principal_id": principal_id, "status": "completed", "completed_at": now}
+            return {"principal_id": principal_id, "status": status, "completed_at": now}
+
+    def set_vault_request_genesis(self, request_id: str, genesis_hash: str) -> None:
+        with self._conn() as conn:
+            conn.execute("UPDATE vault_requests SET genesis_hash = ? WHERE id = ?", (genesis_hash, request_id))
+            conn.commit()
+
+    def mark_vault_request_verified(self, request_id: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE vault_requests SET removal_verified_at = ? WHERE id = ? AND removal_verified_at IS NULL",
+                (int(time.time()), request_id),
+            )
+            conn.commit()
+
+    def set_principal_sinduk_user_id(self, principal_id: str, sinduk_user_id: str) -> dict[str, Any]:
+        clean = (sinduk_user_id or "").strip()
+        if not clean.startswith("sdk_"):
+            raise ValueError("sinduk_user_id must be an 'sdk_…' user id")
+        with self._conn() as conn:
+            cur = conn.execute("UPDATE principals SET sinduk_user_id = ? WHERE id = ?", (clean, principal_id))
+            conn.commit()
+            if cur.rowcount == 0:
+                raise LookupError(f"Principal not found: {principal_id}")
+        principal = self.get_principal(principal_id)
+        if principal is None:
+            raise LookupError(f"Principal not found: {principal_id}")
+        return principal
+
+    def list_offboarding_vault_requests(self, principal_id: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM vault_requests WHERE subject_user_id = ? AND action = 'remove_member' "
+                "ORDER BY created_at ASC",
+                (principal_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def list_offboarding(self) -> list[dict[str, Any]]:
         with self._conn() as conn:
@@ -1052,16 +1125,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             if cur.rowcount == 0:
                 raise LookupError(f"Pending vault request not found: {request_id}")
             row = conn.execute("SELECT * FROM vault_requests WHERE id = ?", (request_id,)).fetchone()
-            if row and row["action"] == "remove_member" and status == "approved":
-                remaining = conn.execute(
-                    "SELECT COUNT(*) FROM vault_requests "
-                    "WHERE subject_user_id = ? AND action = 'remove_member' AND status = 'pending'",
-                    (row["subject_user_id"],),
-                ).fetchone()[0]
-                if remaining == 0:
-                    conn.execute(
-                        "UPDATE offboarding_requests SET status = 'completed', completed_at = ? WHERE principal_id = ?",
-                        (now, row["subject_user_id"]),
-                    )
+            # Resolving a request never completes offboarding: only a signed removal in the
+            # vault's bundle does (see SyncServerV2Store.offboarding_progress, #153).
             conn.commit()
             return dict(row)
