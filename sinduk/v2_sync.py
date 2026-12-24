@@ -23,7 +23,7 @@ from .core.folder_sync import FolderPullResult, merge_bundle_v2
 from .core.identity import load_device_keys
 from .core.membership import replay_membership_log
 from .core.transport import Transport, TransportConflictError
-from .core.trust import trust_from_log
+from .core.trust import BundleRollbackError, MembershipRollbackError, trust_from_log
 from .trust_store import check_pinned_genesis, trust_from_local_state
 from .v2_vault import V2Vault, is_v2, state_path
 from .vault import VaultManager, get_user_identity, linked_device_id
@@ -196,7 +196,13 @@ def _record_pushed(v2: V2Vault, blob: bytes, seq: int) -> None:
 
 
 def _attempt_push(
-    v2: V2Vault, transport: Transport, remote_id: str, vault_name: str, identity: dict, ed_priv
+    v2: V2Vault,
+    transport: Transport,
+    remote_id: str,
+    vault_name: str,
+    identity: dict,
+    ed_priv,
+    replace_older: bool = False,
 ) -> tuple[PushOutcome | None, bool]:
     """
     One read -> merge -> sign -> conditional write round, under the caller's lock.
@@ -210,7 +216,14 @@ def _attempt_push(
         if _remote_matches_local(blob, v2.state):
             return PushOutcome(bundle_seq=int(v2.state.get("bundle_seq", 0)), etag=etag, updated=False), False
         if _sha256(blob) != v2.state.get("last_bundle_hash"):
-            merged = _merge_remote(v2, vault_name, blob) is not None
+            try:
+                merged = _merge_remote(v2, vault_name, blob) is not None
+            except (BundleRollbackError, MembershipRollbackError):
+                # The shared copy went back in time, e.g. a relay restored from a backup. Our newer
+                # state already contains it, so on request it is simply written over the old copy.
+                older = int(bundle_header(blob).get("bundle_seq", 0)) < int(v2.state.get("bundle_seq", 0))
+                if not (replace_older and older):
+                    raise
 
     new_blob, next_seq = _sign_next_bundle(v2.state, identity, ed_priv)
     try:
@@ -222,11 +235,17 @@ def _attempt_push(
 
 
 def push_v2(
-    vault_name: str, transport: Transport, store_fernet, remote_id: str | None = None, max_retries: int = 3
+    vault_name: str,
+    transport: Transport,
+    store_fernet,
+    remote_id: str | None = None,
+    max_retries: int = 3,
+    replace_older: bool = False,
 ) -> PushOutcome:
     """
     Sign the vault's current state as the next bundle and write it with optimistic concurrency.
     If the shared copy moved, it is verified and merged first; on a write conflict this repeats.
+    A shared copy older than this one is refused as a rollback unless replace_older is set.
     """
     vm = VaultManager()
     vault_dir = vm._get_vault_dir(vault_name)
@@ -238,7 +257,9 @@ def push_v2(
     outcome: PushOutcome | None = None
     with V2Vault.editing(vault_dir) as v2:
         for attempt in range(1, max_retries + 2):
-            outcome, merged_now = _attempt_push(v2, transport, remote_id or vault_name, vault_name, identity, ed_priv)
+            outcome, merged_now = _attempt_push(
+                v2, transport, remote_id or vault_name, vault_name, identity, ed_priv, replace_older
+            )
             merged = merged or merged_now
             if outcome is not None:
                 outcome.attempts, outcome.merged_remote = attempt, merged

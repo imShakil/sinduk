@@ -1,79 +1,27 @@
-# Developer Guidelines for pacli
+# Developer Guidelines for sinduk
 
-**pacli** is a secure, local-first secrets manager with CLI and Web UI interfaces. Built with Python, Click, Flask, and Fernet encryption.
+**sinduk** is a secure, local-first secrets manager with CLI and Web UI interfaces. Built with Python, Click, Flask, and Fernet encryption.
 
 ## Quick Start
 
 ```bash
-git clone https://github.com/imshakil/pacli.git && cd pacli
-pip install -e ".[dev]" && pre-commit install
-pacli --help
+git clone https://github.com/imShakil/sinduk.git && cd sinduk
+pip install -e ".[all]" pytest pre-commit && pre-commit install
+sinduk --help
 ```
 
 ## Project Structure
 
-```files
-./pacli
-├── LICENSE
-├── README.md
-├── pyproject.toml
-├── requirements.txt
-├── sonar-project.properties
-├── uv.lock
-├── docs
-│   ├── developer-guidelines.md
-│   └── index.html
-├── pacli
-│   ├── __init__.py
-│   ├── audit.py
-│   ├── cli.py
-│   ├── decorators.py
-│   ├── helpers.py
-│   ├── linklyhq.py
-│   ├── log.py
-│   ├── server.py
-│   ├── ssh_utils.py
-│   ├── store.py
-│   ├── strength.py
-│   ├── sync_client.py
-│   ├── validators.py
-│   ├── vault.py
-│   ├── commands
-│   │   ├── __init__.py
-│   │   ├── admin.py
-│   │   ├── ai.py
-│   │   ├── backup.py
-│   │   ├── secrets.py
-│   │   ├── server.py
-│   │   ├── ssh.py
-│   │   ├── sync.py
-│   │   ├── team.py
-│   │   ├── utils.py
-│   │   └── web.py
-│   └── web
-│       ├── __init__.py
-│       ├── app.py
-│       ├── ssh_handler.py
-│       ├── static
-│       │   ├── app.js
-│       │   ├── ssh_terminal.js
-│       │   └── style.css
-│       └── templates
-│           └── index.html
-└── tests
-    ├── __init__.py
-    ├── test_command_helpers.py
-    ├── test_commands_web.py
-    ├── test_core_utils.py
-    ├── test_server.py
-    ├── test_store.py
-    ├── test_sync.py
-    ├── test_team_commands.py
-    ├── test_vault.py
-    ├── test_vault_web.py
-    └── test_web_app.py
-
-```
+| Path | Contents |
+|---|---|
+| `sinduk/core/` | The signed vault format: identities, membership log, records, bundles, trust, transports |
+| `sinduk/v2_vault.py`, `v2_sync.py` | A vault's live state on disk, and syncing it |
+| `sinduk/vault.py` | Team vaults for the CLI and web UI; the local SQLite view of the state |
+| `sinduk/store.py` | Personal secrets and the master password |
+| `sinduk/server*.py` | The relay: `/api/v2`, storage and the admin console |
+| `sinduk/commands/` | One module per CLI command group |
+| `sinduk/web/` | The local web UI, plus `ui.css`, `ui.js` and `icons.js`, which the admin console shares |
+| `tests/` | Python tests; `tests/browser/` drives both consoles in Chrome |
 
 ## Coding Standards
 
@@ -88,22 +36,23 @@ Run: `pre-commit run --all-files`
 
 ### Core Components
 
-- **SecretStore** ([`pacli/store.py`](pacli/store.py)): Personal master password, encryption/decryption, CRUD operations
-- **VaultManager** ([`pacli/vault.py`](pacli/vault.py)): Per-vault database creation, RBAC (viewer, editor, admin), per-member wrapped Fernet keys, and audit logging
-- **SyncServerDB & App** ([`pacli/server.py`](pacli/server.py)): Self-hosted zero-knowledge relay server for token auth, encrypted blob storage, and audit trails
-- **SyncClient** ([`pacli/sync_client.py`](pacli/sync_client.py)): Client-side push/pull HTTP handler for syncing encrypted vault blobs
-- **CLI Commands** ([`pacli/commands/`](pacli/commands/)): Click-based command handlers (`team`, `sync`, `server`, `secrets`, `backup`, `ssh`, `web`)
-- **Web API** ([`pacli/web/app.py`](pacli/web/app.py)): Flask REST API with session auth, vault switching, team management, and audit log endpoints
+- **SecretStore** ([`sinduk/store.py`](../sinduk/store.py)): Personal master password, encryption/decryption, CRUD operations
+- **VaultManager** ([`sinduk/vault.py`](../sinduk/vault.py)): Per-vault database creation, RBAC (viewer, editor, admin), the signed state and its local view
+- **SyncServerDB & App** ([`sinduk/server.py`](../sinduk/server.py)): Self-hosted zero-knowledge relay server for token auth, encrypted blob storage, and audit trails
+- **SyncClient** ([`sinduk/sync_client.py`](../sinduk/sync_client.py)): Client-side push/pull HTTP handler for syncing encrypted vault blobs
+- **CLI Commands** ([`sinduk/commands/`](../sinduk/commands/)): Click-based command handlers (`team`, `sync`, `server`, `secrets`, `backup`, `ssh`, `web`)
+- **Web API** ([`sinduk/web/app.py`](../sinduk/web/app.py)): Flask REST API with session auth, vault switching, team management, and audit log endpoints
 - **Utilities**: Helpers, logging, SSH config parsing, password strength meter, URL shortening
 
 ### Data Flow
 
-User Input → Command/Route → SecretStore (verify master password) → Fernet encryption → SQLite DB
+Personal: input → command or route → `SecretStore` (master password) → encryption → SQLite.
+Team: input → `VaultManager` → signed change in `v2_state.json` → local SQLite view → bundle → relay, folder or S3.
 
 ### Key Points
 
-- Both CLI and Web UI share the same SQLite database (`~/.config/pacli/sqlite3.db`)
-- Encryption: Fernet (symmetric) with PBKDF2 key derivation
+- Both CLI and Web UI share the same SQLite database (`~/.config/sinduk/sqlite3.db`)
+- The master key is derived with Argon2id. Team vaults use AEAD records and Ed25519 signatures
 - Master password is never stored, derived on-demand
 - Web endpoints require `@require_auth` decorator
 
@@ -111,28 +60,30 @@ User Input → Command/Route → SecretStore (verify master password) → Fernet
 
 ### New CLI Command
 
-1. Create file in [`pacli/commands/`](pacli/commands/) or add to existing
+1. Create file in [`sinduk/commands/`](../sinduk/commands/) or add to existing
 2. Use Click decorators and `@master_password_required` if needed
-3. Register in [`pacli/cli.py`](pacli/cli.py)
+3. Register in [`sinduk/cli.py`](../sinduk/cli.py)
 
 ### New Web Endpoint
 
-1. Add route to [`pacli/web/app.py`](pacli/web/app.py)
+1. Add route to [`sinduk/web/app.py`](../sinduk/web/app.py)
 2. Use `@require_auth` decorator
 3. Return JSON responses
+4. In markup use `data-click="fn(...)"`, never `onclick`: the page policy blocks inline scripts
 
 ### New Secret Type
 
-1. Update [`pacli/store.py`](pacli/store.py)
-2. Add CLI options in [`pacli/commands/secrets.py`](pacli/commands/secrets.py)
-3. Update web UI in [`pacli/web/templates/index.html`](pacli/web/templates/index.html) and [`pacli/web/static/app.js`](pacli/web/static/app.js)
+1. Update [`sinduk/store.py`](../sinduk/store.py)
+2. Add CLI options in [`sinduk/commands/secrets.py`](../sinduk/commands/secrets.py)
+3. Update web UI in [`sinduk/web/templates/index.html`](../sinduk/web/templates/index.html) and [`sinduk/web/static/app.js`](../sinduk/web/static/app.js)
 
 ## Testing
 
 ```bash
 pytest                          # Run all tests
-pytest --cov=pacli              # With coverage
+pytest --cov=sinduk              # With coverage
 pytest tests/test_store.py      # Specific file
+npm ci --prefix tests/browser && tests/browser/run.sh   # Web UI and admin console, needs Chrome
 ```
 
 Focus on: encryption/decryption, database ops, master password verification, API endpoints.
@@ -150,8 +101,8 @@ Focus on: encryption/decryption, database ops, master password verification, API
 ## Build & Release
 
 ```bash
-python -m build && pip install dist/pacli_tool-*.whl  # Build & test
-git tag v1.2.3 && git push origin v1.2.3              # GitHub Actions → PyPI
+python -m build && pip install dist/sinduk-*.whl  # Build & test
+git tag v3.0.0-beta.1 && git push origin v3.0.0-beta.1  # tests, then PyPI, Docker Hub and a GitHub release
 ```
 
 ## Git Workflow
@@ -161,19 +112,16 @@ git tag v1.2.3 && git push origin v1.2.3              # GitHub Actions → PyPI
 ## Common Tasks
 
 ```bash
-pacli web --no-browser          # Run web UI (http://localhost:5000)
-export PACLI_DEBUG=1            # Enable debug logging
-mypy pacli/                     # Type checking
-sqlite3 ~/.config/pacli/sqlite3.db ".schema"  # View DB schema
+sinduk web --no-browser          # Run web UI (http://127.0.0.1:58371)
+mypy sinduk/                     # Type checking
+sqlite3 ~/.config/sinduk/sqlite3.db ".schema"  # View DB schema
 ```
 
 ## Troubleshooting
 
-**Pre-commit failing**: `black pacli/ && pre-commit run --all-files`
+**Pre-commit failing**: `black sinduk/ && pre-commit run --all-files`
 
 **Import errors**: `pip install -e .`
-
-**Database locked**: `rm ~/.config/pacli/sqlite3.db-wal ~/.config/pacli/sqlite3.db-shm`
 
 **SQLite threading error in Web UI**: Add `check_same_thread=False` to sqlite3.connect() or use thread-local connections.
 
@@ -183,8 +131,8 @@ sqlite3 ~/.config/pacli/sqlite3.db ".schema"  # View DB schema
 - [Flask Docs](https://flask.palletsprojects.com/)
 - [Cryptography Lib](https://cryptography.io/)
 - [PEP 8](https://pep8.org/)
-- [GitHub Repo](https://github.com/imshakil/pacli)
+- [GitHub Repo](https://github.com/imshakil/sinduk)
 
 ---
 
-**Last Updated**: 2025-12-11 | **Maintainer**: Mobarak Hosen Shakil
+**Last Updated**: 2026-12-24 | **Maintainer**: Mobarak Hosen Shakil

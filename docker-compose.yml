@@ -7,7 +7,7 @@ services:
     ports:
       - "${SINDUK_BIND_ADDR:-127.0.0.1:8742}:8742"
     volumes:
-      - sinduk_server_data:/root/.config/sinduk/server
+      - sinduk_server_data:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8742/api/v2/health').read()"]
       interval: 30s

@@ -340,3 +340,42 @@ def test_members_table_is_exactly_the_log(team):
         vm.remove_member("prod", bob.identity["user_id"], master_fernet=alice.fernet)
     _members_match_log(alice, "prod")
     assert replay_membership_log(alice.state("prod").log).key_epoch == 2
+
+
+def test_newer_client_can_repair_a_shared_copy_restored_from_a_backup(team):
+    from sinduk.core.trust import TrustError
+
+    alice, bob, carol, share = team
+    shared = FolderTransport(str(share))
+    _add(alice, "prod", bob, "editor")
+    alice.push("prod", share)
+    backup = shared.read("prod")[0]
+    bob.pull("prod", share)
+    _add(alice, "prod", carol, "viewer")
+    with alice.active() as vm:
+        vm.save_secret("prod", "NEW", "after-backup", "token", alice.fernet)
+    alice.push("prod", share)
+
+    shared.write("prod", backup, if_match=shared.read("prod")[1])  # the restore
+    with alice.active():
+        with pytest.raises(TrustError):  # still refused by default: it could be an attack
+            push_v2("prod", shared, alice.fernet)
+        assert push_v2("prod", shared, alice.fernet, replace_older=True).updated
+    bob.pull("prod", share)
+    assert bob.secrets("prod")["NEW"] == "after-backup"
+    assert carol.identity["user_id"] in bob.members("prod")
+
+
+def test_replace_older_never_overwrites_a_copy_that_is_not_older(team):
+    alice, bob, _, share = team
+    shared = FolderTransport(str(share))
+    _add(alice, "prod", bob, "editor")
+    alice.push("prod", share)
+    bob.pull("prod", share)
+    with bob.active() as vm:
+        vm.save_secret("prod", "FROM_BOB", "b", "token", bob.fernet)
+    bob.push("prod", share)
+    with alice.active() as vm:
+        vm.save_secret("prod", "FROM_ALICE", "a", "token", alice.fernet)
+        push_v2("prod", shared, alice.fernet, replace_older=True)  # newer copy: merged as usual
+    assert {"FROM_BOB", "FROM_ALICE"} <= set(alice.secrets("prod"))

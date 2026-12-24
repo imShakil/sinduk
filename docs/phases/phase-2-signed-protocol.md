@@ -1,6 +1,6 @@
 # Phase 2: Signed team protocol
 
-> **Release:** v3.0 (breaking) · **Size:** XL · **Depends on:** [Phase 0](phase-0-security-fixes.md) · **Progress:** 0 · [← Overview](README.md)
+> **Release:** v3.0 (breaking) · **Size:** XL · **Depends on:** Phase 0 · **Progress:** 0 · [← Overview](README.md)
 
 **Goal:** multi-user sync that is correct when the storage is hostile. This phase **sets the wire format**; everything that syncs data builds on it.
 
@@ -35,7 +35,7 @@ op = {
 
 - Clients **replay** the log to compute current members, roles, and devices.
 - An op is valid only if its author was an **admin at that point in the log** (the genesis author is the first admin).
-- A **fork** (two ops with the same `prev_hash`) is a conflict: the client refuses to apply either and asks an admin to resolve it. Compare-and-swap writes on the relay and S3 ([Phase 3](phase-3-transports.md)) make forks rare.
+- A **fork** (two ops with the same `prev_hash`) is a conflict: the client refuses to apply either and asks an admin to resolve it. Compare-and-swap writes on the relay and S3 (Phase 3) make forks rare.
 - The local `members` table becomes a **materialized view** of the log and is never synced directly.
 
 ### Vault roles
@@ -48,7 +48,7 @@ Keep the existing three: **viewer / editor / admin**. Changes need an op signed 
 | editor | ✅ | ✅ | ✅ | — |
 | admin | ✅ | ✅ | ✅ | ✅ |
 
-Viewer, editor and admin differ only in what they can **write**. Separation of **reads** comes from splitting secrets into separate vaults ([Phase 4](phase-4-environments.md)).
+Viewer, editor and admin differ only in what they can **write**. Separation of **reads** comes from splitting secrets into separate vaults (Phase 4).
 
 ### Keys and record encryption
 
@@ -78,7 +78,7 @@ A record is **accepted** only if, under the **current** membership state, its au
 
 On merge, remote records must all be valid (otherwise the pull fails). Local records that became invalid, for example offline edits made before a remote rotation, are set aside in `rejected_records` with a warning instead of being dropped.
 
-Environments are separate vaults ([Phase 4](phase-4-environments.md)), so records have no `env` field.
+Environments are separate vaults (Phase 4), so records have no `env` field.
 
 ### Merge rules (deterministic, identical on every client)
 
@@ -89,7 +89,7 @@ For each record `id`, among valid versions:
 3. Edit against delete with equal `rev` → the **tombstone wins**, and the edit is kept in history.
 4. Tombstones are kept for at least `N` days (default 90) before compaction. A device offline longer than that must do a full resync from a trusted bundle.
 
-History: the last `N` revisions per record are kept locally. A rollback is simply a new revision (commands in [Phase 4](phase-4-environments.md)).
+History: the last `N` revisions per record are kept locally. A rollback is simply a new revision (commands in Phase 4).
 
 This replaces the skip-existing import (fixes D2) and removes the create-vault-on-pull path (fixes D3). A pull for an unknown vault requires a valid membership log that includes this device.
 
@@ -132,7 +132,7 @@ Each client keeps a `TrustState` per vault: `genesis_hash`, `membership_head`, `
 1. Appends `remove_member` + `rotate_key` ops **in one atomic step**. Rotation is not optional (`--no-rotate-key` is gone). The new key is wrapped for every remaining member and each of their linked devices.
 2. Re-encrypts **all** records under the new epoch. If any record fails, the whole operation aborts.
 3. Prints an **exposure report** listing every secret the removed user could read. Those records get a `needs_rotation` flag until someone updates them, because a new vault key doesn't protect secrets they already saw.
-4. Tells the admin to revoke the user's relay access ([Phase 3](phase-3-transports.md); automatic with offboarding in [Phase 5](phase-5-lifecycle-admin.md)).
+4. Tells the admin to revoke the user's relay access (Phase 3; automatic with offboarding in [Phase 5](phase-5-lifecycle-admin.md)).
 
 ### Onboarding
 
@@ -142,7 +142,7 @@ Direct public-key flow, works with every transport:
 2. Alice: `sinduk team add-member prod --id sinduk_id_… --role editor`. The CLI shows Bob's safety code; Alice confirms it with Bob over a second channel (recommended).
 3. Alice pushes; Bob pulls.
 
-The old invite token (D7) is removed. The relay-based invite flow comes in [Phase 3](phase-3-transports.md#invite-flow-join-requests).
+The old invite token (D7) is removed. The relay-based invite flow comes in Phase 3.
 
 ### Folder sync on v2
 

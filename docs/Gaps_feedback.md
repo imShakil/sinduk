@@ -22,7 +22,7 @@
 
 #### 1. **The `add-member` Key Problem** — #1 Architecture Flaw
 
-Look at this line in [`sinduk/vault.py:487`](file:///Users/imshakil/GitHub/imshakil/pacli/sinduk/vault.py#L484-L488):
+Look at this line in [`sinduk/vault.py:487`](../sinduk/vault.py):
 
 ```python
 # Wrap the key for the new member (currently uses caller's master_fernet)
@@ -51,7 +51,7 @@ When Alice adds Bob to a vault:
 
 #### 2. **Cross-Machine Sync Derives Key from *Local* Salt**
 
-In [`sinduk/vault.py:880-890`](file:///Users/imshakil/GitHub/imshakil/pacli/sinduk/vault.py#L880-L890) and `export_vault_backup`:
+In [`sinduk/vault.py:880-890`](../sinduk/vault.py) and `export_vault_backup`:
 
 ```python
 from .store import get_salt

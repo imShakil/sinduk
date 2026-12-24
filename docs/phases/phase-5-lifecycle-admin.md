@@ -1,6 +1,6 @@
 # Phase 5: Identity lifecycle and administration
 
-> **Release:** v3.3 · **Size:** L · **Depends on:** [Phase 3](phase-3-transports.md), [Phase 4](phase-4-environments.md) · **Progress:** 0 · [← Overview](README.md)
+> **Release:** v3.3 · **Size:** L · **Depends on:** Phase 3, Phase 4 · **Progress:** 0 · [← Overview](README.md)
 
 **Goal:** teams survive new laptops, lost devices and people leaving.
 
@@ -38,7 +38,7 @@ Org admin (console/CLI)             Relay                        Vault admin's c
 | **Relay admin console** | Web page served by `sinduk-server` (`[server]` extra) | Same as `sinduk org`; server audit; offboarding status; later SSO setup |
 | **Local web UI** (`sinduk web`) | `127.0.0.1` on the vault admin's device | Vault members & roles, request inbox, rotation, exposure reports |
 
-The local web UI becomes an admin surface here, so the [Phase 0 web hardening](phase-0-security-fixes.md#d12-local-web-ui) is a hard prerequisite.
+The local web UI becomes an admin surface here, so the Phase 0 web hardening is a hard prerequisite.
 
 ## Deliverables
 

@@ -11,6 +11,9 @@ ___
 
 **sinduk** (*সিন্দুক* — the traditional Bengali word for a secure treasure chest or heirloom vault) is a secure, local-first secrets manager and team vault system designed for developers and DevOps teams. Store, retrieve, sync, and share passwords, API tokens, and SSH credentials with strong cryptography, master password verification, and role-based permissions.
 
+> [!IMPORTANT]
+> **Version 3 is in beta.** Its cryptographic design has not been independently reviewed yet, so keep a separate copy of anything you cannot afford to lose. See the [changelog](CHANGELOG.md) and the [security policy](SECURITY.md).
+
 > [!NOTE]
 > Formerly known as `pacli` (`pacli-tool`). The `pacli` command remains supported as an alias for seamless backward compatibility with existing workflows and automations.
 
@@ -21,10 +24,10 @@ ___
 
 ## 🌟 Key Features
 
-- 🔒 **Local-First Encryption**: Secrets are encrypted at rest with PBKDF2-HMAC-SHA256 and Fernet (AES-128-CBC + HMAC).
-- 👥 **Team Vaults & RBAC**: Create isolated team vaults (`dev-infra`, `prod-keys`) with granular roles (`viewer`, `editor`, `admin`) and encrypted key-wrapping per member.
+- 🔒 **Local-First Encryption**: Your master password is stretched with Argon2id, and secrets are encrypted at rest before they are stored.
+- 👥 **Team Vaults & RBAC**: Create isolated team vaults (`dev-infra`, `prod-keys`) with granular roles (`viewer`, `editor`, `admin`) enforced by signatures that every client checks.
 - 🔄 **Multi-Target Vault Sync**: Push and pull encrypted vault bundles across team members using a shared directory (Dropbox, Google Drive, NAS, Git) or via the built-in self-hosted server.
-- 🖥️ **Self-Hosted Relay Server**: Run your own team sync server (`sinduk server start`) with token authentication and audit logging (see [Threat Model](docs/phases/README.md#threat-model) for v2.x vs v3.0 guarantees).
+- 🖥️ **Self-Hosted Relay Server**: Run your own team sync server (`sinduk server start`) with an admin console, per-person access and an audit log. It cannot read your secrets (see the [threat model](docs/phases/README.md#threat-model)).
 - 📦 **Encrypted Backups**: Export and import full encrypted vault backups with master password protection.
 - 💻 **Modern Web UI**: Interactive browser dashboard (`sinduk web`) featuring a Vault Switcher, Secrets CRUD, Team Member Management, Audit Log Viewer, and an in-browser SSH Terminal.
 - 🔑 **SSH Key Management**: Store and auto-connect to SSH servers using credentials or key files.
@@ -39,19 +42,28 @@ ___
 ```sh
 pip install pipx
 pipx ensurepath
-pipx install sinduk
+pipx install "sinduk[web]"
 ```
+
+This installs the latest stable release. To try the version 3 beta: `pipx install "sinduk[web]==3.0.0b1"`. macOS and Linux with Python 3.10 or newer are supported.
+
+| Extra | Adds |
+|---|---|
+| `web` | The local web UI, `sinduk web` |
+| `server` | The relay and its admin console, `sinduk server` |
+| `s3` | Sync through S3 |
+| `keychain` | `--remember`, which keeps vaults unlocked through the OS keychain |
 
 ### Standard pip
 ```sh
-pip install sinduk
+pip install "sinduk[web]"
 ```
 
 ### Install from source
 ```sh
 git clone https://github.com/imshakil/sinduk.git
 cd sinduk
-pip install -e .
+pip install -e ".[all]"
 ```
 
 Verify installation:
@@ -150,23 +162,25 @@ Sinduk offers seamless zero-knowledge synchronization across team members with *
 ### Option A: Self-Hosted Zero-Knowledge Relay Server (Recommended)
 
 #### 1. Start the Sync Server (DevOps / Admin)
-Run on any Linux server, VPS, or cloud container:
+Run it on any Linux server. It listens on `127.0.0.1` only; put an HTTPS proxy in front so others can reach it
+(a [five-minute setup](docs/setup-and-hosting.md) covers systemd, Docker, Caddy and Tailscale).
 ```sh
-# Start the server daemon on port 58380
-sinduk server start --host 0.0.0.0 --port 58380 --daemon
+pip install "sinduk[server]"
 
-# Create the org owner (prints their bearer token once)
+# Create the org owner (prints their access token once)
 sinduk org bootstrap --name "Alice"
-
-# Give each teammate their own token
-sinduk org add-principal --name "Bob" --server http://127.0.0.1:58380 --token <owner_token>
+sinduk server start --daemon
 ```
+Then open `https://relay.example.com/admin`, connect with that token and choose **Add**. Enter the person's name and the
+vaults they may sync, and you get a command to send them.
 
 #### 2. Configure Team Members
-Each team member configures their client once. Sinduk actively verifies server connectivity and bearer token validity before saving:
+Each person runs the command they were sent. Sinduk checks the server and the token before saving:
 ```sh
-sinduk sync config set --server http://secrets.mycompany.internal:58380 --token sinduk_tok_...
+sinduk sync config set --server https://relay.example.com --token sinduk_tok_...
 ```
+To read the secrets, they also need to be a member of the vault: see [Add Teammates](#3-add-teammates-to-the-vault).
+
 *(Tip: Use `--force` to save configuration offline without live network checks).*
 
 #### 3. Automatic Background Sync ⚡
@@ -193,8 +207,8 @@ sinduk sync pull dev-infra
 
 #### 5. Web UI Sync Controls 🌐
 When using the browser dashboard (`sinduk web`):
-- Click **"Sync Server"** in the top navigation bar to configure server URL and bearer token with live connection testing.
-- Use the **"🔄 Sync"** 1-click button on any team vault card to instantly pull and push changes.
+- Follow the checklist on the home screen, or choose **Sync** in the top bar to set the server and token.
+- Open a vault and choose **Sync** to get your team's changes and send yours.
 
 ---
 
@@ -260,6 +274,12 @@ cat ~/.ssh/id_rsa.pub | sinduk cc
 # Copy command output
 terraform output -json | sinduk cc
 ```
+
+---
+
+## 🤝 Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ---
 

@@ -8,7 +8,6 @@ import os
 import struct
 import subprocess  # nosec B404
 import sys
-import tomllib
 import uuid
 
 import pytest
@@ -94,6 +93,7 @@ def test_s3_transport_conditional_writes_and_retry():
 def test_pyproject_extras_and_base_cli_without_flask_or_boto3():
     pyproject_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "pyproject.toml"))
     with open(pyproject_path, "rb") as f:
+        tomllib = pytest.importorskip("tomllib")  # Python 3.11+
         data = tomllib.load(f)
 
     base_deps = " ".join(data["project"]["dependencies"]).lower()

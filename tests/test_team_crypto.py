@@ -270,7 +270,7 @@ def test_vault_sync_status_tracking(temp_sinduk_home):
 
 def test_d10_runtime_dependencies_exclude_build_and_publish_tools():
     """D10: pip install sinduk must not pull build, publishing, or audit tools as runtime deps."""
-    import tomllib
+    tomllib = pytest.importorskip("tomllib")  # Python 3.11+
 
     pyproject_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "pyproject.toml")
     with open(pyproject_path, "rb") as f:

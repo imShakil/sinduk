@@ -2341,10 +2341,14 @@ all = [
     { name = "boto3" },
     { name = "flask" },
     { name = "flask-socketio" },
+    { name = "keyring" },
     { name = "python-engineio" },
     { name = "python-socketio" },
     { name = "waitress" },
     { name = "werkzeug" },
+]
+keychain = [
+    { name = "keyring" },
 ]
 s3 = [
     { name = "boto3" },
@@ -2389,6 +2393,8 @@ requires-dist = [
     { name = "flask", marker = "extra == 'web'", specifier = ">=3.1.0" },
     { name = "flask-socketio", marker = "extra == 'all'", specifier = ">=5.6.0" },
     { name = "flask-socketio", marker = "extra == 'web'", specifier = ">=5.6.0" },
+    { name = "keyring", marker = "extra == 'all'", specifier = ">=25.0.0" },
+    { name = "keyring", marker = "extra == 'keychain'", specifier = ">=25.0.0" },
     { name = "paramiko", specifier = ">=5.0.0" },
     { name = "pyperclip", specifier = ">=1.8.0" },
     { name = "python-engineio", marker = "extra == 'all'", specifier = ">=4.13.2" },
@@ -2403,7 +2409,7 @@ requires-dist = [
     { name = "werkzeug", marker = "extra == 'server'", specifier = ">=3.1.9" },
     { name = "werkzeug", marker = "extra == 'web'", specifier = ">=3.1.9" },
 ]
-provides-extras = ["web", "server", "s3", "all"]
+provides-extras = ["web", "server", "keychain", "s3", "all"]
 
 [package.metadata.requires-dev]
 dev = [

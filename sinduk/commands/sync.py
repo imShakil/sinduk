@@ -150,12 +150,20 @@ def _report_pull(vault_name: str, res) -> None:
         )
 
 
-def _push_handler(vault_name: str, transport, where: str, store_fernet, server_url: str | None) -> None:
+def _push_handler(
+    vault_name: str, transport, where: str, store_fernet, server_url: str | None, replace_older: bool = False
+) -> None:
+    from ..core.trust import BundleRollbackError, MembershipRollbackError
     from ..v2_sync import push_v2
 
     click.echo(f"☁️ Pushing vault '{vault_name}' to {where}...")
     try:
-        res = push_v2(vault_name, transport, store_fernet)
+        res = push_v2(vault_name, transport, store_fernet, replace_older=replace_older)
+    except (BundleRollbackError, MembershipRollbackError) as e:
+        click.echo(f"❌ Push failed: {e}")
+        click.echo(f"   The copy at {where} is older than one you already had. If it was restored from a backup,")
+        click.echo(f"   put your newer copy back with: sinduk sync push {vault_name} --replace-older")
+        return
     except click.ClickException:
         raise
     except Exception as e:
@@ -253,20 +261,24 @@ _S3_OPTION = click.option("--s3", "s3_url", default=None, help="S3 location, e.g
 @_S3_OPTION
 @click.option("--server", "-s", "server_url", default=None, help="Sync server URL (overrides saved config).")
 @click.option("--token", "token", default=None, help="Sync server token (overrides saved config).")
+@click.option(
+    "--replace-older",
+    is_flag=True,
+    help="Overwrite a shared copy older than yours, e.g. after the relay was restored from a backup.",
+)
 @master_password_required
-def sync_push(vault_name, target_path, s3_url, server_url, token):
+def sync_push(vault_name, target_path, s3_url, server_url, token, replace_older):
     """
     Push a vault's signed, end-to-end encrypted Bundle v2 to a relay, folder or S3.
 
-    If the shared copy has newer
-    changes, they are verified and merged before pushing.
+    If the shared copy has newer changes, they are verified and merged before pushing.
 
     Examples:
         # Push to the configured relay
         sinduk sync push team-infra
 
         # Push to a specific relay with a token
-        sinduk sync push team-infra --server http://192.168.1.50:58380 --token <tok>
+        sinduk sync push team-infra --server https://relay.example.com --token <tok>
 
         # Push to a shared folder or an S3 bucket
         sinduk sync push team-infra --to ~/Dropbox/sinduk/
@@ -280,7 +292,7 @@ def sync_push(vault_name, target_path, s3_url, server_url, token):
     if resolved is None:
         return
     transport, where, status_url = resolved
-    _push_handler(vault_name, transport, where, fernet, status_url)
+    _push_handler(vault_name, transport, where, fernet, status_url, replace_older)
 
 
 @sync.command("pull")
