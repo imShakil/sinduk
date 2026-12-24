@@ -13,6 +13,7 @@ from ..decorators import master_password_required
 from ..log import get_logger
 
 logger = get_logger("sinduk.commands.team")
+CANCELLED_MSG = "Cancelled."
 NO_IDENTITY_MSG = "❌ No identity set. Run 'sinduk team init' first."
 NO_MASTER_KEY_MSG = "❌ Master key is not loaded."
 
@@ -334,7 +335,7 @@ def remove_member(vault_name, user_id):
     vm = VaultManager()
     try:
         if not click.confirm(f"Remove user '{user_id}' from vault '{vault_name}'?"):
-            click.echo("Cancelled.")
+            click.echo(CANCELLED_MSG)
             return
         res = vm.remove_member(vault_name, user_id, master_fernet=fernet)
         click.echo(f"✅ Removed {user_id} from vault '{vault_name}'.")
@@ -370,7 +371,7 @@ def rotate_key_cmd(vault_name):
     vm = VaultManager()
     try:
         if not click.confirm(f"Rotate encryption key for vault '{vault_name}'? This will re-encrypt all secrets."):
-            click.echo("Cancelled.")
+            click.echo(CANCELLED_MSG)
             return
         res = vm.rotate_vault_key(vault_name, fernet)
         click.echo(f"✅ Key rotated successfully for vault '{vault_name}'!")
@@ -453,7 +454,7 @@ def delete_vault_cmd(name, yes):
     else:
         click.echo(f"The shared copy stays. Get it back any time with 'sinduk sync pull {name}'.")
     if not yes and not click.confirm(f"Remove vault '{name}' from this computer?"):
-        click.echo("Cancelled.")
+        click.echo(CANCELLED_MSG)
         return
     vm.delete_vault(name)
     click.echo(f"🗑️  Vault '{name}' has been removed from this computer.")
