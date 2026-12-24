@@ -1,0 +1,62 @@
+services:
+  volume-owner:
+    image: imshakil/sinduk-server:latest
+    build: .
+    user: "0"
+    command: ["chown", "-R", "sinduk:sinduk", "/data", "/client-data"]
+    network_mode: none
+    volumes:
+      - sinduk_server_data:/data
+      - sinduk_client_data:/client-data
+    healthcheck:
+      disable: true
+
+  sinduk-server:
+    image: imshakil/sinduk-server:latest
+    build: .
+    container_name: sinduk-relay
+    restart: unless-stopped
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8742:8742"
+    volumes:
+      - sinduk_server_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8742/api/v2/health').read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  sinduk-web:
+    image: imshakil/sinduk-server:latest
+    build: .
+    container_name: sinduk-web
+    restart: unless-stopped
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
+      sinduk-server:
+        condition: service_healthy
+    command:
+      - "sinduk"
+      - "web"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "58371"
+      - "--no-browser"
+      - "--i-know-this-is-exposed"
+    environment:
+      SINDUK_WEB_TRUST_PROXY: "1"
+      SINDUK_WEB_ALLOWED_HOSTS: "${SINDUK_DOMAIN:-sinduk.mhosen.com}"
+    ports:
+      - "127.0.0.1:58371:58371"
+    volumes:
+      - sinduk_client_data:/home/sinduk/.config/sinduk
+
+volumes:
+  sinduk_server_data:
+  sinduk_client_data:

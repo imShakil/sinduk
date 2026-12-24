@@ -1,0 +1,33 @@
+from sinduk.web.app import create_app
+
+
+def test_web_app_allows_proxy_host_and_https_origin(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SINDUK_WEB_HOST", "0.0.0.0")
+    monkeypatch.setenv("SINDUK_WEB_PORT", "58371")
+    monkeypatch.setenv("SINDUK_WEB_ALLOWED_HOSTS", "sinduk.mhosen.com")
+    monkeypatch.setenv("SINDUK_WEB_TRUST_PROXY", "1")
+
+    app, _ = create_app()
+    client = app.test_client()
+
+    # Allowed proxied Host header
+    resp = client.get("/", headers={"Host": "sinduk.mhosen.com"})
+    assert resp.status_code == 200
+
+    # Disallowed Host header is still rejected
+    bad_host = client.get("/", headers={"Host": "evil.example.com"})
+    assert bad_host.status_code == 403
+
+    # POST with matching https Origin behind ProxyFix passes CSRF check (fails auth, not 403 CSRF)
+    post_resp = client.post(
+        "/api/secrets",
+        json={},
+        headers={
+            "Host": "sinduk.mhosen.com",
+            "Origin": "https://sinduk.mhosen.com",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "sinduk.mhosen.com",
+        },
+    )
+    assert post_resp.status_code != 403

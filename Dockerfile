@@ -10,7 +10,7 @@ ARG SINDUK_VERSION=0.0.0
 COPY pyproject.toml README.md ./
 COPY sinduk ./sinduk
 
-RUN SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SINDUK="${SINDUK_VERSION}" pip install --no-cache-dir ".[server]"
+RUN SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SINDUK="${SINDUK_VERSION}" pip install --no-cache-dir ".[server,web]"
 
 # The relay runs as an ordinary user. Its database is /data/server.db, the same place in the volume
 # as in images before v3, so an existing volume keeps working once its owner is fixed (see compose).

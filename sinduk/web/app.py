@@ -7,6 +7,7 @@ import time
 import uuid
 from flask import Flask, render_template, request, jsonify, session
 from flask_socketio import SocketIO, emit, join_room, leave_room
+from werkzeug.middleware.proxy_fix import ProxyFix
 from functools import wraps
 from datetime import datetime
 from urllib.parse import urlparse
@@ -39,14 +40,20 @@ def _is_specific_non_loopback_host(host: str | None) -> bool:
         return True
 
 
+def _parse_allowed_hosts_env() -> set[str]:
+    raw = os.environ.get("SINDUK_WEB_ALLOWED_HOSTS", "")
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
 def _build_allowed_hosts(host: str | None = None, port: int | str | None = None) -> set[str]:
+    extra = _parse_allowed_hosts_env()
     if port is not None:
         p = str(port)
         allowed = {f"127.0.0.1:{p}", f"localhost:{p}"}
         if _is_specific_non_loopback_host(host) and host is not None:
             allowed.add(f"{host.strip().lower()}:{p}")
-        return allowed
-    return {"127.0.0.1", "localhost", f"127.0.0.1:{DEFAULT_WEB_PORT}", f"localhost:{DEFAULT_WEB_PORT}"}
+        return allowed | extra
+    return {"127.0.0.1", "localhost", f"127.0.0.1:{DEFAULT_WEB_PORT}", f"localhost:{DEFAULT_WEB_PORT}"} | extra
 
 
 def _register_host_allowlist(app, allowed_hosts: set[str] | None = None):
@@ -76,6 +83,10 @@ def create_app():
     bound_host = os.environ.get("SINDUK_WEB_HOST")
     bound_port = os.environ.get("SINDUK_WEB_PORT")
     allowed_hosts = _build_allowed_hosts(host=bound_host, port=bound_port)
+
+    trust_proxy = os.environ.get("SINDUK_WEB_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes")
+    if trust_proxy:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)  # type: ignore[method-assign]
 
     store = SecretStore()
     ssh_manager = SSHConnectionManager()
