@@ -572,7 +572,7 @@ label {
    Sidebar
    ============================================================ */
 .sidebar {
-    width: 240px;
+    width: 272px;
     flex-shrink: 0;
     background: var(--surface);
     background-image: var(--noise);
@@ -2045,6 +2045,7 @@ label {
 
 .vault-select {
     flex: 1;
+    min-width: 0;
     background: var(--surface2);
     border: 1px solid var(--border2);
     color: var(--text);
@@ -2066,7 +2067,7 @@ label {
     align-items: center;
     gap: 0.35rem;
     margin-top: 0.5rem;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
 }
 
 .badge-vault {
@@ -2316,14 +2317,30 @@ label {
 
 .view-toggle {
     display: inline-flex;
+    align-items: center;
+    background: var(--surface2);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    overflow: hidden;
+    border-radius: 10px;
+    padding: 3px;
+    gap: 2px;
+}
+
+.view-toggle .btn {
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    padding: 0.35rem 0.7rem;
+    box-shadow: none;
+}
+
+.view-toggle .btn:hover {
+    background: var(--surface);
+    color: var(--text);
 }
 
 .view-toggle .btn.active {
     background: var(--accent);
-    color: #082f49;
+    color: #ffffff;
 }
 
 .vaults-folder-grid {
