@@ -170,6 +170,60 @@ def _remote_matches_local(blob: bytes, state: dict[str, Any]) -> bool:
     )
 
 
+def _sign_next_bundle(state: dict[str, Any], identity: dict, ed_priv) -> tuple[bytes, int]:
+    """Sign the state as the bundle after the last synced one. Returns (blob, its bundle_seq)."""
+    next_seq = int(state.get("bundle_seq", 0)) + 1
+    blob = encode_bundle_v2(
+        membership_log=state["membership_log"],
+        records=state.get("records", []),
+        bundle_seq=next_seq,
+        prev_bundle_hash=state.get("last_bundle_hash", ""),
+        author_user_id=identity["user_id"],
+        author_device_id=identity["device_id"],
+        author_ed_priv=ed_priv,
+    )
+    return blob, next_seq
+
+
+def _record_pushed(v2: V2Vault, blob: bytes, seq: int) -> None:
+    """Advance the local state to the bundle just written: its seq, hash and the trust it pins."""
+    state = v2.state
+    new_hash = _sha256(blob)
+    log = state["membership_log"]
+    v2.state = {
+        **state,
+        "bundle_seq": seq,
+        "last_bundle_hash": new_hash,
+        "trust": trust_from_log(log, replay_membership_log(log), seq, new_hash).to_dict(),
+    }
+
+
+def _attempt_push(
+    v2: V2Vault, transport: Transport, remote_id: str, vault_name: str, identity: dict, ed_priv
+) -> tuple[PushOutcome | None, bool]:
+    """
+    One read -> merge -> sign -> conditional write round, under the caller's lock.
+    Returns (outcome, merged_remote); the outcome is None when another writer got there first.
+    """
+    current = transport.read(remote_id)
+    etag = None
+    merged = False
+    if current is not None:
+        blob, etag = current
+        if _remote_matches_local(blob, v2.state):
+            return PushOutcome(bundle_seq=int(v2.state.get("bundle_seq", 0)), etag=etag, updated=False), False
+        if _sha256(blob) != v2.state.get("last_bundle_hash"):
+            merged = _merge_remote(v2, vault_name, blob) is not None
+
+    new_blob, next_seq = _sign_next_bundle(v2.state, identity, ed_priv)
+    try:
+        new_etag = transport.write(remote_id, new_blob, if_match=etag, if_none_match="*" if current is None else None)
+    except TransportConflictError:
+        return None, merged
+    _record_pushed(v2, new_blob, next_seq)
+    return PushOutcome(bundle_seq=next_seq, etag=new_etag, updated=True), merged
+
+
 def push_v2(
     vault_name: str, transport: Transport, store_fernet, remote_id: str | None = None, max_retries: int = 3
 ) -> PushOutcome:
@@ -177,7 +231,6 @@ def push_v2(
     Sign the vault's current state as the next bundle and write it with optimistic concurrency.
     If the shared copy moved, it is verified and merged first; on a write conflict this repeats.
     """
-    remote_id = remote_id or vault_name
     vm = VaultManager()
     vault_dir = vm._get_vault_dir(vault_name)
     if not is_v2(vault_dir):
@@ -192,50 +245,15 @@ def push_v2(
     outcome: PushOutcome | None = None
     with V2Vault.editing(vault_dir) as v2:
         for attempt in range(1, max_retries + 2):
-            current = transport.read(remote_id)
-            etag = None
-            if current is not None:
-                blob, etag = current
-                if _remote_matches_local(blob, v2.state):
-                    return PushOutcome(bundle_seq=int(v2.state.get("bundle_seq", 0)), etag=etag, updated=False)
-                if _sha256(blob) != v2.state.get("last_bundle_hash"):
-                    merged = _merge_remote(v2, vault_name, blob) is not None or merged
-
-            state = v2.state
-            next_seq = int(state.get("bundle_seq", 0)) + 1
-            new_blob = encode_bundle_v2(
-                membership_log=state["membership_log"],
-                records=state.get("records", []),
-                bundle_seq=next_seq,
-                prev_bundle_hash=state.get("last_bundle_hash", ""),
-                author_user_id=identity["user_id"],
-                author_device_id=identity["device_id"],
-                author_ed_priv=ed_priv,
-            )
-            try:
-                new_etag = transport.write(
-                    remote_id, new_blob, if_match=etag, if_none_match="*" if current is None else None
-                )
-            except TransportConflictError:
-                if attempt > max_retries:
-                    raise
-                continue
-
-            new_hash = _sha256(new_blob)
-            v2.state = {
-                **state,
-                "bundle_seq": next_seq,
-                "last_bundle_hash": new_hash,
-                "trust": trust_from_log(
-                    state["membership_log"], replay_membership_log(state["membership_log"]), next_seq, new_hash
-                ).to_dict(),
-            }
-            outcome = PushOutcome(
-                bundle_seq=next_seq, etag=new_etag, updated=True, merged_remote=merged, attempts=attempt
-            )
-            break
-    if outcome is None:  # unreachable: the last conflicting attempt re-raises
-        raise TransportConflictError(f"Could not push '{vault_name}': the shared copy kept changing.")
+            outcome, merged_now = _attempt_push(v2, transport, remote_id or vault_name, vault_name, identity, ed_priv)
+            merged = merged or merged_now
+            if outcome is not None:
+                outcome.attempts, outcome.merged_remote = attempt, merged
+                break
+    if outcome is None:
+        raise TransportConflictError(
+            f"Could not push '{vault_name}': the shared copy kept changing ({max_retries + 1} attempts)."
+        )
     if merged and store_fernet is not None:
         vm.refresh_v2_view(vault_name, store_fernet)
     return outcome
