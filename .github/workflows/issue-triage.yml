@@ -1,0 +1,72 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  recognize-and-label:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Classify issue labels and request missing bug context
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const title = (issue.title || '').toLowerCase();
+            const body = (issue.body || '').toLowerCase();
+            const text = `${title}\n${body}`;
+            const existing = new Set((issue.labels || []).map(l => l.name));
+
+            const { data: repoLabels } = await github.rest.issues.listLabelsForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100,
+            });
+            const allowed = new Set(repoLabels.map(l => l.name));
+
+            const inferred = new Set();
+            if (/^bug[:\s]|crash|traceback|error|exception|fail(s|ing)?|broken/.test(text)) {
+              inferred.add('bug');
+            }
+            if (/^feat[:\s]|feature|support|add\s+|enhanc|proposal/.test(text)) {
+              inferred.add('enhancement');
+            }
+            if (/^docs[:\s]|readme|changelog|documentation|guide|typo/.test(text)) {
+              inferred.add('documentation');
+            }
+            if (/\?\s*$|how to|how do i|question/.test(title)) {
+              inferred.add('question');
+            }
+
+            const toAdd = [...inferred].filter(l => allowed.has(l) && !existing.has(l));
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: toAdd,
+              });
+            }
+
+            const isBug = existing.has('bug') || inferred.has('bug');
+            const hasVersionOrEnv = /(version|v?\d+\.\d+|python|docker|macos|ubuntu|linux)/.test(text);
+            if (isBug && !hasVersionOrEnv && body.trim().length < 200) {
+              const { data: comments } = await github.rest.issues.listComments({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+              });
+              const marker = '<!-- sinduk-triage-hint -->';
+              if (!comments.some(c => (c.body || '').includes(marker))) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  body: `${marker}\nThanks for reporting this! To help reproduce and fix it quickly, please share:\n- \`sinduk --version\` (or Docker image tag)\n- OS / Python version\n- Exact command or Web UI steps to reproduce`,
+                });
+              }
+            }

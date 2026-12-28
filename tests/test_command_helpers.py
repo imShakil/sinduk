@@ -58,12 +58,34 @@ def test_secrets_helper_type_and_ssh_formatting(monkeypatch):
 
 def test_secrets_prompt_updated_ssh_secret(monkeypatch):
     from sinduk.commands import secrets
+    from sinduk.helpers import parse_secret_payload, serialize_ssh_secret
 
     prompts = iter(["ubuntu", "10.0.0.1", "key:/tmp/id_rsa"])
     monkeypatch.setattr(secrets.click, "prompt", lambda *args, **kwargs: next(prompts))
 
     updated = secrets._prompt_updated_ssh_secret("old:host|key:/old")
     assert updated == "ubuntu:10.0.0.1|key:/tmp/id_rsa"
+
+    # Issue #11: adding a plain path without 'key:' prefix must include 'key:' and keep port/opts
+    prompts_plain = iter(["ubuntu", "10.0.0.1", "~/.ssh/id_ed25519"])
+    monkeypatch.setattr(secrets.click, "prompt", lambda *args, **kwargs: next(prompts_plain))
+    updated_plain = secrets._prompt_updated_ssh_secret("ubuntu:10.0.0.1|port:2222|opts:-o ConnectTimeout=5")
+    assert updated_plain == "ubuntu:10.0.0.1|key:~/.ssh/id_ed25519|port:2222|opts:-o ConnectTimeout=5"
+    parsed_plain = parse_secret_payload(updated_plain, "ssh")
+    assert parsed_plain["key_path"] == "~/.ssh/id_ed25519"
+    assert parsed_plain["port"] == 2222
+    assert parsed_plain["opts"] == "-o ConnectTimeout=5"
+
+    # JSON-formatted SSH secrets from Web UI must preserve fields and update key_path
+    existing_json = serialize_ssh_secret("root", "prod.example.com", port=2200, password="pw")
+    prompts_json = iter(["deploy", "prod.example.com", "/home/deploy/.ssh/id_rsa"])
+    monkeypatch.setattr(secrets.click, "prompt", lambda *args, **kwargs: next(prompts_json))
+    updated_json = secrets._prompt_updated_ssh_secret(existing_json)
+    parsed_json = parse_secret_payload(updated_json, "ssh")
+    assert parsed_json["user"] == "deploy"
+    assert parsed_json["key_path"] == "/home/deploy/.ssh/id_rsa"
+    assert parsed_json["port"] == 2200
+    assert parsed_json["password"] == "pw"
 
 
 def test_secrets_copy_and_print_paths(monkeypatch, capsys):

@@ -11,6 +11,7 @@ from ..helpers import (
     copy_to_clipboard,
     parse_secret_payload,
     resolve_vault_target,
+    serialize_ssh_secret,
     serialize_token_secret,
 )
 from ..ssh_utils import suggest_ssh_hosts
@@ -191,25 +192,60 @@ def _copy_secret(secret, clear_after: int = DEFAULT_CLIP_CLEAR_SECONDS):
     copy_to_clipboard(secret["secret"], clear_after=clear_after)
 
 
-def _prompt_updated_ssh_secret(current_ssh):
-    if "|" in current_ssh:
-        user_ip, key_path = current_ssh.split("|", 1)
-        click.echo(f"Current SSH: {user_ip} (Key: {key_path})")
-    else:
-        click.echo(f"Current SSH: {current_ssh}")
+def _format_current_ssh_summary(parsed: dict) -> str:
+    user = parsed.get("user", "")
+    host = parsed.get("host", "")
+    user_ip = f"{user}:{host}" if user and host else host
+    extras = []
+    if parsed.get("key_path"):
+        extras.append(f"Key: {parsed['key_path']}")
+    if parsed.get("port") and str(parsed["port"]) != "22":
+        extras.append(f"Port: {parsed['port']}")
+    if parsed.get("opts"):
+        extras.append(f"Opts: {parsed['opts']}")
+    return f"{user_ip} ({', '.join(extras)})" if extras else user_ip
 
-    new_user = click.prompt("Enter new SSH username", default="")
-    new_ip = click.prompt("Enter new SSH IP/hostname", default="")
-    new_key = click.prompt("Enter new SSH key path (optional)", default="")
+
+def _prompt_updated_ssh_secret(current_ssh):
+    parsed = parse_secret_payload(current_ssh, "ssh")
+    summary = _format_current_ssh_summary(parsed) or current_ssh
+    click.echo(f"Current SSH: {summary}")
+
+    cur_user = parsed.get("user", "")
+    cur_host = parsed.get("host", "")
+    cur_key = parsed.get("key_path", "")
+
+    new_user = click.prompt("Enter new SSH username", default=cur_user)
+    new_ip = click.prompt("Enter new SSH IP/hostname", default=cur_host)
+    new_key = click.prompt("Enter new SSH key path (optional, 'none' to clear)", default=cur_key)
 
     if not new_user or not new_ip:
         click.echo("❌ Username and IP are required for SSH connections.")
         return None
 
-    new_secret = f"{new_user}:{new_ip}"
-    if new_key:
-        new_secret += f"|{new_key}"
-    return new_secret
+    clean_key = new_key.strip()
+    if clean_key.startswith("key:"):
+        clean_key = clean_key[4:].strip()
+    if clean_key.lower() in ("none", "-"):
+        clean_key = ""
+
+    port = parsed.get("port", 22)
+    opts = parsed.get("opts", "")
+    password = parsed.get("password", "")
+    is_json = current_ssh.strip().startswith("{") and current_ssh.strip().endswith("}")
+
+    if is_json or password:
+        return serialize_ssh_secret(
+            user=new_user,
+            host=new_ip,
+            port=int(port) if port else 22,
+            key_path=clean_key,
+            opts=opts,
+            password=password,
+        )
+
+    port_str = str(port) if port and str(port) != "22" else ""
+    return _append_ssh_parts(f"{new_user}:{new_ip}", clean_key, port_str, opts)
 
 
 def _resolve_secret_payload(secret_type, arg1, arg2, key_path, ssh_port, ssh_opts):

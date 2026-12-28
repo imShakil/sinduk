@@ -19,6 +19,11 @@ services:
     depends_on:
       volume-owner:
         condition: service_completed_successfully
+    environment:
+      SINDUK_SERVER_MAX_UPLOAD_MB: "${SINDUK_SERVER_MAX_UPLOAD_MB:-10}"
+      SINDUK_SERVER_TRUST_PROXY: "${SINDUK_SERVER_TRUST_PROXY:-0}"
+      SINDUK_RATE_LIMIT_MAX: "${SINDUK_RATE_LIMIT_MAX:-120}"
+      SINDUK_RATE_LIMIT_WINDOW: "${SINDUK_RATE_LIMIT_WINDOW:-60}"
     ports:
       - "${SINDUK_BIND_ADDR:-127.0.0.1:8742}:8742"
     volumes:

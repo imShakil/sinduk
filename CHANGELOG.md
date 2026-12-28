@@ -2,9 +2,34 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## 3.0.0-beta.1 (unreleased)
+## 3.0.2 (unreleased)
 
-First beta of version 3. Try it with test data first: the cryptographic design has not been independently reviewed yet.
+### Added
+
+- `.env.example` documenting all Compose, Relay server, Web UI, CLI, and CI environment variables.
+- Config & deployment environment overrides: `SINDUK_CONFIG_DIR`, `SINDUK_SERVER_DIR`, `SINDUK_SERVER_DB`,
+  `SINDUK_SERVER_TRUST_PROXY` (`ProxyFix` + real client IP in server audit entries), `SINDUK_RATE_LIMIT_MAX`,
+  `SINDUK_RATE_LIMIT_WINDOW`, and `SINDUK_WEB_SESSION_COOKIE_SECURE`.
+- Issue templates (`.github/ISSUE_TEMPLATE/`) and automated issue triage workflow (`.github/workflows/issue-triage.yml`).
+
+### Fixed
+
+- `sinduk update` on SSH credentials now parses existing JSON/legacy payloads, writes the `key:` prefix properly,
+  and preserves `port`, `opts`, and `password` (`#11`).
+- Aligned `SINDUK_SERVER_MAX_UPLOAD_MB=32` in `docker-compose.vps.yml` with Nginx `client_max_body_size 32m` and routed
+  `/health` in `nginx/sinduk.mhosen.com.conf`.
+
+## 3.0.1
+
+### Added
+
+- VPS compose stack (`docker-compose.vps.yml`) running `sinduk-server` and `sinduk-web` behind Nginx HTTPS
+  (`nginx/sinduk.mhosen.com.conf`), with `SINDUK_WEB_ALLOWED_HOSTS` and `SINDUK_WEB_TRUST_PROXY` (`#167`).
+
+## 3.0.0
+
+First stable v3 release. The cryptographic design has not been independently audited yet — keep a separate copy of
+critical secrets.
 
 ### Breaking
 

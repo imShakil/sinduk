@@ -21,6 +21,11 @@ services:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:8742:8742"
+    environment:
+      SINDUK_SERVER_MAX_UPLOAD_MB: "${SINDUK_SERVER_MAX_UPLOAD_MB:-32}"
+      SINDUK_SERVER_TRUST_PROXY: "${SINDUK_SERVER_TRUST_PROXY:-1}"
+      SINDUK_RATE_LIMIT_MAX: "${SINDUK_RATE_LIMIT_MAX:-120}"
+      SINDUK_RATE_LIMIT_WINDOW: "${SINDUK_RATE_LIMIT_WINDOW:-60}"
     volumes:
       - sinduk_server_data:/data
     healthcheck:
@@ -52,6 +57,8 @@ services:
     environment:
       SINDUK_WEB_TRUST_PROXY: "1"
       SINDUK_WEB_ALLOWED_HOSTS: "${SINDUK_DOMAIN:-sinduk.mhosen.com}"
+      SINDUK_WEB_INACTIVITY_MINUTES: "${SINDUK_WEB_INACTIVITY_MINUTES:-15}"
+      SINDUK_WEB_SESSION_COOKIE_SECURE: "${SINDUK_WEB_SESSION_COOKIE_SECURE:-1}"
     ports:
       - "127.0.0.1:58371:58371"
     volumes:

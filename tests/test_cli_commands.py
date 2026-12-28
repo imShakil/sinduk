@@ -105,3 +105,23 @@ def test_passwd_command(initialized_store, monkeypatch):
     res = runner.invoke(cli, ["passwd"])
     assert res.exit_code == 0
     assert "Master password changed" in res.output
+
+
+def test_update_ssh_adds_key_and_preserves_ssh_command(initialized_store, monkeypatch):
+    from sinduk.commands import ssh as ssh_cmd
+
+    runner = CliRunner()
+    res_add = runner.invoke(cli, ["add", "-t", "ssh", "prod-box", "ubuntu", "10.0.0.2", "-p", "2222"])
+    assert res_add.exit_code == 0
+
+    # Simulate user pressing Enter on username/host defaults and entering a plain key path
+    res_upd = runner.invoke(cli, ["update", "prod-box"], input="\n\n/tmp/prod_ed25519\n")
+    assert res_upd.exit_code == 0
+    assert "Updated secret successfully" in res_upd.output
+
+    matches = initialized_store.get_secrets_by_label("prod-box")
+    assert len(matches) == 1
+    cmd_parts, user, host = ssh_cmd._build_ssh_command(matches[0])
+    assert (user, host) == ("ubuntu", "10.0.0.2")
+    assert "-i" in cmd_parts and "/tmp/prod_ed25519" in cmd_parts
+    assert "-p" in cmd_parts and "2222" in cmd_parts

@@ -32,7 +32,8 @@ from typing import Any
 # Constants
 # ---------------------------------------------------------------------------
 
-AUDIT_LOG_PATH: Path = Path.home() / ".config" / "sinduk" / "audit.log"
+_CONFIG_DIR = Path(os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip()))
+AUDIT_LOG_PATH: Path = _CONFIG_DIR / "audit.log"
 _MAX_LOG_BYTES: int = 5 * 1024 * 1024  # 5 MiB — rotate after this size
 _MAX_ROTATIONS: int = 5  # keep .1 … .5 archives
 

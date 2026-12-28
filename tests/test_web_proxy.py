@@ -31,3 +31,14 @@ def test_web_app_allows_proxy_host_and_https_origin(monkeypatch, tmp_path):
         },
     )
     assert post_resp.status_code != 403
+
+
+def test_web_app_session_cookie_secure_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SINDUK_WEB_SESSION_COOKIE_SECURE", raising=False)
+    app_default, _ = create_app()
+    assert app_default.config["SESSION_COOKIE_SECURE"] is False
+
+    monkeypatch.setenv("SINDUK_WEB_SESSION_COOKIE_SECURE", "1")
+    app_secure, _ = create_app()
+    assert app_secure.config["SESSION_COOKIE_SECURE"] is True

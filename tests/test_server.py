@@ -248,3 +248,107 @@ def test_unwritable_data_is_explained_instead_of_crashing(runner, monkeypatch):
     finally:
         os.chmod(server_cli.SERVER_DIR, 0o700)
     assert res.exit_code == 1 and "chown" in res.output and "Traceback" not in res.output
+
+
+def test_server_env_db_trust_proxy_audit_ip_and_rate_limit(tmp_path, monkeypatch):
+    custom_db = tmp_path / "custom" / "relay.db"
+    monkeypatch.setenv("SINDUK_SERVER_DB", str(custom_db))
+    monkeypatch.setenv("SINDUK_SERVER_TRUST_PROXY", "1")
+    monkeypatch.setenv("SINDUK_RATE_LIMIT_MAX", "2")
+    monkeypatch.setenv("SINDUK_RATE_LIMIT_WINDOW", "60")
+
+    db = SyncServerDB()
+    assert db.db_path == str(custom_db)
+
+    app = create_sync_server_app(db)
+    store = SyncServerV2Store(db)
+    owner = store.bootstrap_owner("ProxyOwner")
+    client = app.test_client()
+
+    r1 = client.get(
+        "/api/v2/vaults/missing/bundle",
+        headers={"Authorization": f"Bearer {owner['token']}", "X-Forwarded-For": "203.0.113.42"},
+    )
+    assert r1.status_code == 404
+
+    audit_entries = store.list_audit(limit=5)
+    assert audit_entries and audit_entries[0]["ip"] == "203.0.113.42"
+
+    # Rate limit max=2 triggers 429 on 3rd authenticated call
+    r2 = client.get("/api/v2/auth/verify", headers={"Authorization": f"Bearer {owner['token']}"})
+    assert r2.status_code == 200
+    r3 = client.get("/api/v2/auth/verify", headers={"Authorization": f"Bearer {owner['token']}"})
+    assert r3.status_code == 429
+
+
+def test_sinduk_config_dir_env_override_in_subprocess(tmp_path):
+    import subprocess
+    import sys
+
+    custom_cfg = tmp_path / "custom_cfg"
+    env = {
+        **os.environ,
+        "SINDUK_CONFIG_DIR": str(custom_cfg),
+        "SINDUK_MASTER_PASSWORD": "SubProcPass123!",
+    }
+    res_org = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from sinduk.cli import cli; cli()",
+            "org",
+            "bootstrap",
+            "--name",
+            "EnvOwner",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert "Bootstrapped org owner: EnvOwner" in res_org.stdout
+
+    res_sync = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from sinduk.cli import cli; cli()",
+            "sync",
+            "config",
+            "set",
+            "--server",
+            "http://127.0.0.1:8742",
+            "--token",
+            "tok123",
+            "--force",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert "Sync configuration updated" in res_sync.stdout
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from sinduk.store import SecretStore; "
+                "from sinduk.vault import set_user_identity; "
+                "f = SecretStore().initialize_master_password('SubProcPass123!'); "
+                "set_user_identity('EnvUser', master_fernet=f)"
+            ),
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert (custom_cfg / "server" / "server.db").exists()
+    assert (custom_cfg / "sync_config.json").exists()
+    assert (custom_cfg / "sqlite3.db").exists()
+    assert (custom_cfg / "user_identity.json").exists()

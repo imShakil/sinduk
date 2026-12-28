@@ -9,13 +9,19 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from flask import Flask, jsonify
+from werkzeug.middleware.proxy_fix import ProxyFix
 from .log import get_logger
 from .private_files import ensure_private_file
 
 logger = get_logger("sinduk.server")
 
-SERVER_DIR = os.path.expanduser("~/.config/sinduk/server")
-SERVER_DB_PATH = os.path.join(SERVER_DIR, "server.db")
+_CONFIG_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
+_DEFAULT_SERVER_DIR = os.path.expanduser(
+    (os.environ.get("SINDUK_SERVER_DIR") or os.path.join(_CONFIG_DIR, "server")).strip()
+)
+SERVER_DIR = _DEFAULT_SERVER_DIR
+_DEFAULT_SERVER_DB_PATH = os.path.join(SERVER_DIR, "server.db")
+SERVER_DB_PATH = _DEFAULT_SERVER_DB_PATH
 
 # SQLite tuning: wait up to this long for a write lock instead of failing immediately.
 SQLITE_BUSY_TIMEOUT_MS = 5000
@@ -28,7 +34,19 @@ class SyncServerDB:
 
     def __init__(self, db_path: str | None = None):
         # Resolved here, not in the signature, so tests that redirect SERVER_DB_PATH are honoured.
-        self.db_path = os.path.expanduser(db_path or SERVER_DB_PATH)
+        if db_path is not None:
+            resolved = db_path
+        else:
+            env_db = os.environ.get("SINDUK_SERVER_DB", "").strip()
+            if env_db:
+                resolved = env_db
+            elif SERVER_DB_PATH != _DEFAULT_SERVER_DB_PATH:
+                resolved = SERVER_DB_PATH
+            elif SERVER_DIR != _DEFAULT_SERVER_DIR:
+                resolved = os.path.join(SERVER_DIR, "server.db")
+            else:
+                resolved = SERVER_DB_PATH
+        self.db_path = os.path.expanduser(resolved)
         os.makedirs(os.path.dirname(self.db_path), mode=0o700, exist_ok=True)
         ensure_private_file(self.db_path)  # token hashes, names and access rules
         self._init_db()
@@ -132,6 +150,9 @@ def create_sync_server_app(db: SyncServerDB | None = None) -> Flask:
 
     app = Flask("sinduk_sync_server")  # NOSONAR - python:S4502: Stateless REST API using Bearer token auth
     app.config["MAX_CONTENT_LENGTH"] = _max_upload_bytes()
+    trust_proxy = os.environ.get("SINDUK_SERVER_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes")
+    if trust_proxy:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)  # type: ignore[method-assign]
     _register_common_routes(app)
     from .server_v2 import register_v2_routes
 

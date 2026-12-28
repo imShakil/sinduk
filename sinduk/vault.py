@@ -41,7 +41,7 @@ logger = get_logger("sinduk.vault")
 
 VAULTS_KEY = "vaults"
 VAULT_DB_NAME = "vault.db"
-SINDUK_DIR = os.path.expanduser("~/.config/sinduk")
+SINDUK_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
 PACLI_DIR = SINDUK_DIR  # Backwards-compatibility alias
 VAULTS_DIR = os.path.join(SINDUK_DIR, VAULTS_KEY)
 REGISTRY_PATH = os.path.join(VAULTS_DIR, "vault_registry.json")
