@@ -78,6 +78,7 @@ _AUDIT_LOGIN_PW = "auth.login.password"
 _AUDIT_PRINCIPAL_PW = "org.principal.password"
 _DEFAULT_RATE_LIMIT_MAX = 120
 _DEFAULT_RATE_LIMIT_WINDOW = 60
+_MIME_HTML = "text/html"
 logger = get_logger("sinduk.server_v2")
 
 
@@ -1204,32 +1205,17 @@ def _handle_list_audit(store: SyncServerV2Store):
     return jsonify({"audit": store.list_audit(limit=limit)})
 
 
-def _handle_export_audit(store: SyncServerV2Store):
-    identity: AuthIdentity = g.v2_identity
-    if not _can_read_org_metadata(identity):
-        return jsonify({"error": _ERR_FORBIDDEN}), 403
-    fmt = (request.args.get("format") or "csv").strip().lower()
-    if fmt not in ("csv", "json"):
-        return jsonify({"error": "format must be 'csv' or 'json'"}), 400
-    raw_limit = request.args.get("limit", "1000")
-    limit = int(raw_limit) if raw_limit.isdigit() else 1000
-    raw_since = request.args.get("since", "").strip()
-    since = int(raw_since) if raw_since.isdigit() else None
-    rows = store.list_audit(
-        limit=limit,
-        action=(request.args.get("action") or "").strip() or None,
-        vault_name=(request.args.get("vault_id") or "").strip() or None,
-        principal_id=(request.args.get("principal_id") or "").strip() or None,
-        since=since,
+def _render_audit_json(rows: list[dict[str, Any]]) -> Response:
+    payload = json.dumps({"exported_at": int(time.time()), "count": len(rows), "audit": rows}, indent=2) + "\n"
+    return Response(
+        payload,
+        status=200,
+        mimetype="application/json",
+        headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.json"'},
     )
-    if fmt == "json":
-        payload = json.dumps({"exported_at": int(time.time()), "count": len(rows), "audit": rows}, indent=2) + "\n"
-        return Response(
-            payload,
-            status=200,
-            mimetype="application/json",
-            headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.json"'},
-        )
+
+
+def _render_audit_csv(rows: list[dict[str, Any]]) -> Response:
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["id", "timestamp", "action", "vault_name", "principal_id", "token_label", "ip", "detail"])
@@ -1252,6 +1238,29 @@ def _handle_export_audit(store: SyncServerV2Store):
         mimetype="text/csv",
         headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.csv"'},
     )
+
+
+def _handle_export_audit(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_read_org_metadata(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    fmt = (request.args.get("format") or "csv").strip().lower()
+    if fmt not in ("csv", "json"):
+        return jsonify({"error": "format must be 'csv' or 'json'"}), 400
+    raw_limit = request.args.get("limit", "1000")
+    limit = int(raw_limit) if raw_limit.isdigit() else 1000
+    raw_since = request.args.get("since", "").strip()
+    since = int(raw_since) if raw_since.isdigit() else None
+    rows = store.list_audit(
+        limit=limit,
+        action=(request.args.get("action") or "").strip() or None,
+        vault_name=(request.args.get("vault_id") or "").strip() or None,
+        principal_id=(request.args.get("principal_id") or "").strip() or None,
+        since=since,
+    )
+    if fmt == "json":
+        return _render_audit_json(rows)
+    return _render_audit_csv(rows)
 
 
 def _handle_list_tokens(store: SyncServerV2Store):
@@ -1670,7 +1679,7 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
         from .web.csp import CONTENT_SECURITY_POLICY
 
         headers = {"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"}
-        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype="text/html", headers=headers)
+        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype=_MIME_HTML, headers=headers)
 
     @app.route("/admin/assets/<path:name>", methods=["GET"])
     def relay_admin_asset(name: str):
@@ -1743,7 +1752,7 @@ def _register_sends_v2_routes(app: Flask, store: SyncServerV2Store, require_auth
         from .web.csp import CONTENT_SECURITY_POLICY
 
         headers = {"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"}
-        return Response(SEND_VIEW_HTML, status=200, mimetype="text/html", headers=headers)
+        return Response(SEND_VIEW_HTML, status=200, mimetype=_MIME_HTML, headers=headers)
 
     @app.route("/send/assets/<path:name>", methods=["GET"])
     def send_view_asset(name: str):
@@ -1777,7 +1786,7 @@ def _auth_html_page(title: str, body_html: str, status: int = 200) -> Response:
     return Response(
         page,
         status=status,
-        mimetype="text/html",
+        mimetype=_MIME_HTML,
         headers={"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"},
     )
 

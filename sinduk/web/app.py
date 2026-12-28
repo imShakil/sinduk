@@ -31,6 +31,8 @@ from .ssh_handler import SSHConnectionManager
 logger = get_logger("sinduk.web")
 ERR_SECRET_NOT_FOUND = "Secret not found"
 _ERR_TRASH_UNSUPPORTED = "Trash not supported"
+_ERR_NOT_CONFIGURED = "Not configured"
+_DEFAULT_PASSKEY_LABEL = "Sinduk Passkey"
 _DT_FMT = "%Y-%m-%d %H:%M"
 _K_EXPIRES_AT = "expires_at"
 _K_NEEDS_ROTATION = "needs_rotation"
@@ -389,7 +391,7 @@ def _register_auth_login_route(app, store, throttle: LoginThrottle | None = None
         if not password:
             return jsonify({"error": "Password required"}), 400
         if not store.is_master_set():
-            return jsonify({"error": "Not configured", "configured": False}), 400
+            return jsonify({"error": _ERR_NOT_CONFIGURED, "configured": False}), 400
         blocked = _throttle_wait_response(active_throttle)
         if blocked is not None:
             return blocked
@@ -406,7 +408,7 @@ def _register_auth_recover_route(app, store, throttle: LoginThrottle):
     @app.route("/api/auth/recover", methods=["POST"])
     def recover_master():
         if not store.is_master_set():
-            return jsonify({"error": "Not configured", "configured": False}), 400
+            return jsonify({"error": _ERR_NOT_CONFIGURED, "configured": False}), 400
         blocked = _throttle_wait_response(throttle)
         if blocked is not None:
             return blocked
@@ -2103,6 +2105,82 @@ def _verify_unwrapped_master_key(store, raw_key: bytes) -> bool:
     return probe_master_key(os.path.dirname(store.db_path), fernet) is not False
 
 
+def _handle_webauthn_register_options(wa: WebAuthnManager):
+    body = request.get_json(silent=True) or {}
+    rp_id = resolve_rp_id(request.host)
+    label = str(body.get("label") or _DEFAULT_PASSKEY_LABEL).strip()
+    return jsonify(wa.begin_registration(rp_id, label=label))
+
+
+def _handle_webauthn_register_verify(wa: WebAuthnManager, store):
+    body = request.get_json(silent=True) or {}
+    raw_key = getattr(store, "_raw_key", None)
+    if not raw_key:
+        return jsonify({"error": "Unlock with master password first."}), 400
+    rp_id = resolve_rp_id(request.host)
+    expected_origin = request.host_url.rstrip("/")
+    try:
+        entry = wa.complete_registration(
+            credential_id=str(body.get("id") or ""),
+            client_data_b64=str(body.get("clientDataJSON") or ""),
+            authenticator_data_b64=str(body.get("authenticatorData") or ""),
+            public_key_spki_b64=str(body.get("publicKeySpki") or ""),
+            challenge=str(body.get("challenge") or ""),
+            rp_id=rp_id,
+            expected_origin=expected_origin,
+            raw_fernet_key=raw_key,
+            label=str(body.get("label") or _DEFAULT_PASSKEY_LABEL),
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"success": True, "credential": {"id": entry["id"], "label": entry["label"]}}), 201
+
+
+def _handle_webauthn_login_options(wa: WebAuthnManager, store):
+    if not store.is_master_set():
+        return jsonify({"error": _ERR_NOT_CONFIGURED}), 400
+    rp_id = resolve_rp_id(request.host)
+    try:
+        opts = wa.begin_authentication(rp_id)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify(opts)
+
+
+def _handle_webauthn_login_verify(wa: WebAuthnManager, store, throttle: LoginThrottle):
+    blocked = _throttle_wait_response(throttle)
+    if blocked is not None:
+        return blocked
+    body = request.get_json(silent=True) or {}
+    rp_id = resolve_rp_id(request.host)
+    expected_origin = request.host_url.rstrip("/")
+    try:
+        raw_key = wa.complete_authentication(
+            credential_id=str(body.get("id") or ""),
+            client_data_b64=str(body.get("clientDataJSON") or ""),
+            authenticator_data_b64=str(body.get("authenticatorData") or ""),
+            signature_b64=str(body.get("signature") or ""),
+            challenge=str(body.get("challenge") or ""),
+            rp_id=rp_id,
+            expected_origin=expected_origin,
+        )
+    except LookupError as exc:
+        throttle.failed()
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        throttle.failed()
+        return jsonify({"error": str(exc)}), 401
+
+    if not _verify_unwrapped_master_key(store, raw_key):
+        wa.clear_wrap()
+        throttle.failed()
+        return jsonify({"error": "Master password changed; re-register Passkey after signing in."}), 401
+    throttle.succeeded()
+    store._set_key(raw_key)
+    _mark_web_authenticated(store)
+    return jsonify({"success": True})
+
+
 def _register_webauthn_routes(app, store, require_auth):
     wa = WebAuthnManager(os.path.dirname(store.db_path))
     throttle = LoginThrottle()
@@ -2114,80 +2192,20 @@ def _register_webauthn_routes(app, store, require_auth):
     @app.route("/api/auth/webauthn/register/options", methods=["POST"])
     @require_auth
     def webauthn_register_options():
-        body = request.get_json(silent=True) or {}
-        rp_id = resolve_rp_id(request.host)
-        label = str(body.get("label") or "Sinduk Passkey").strip()
-        return jsonify(wa.begin_registration(rp_id, label=label))
+        return _handle_webauthn_register_options(wa)
 
     @app.route("/api/auth/webauthn/register/verify", methods=["POST"])
     @require_auth
     def webauthn_register_verify():
-        body = request.get_json(silent=True) or {}
-        raw_key = getattr(store, "_raw_key", None)
-        if not raw_key:
-            return jsonify({"error": "Unlock with master password first."}), 400
-        rp_id = resolve_rp_id(request.host)
-        expected_origin = request.host_url.rstrip("/")
-        try:
-            entry = wa.complete_registration(
-                credential_id=str(body.get("id") or ""),
-                client_data_b64=str(body.get("clientDataJSON") or ""),
-                authenticator_data_b64=str(body.get("authenticatorData") or ""),
-                public_key_spki_b64=str(body.get("publicKeySpki") or ""),
-                challenge=str(body.get("challenge") or ""),
-                rp_id=rp_id,
-                expected_origin=expected_origin,
-                raw_fernet_key=raw_key,
-                label=str(body.get("label") or "Sinduk Passkey"),
-            )
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        return jsonify({"success": True, "credential": {"id": entry["id"], "label": entry["label"]}}), 201
+        return _handle_webauthn_register_verify(wa, store)
 
     @app.route("/api/auth/webauthn/login/options", methods=["POST"])
     def webauthn_login_options():
-        if not store.is_master_set():
-            return jsonify({"error": "Not configured"}), 400
-        rp_id = resolve_rp_id(request.host)
-        try:
-            opts = wa.begin_authentication(rp_id)
-        except LookupError as exc:
-            return jsonify({"error": str(exc)}), 404
-        return jsonify(opts)
+        return _handle_webauthn_login_options(wa, store)
 
     @app.route("/api/auth/webauthn/login/verify", methods=["POST"])
     def webauthn_login_verify():
-        blocked = _throttle_wait_response(throttle)
-        if blocked is not None:
-            return blocked
-        body = request.get_json(silent=True) or {}
-        rp_id = resolve_rp_id(request.host)
-        expected_origin = request.host_url.rstrip("/")
-        try:
-            raw_key = wa.complete_authentication(
-                credential_id=str(body.get("id") or ""),
-                client_data_b64=str(body.get("clientDataJSON") or ""),
-                authenticator_data_b64=str(body.get("authenticatorData") or ""),
-                signature_b64=str(body.get("signature") or ""),
-                challenge=str(body.get("challenge") or ""),
-                rp_id=rp_id,
-                expected_origin=expected_origin,
-            )
-        except LookupError as exc:
-            throttle.failed()
-            return jsonify({"error": str(exc)}), 404
-        except ValueError as exc:
-            throttle.failed()
-            return jsonify({"error": str(exc)}), 401
-
-        if not _verify_unwrapped_master_key(store, raw_key):
-            wa.clear_wrap()
-            throttle.failed()
-            return jsonify({"error": "Master password changed; re-register Passkey after signing in."}), 401
-        throttle.succeeded()
-        store._set_key(raw_key)
-        _mark_web_authenticated(store)
-        return jsonify({"success": True})
+        return _handle_webauthn_login_verify(wa, store, throttle)
 
     @app.route("/api/auth/webauthn/credentials/<cred_id>", methods=["DELETE"])
     @require_auth

@@ -25,6 +25,7 @@ _WRAP_AAD = b"sinduk-webauthn-wrap-v1"
 _WRAP_INFO = b"sinduk-webauthn-key-v1"
 _KEYRING_SERVICE = "sinduk"
 _KEYRING_ACCOUNT = "webauthn_wrap_secret"
+_DEFAULT_PASSKEY_LABEL = "Sinduk Passkey"
 
 
 def _b64u_encode(raw: bytes) -> str:
@@ -178,7 +179,7 @@ class WebAuthnManager:
             ],
         }
 
-    def begin_registration(self, rp_id: str, label: str = "Sinduk Passkey") -> dict[str, Any]:
+    def begin_registration(self, rp_id: str, label: str = _DEFAULT_PASSKEY_LABEL) -> dict[str, Any]:
         challenge = self._issue_challenge("create", rp_id)
         exclude = [{"type": "public-key", "id": c["id"]} for c in self.list_credentials()]
         return {
@@ -263,7 +264,7 @@ class WebAuthnManager:
         rp_id: str,
         expected_origin: str,
         raw_fernet_key: bytes,
-        label: str = "Sinduk Passkey",
+        label: str = _DEFAULT_PASSKEY_LABEL,
     ) -> dict[str, Any]:
         self._pop_challenge("create", rp_id, challenge)
         _parse_client_data(client_data_b64, "webauthn.create", challenge, expected_origin)
@@ -273,7 +274,7 @@ class WebAuthnManager:
         creds = [c for c in self.list_credentials() if c["id"] != credential_id]
         entry = {
             "id": credential_id,
-            "label": label.strip() or "Sinduk Passkey",
+            "label": label.strip() or _DEFAULT_PASSKEY_LABEL,
             "rp_id": rp_id,
             "origin": expected_origin,
             "public_key_spki": public_key_spki_b64,

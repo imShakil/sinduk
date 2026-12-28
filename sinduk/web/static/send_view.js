@@ -2,11 +2,11 @@
 
 (() => {
   function b64uDecode(str) {
-    const clean = String(str || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+    const clean = String(str || "").trim().replaceAll("-", "+").replaceAll("_", "/");
     const pad = clean.length % 4 ? "=".repeat(4 - (clean.length % 4)) : "";
     const bin = atob(clean + pad);
     const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.codePointAt(i);
     return bytes;
   }
 
@@ -23,7 +23,7 @@
       return;
     }
     const parts = location.pathname.split("/").filter(Boolean);
-    const sendId = parts[parts.length - 1];
+    const sendId = parts.at(-1);
     const btn = document.getElementById("revealSendBtn");
     btn.disabled = true;
     try {

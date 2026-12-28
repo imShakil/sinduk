@@ -105,6 +105,39 @@ def _collect_sdk_rows(
     return collect_vault_export_rows(VaultManager(), target_vault, fernet)
 
 
+def _merge_vault_rows(
+    layered: dict[str, str],
+    vault_id: str | None,
+    server_url: str | None,
+    token: str | None,
+    password: str | None,
+) -> None:
+    for r in _collect_sdk_rows(vault_id, server_url, token, password):
+        layered[_safe_env_key(r["label"])] = extract_injectable_value(r["secret"], r.get("type"))
+
+
+def _apply_fallback_env(
+    layered: dict[str, str],
+    fallback_env: str,
+    project: str | None,
+    server_url: str | None,
+    token: str | None,
+    password: str | None,
+) -> None:
+    fb = fallback_env.strip()
+    if Path(fb).is_file():
+        layered.update({_safe_env_key(e.label): e.secret for e in parse_env_file(fb)})
+        return
+    fb_vault = fb if ("/" in fb or not project) else f"{project.strip().lower()}/{fb.lower()}"
+    _merge_vault_rows(layered, fb_vault, server_url, token, password)
+
+
+def _inject_os_environ(resolved: dict[str, str], *, override: bool) -> None:
+    for key, val in resolved.items():
+        if override or key not in os.environ:
+            os.environ[key] = val
+
+
 def load_env(
     vault: str | None = None,
     *,
@@ -124,28 +157,18 @@ def load_env(
     target_vault = _resolve_sdk_vault(vault, project, env)
     layered: dict[str, str] = {}
     if fallback_env:
-        fb = fallback_env.strip()
-        if Path(fb).is_file():
-            layered.update({_safe_env_key(e.label): e.secret for e in parse_env_file(fb)})
-        else:
-            fb_vault = fb if ("/" in fb or not project) else f"{project.strip().lower()}/{fb.lower()}"
-            for r in _collect_sdk_rows(fb_vault, server_url, token, password):
-                layered[_safe_env_key(r["label"])] = extract_injectable_value(r["secret"], r.get("type"))
+        _apply_fallback_env(layered, fallback_env, project, server_url, token, password)
 
     for bv in base_vaults:
-        for r in _collect_sdk_rows(bv.strip(), server_url, token, password):
-            layered[_safe_env_key(r["label"])] = extract_injectable_value(r["secret"], r.get("type"))
+        _merge_vault_rows(layered, bv.strip(), server_url, token, password)
 
-    for r in _collect_sdk_rows(target_vault, server_url, token, password):
-        layered[_safe_env_key(r["label"])] = extract_injectable_value(r["secret"], r.get("type"))
+    _merge_vault_rows(layered, target_vault, server_url, token, password)
 
     resolved = (
         resolve_env_interpolation(layered, fallback=os.environ, strict=strict_interpolate) if interpolate else layered
     )
     if inject:
-        for key, val in resolved.items():
-            if override or key not in os.environ:
-                os.environ[key] = val
+        _inject_os_environ(resolved, override=override)
     return resolved
 
 

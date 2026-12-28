@@ -184,16 +184,19 @@ function showLogin() {
 function bufToB64u(buf) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  for (const b of bytes) bin += String.fromCodePoint(b);
+  const b64 = btoa(bin).replaceAll('+', '-').replaceAll('/', '_');
+  let end = b64.length;
+  while (end > 0 && b64[end - 1] === '=') end--;
+  return b64.slice(0, end);
 }
 
 function b64uToBuf(str) {
-  const clean = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+  const clean = String(str || '').replaceAll('-', '+').replaceAll('_', '/');
   const pad = clean.length % 4 ? '='.repeat(4 - (clean.length % 4)) : '';
   const bin = atob(clean + pad);
   const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.codePointAt(i);
   return out;
 }
 

@@ -26,31 +26,35 @@ WEBHOOK_EVENTS = ("bundle.pushed", "request.created", "principal.offboarded")
 _ERR_ACCOUNT_DEACTIVATED = "Account is deactivated"
 
 
+def _parse_cidr_json_string(stripped: str) -> list[str]:
+    try:
+        parsed = json.loads(stripped)
+    except ValueError as exc:
+        raise ValueError("Invalid allowed_cidrs JSON") from exc
+    if not isinstance(parsed, list):
+        raise ValueError("allowed_cidrs JSON must be a list")
+    return [str(item) for item in parsed]
+
+
+def _extract_cidr_items(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple, set)):
+        return [str(item) for item in raw]
+    if not isinstance(raw, str):
+        raise ValueError("allowed_cidrs must be a list or comma-separated string")
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        return _parse_cidr_json_string(stripped)
+    return stripped.split(",")
+
+
 def parse_allowed_cidrs(raw: Any) -> list[str]:
     """Validate and normalize optional CIDR IP allowlists (empty means unrestricted)."""
     if not raw:
         return []
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            return []
-        if stripped.startswith("["):
-            try:
-                parsed = json.loads(stripped)
-            except ValueError as exc:
-                raise ValueError("Invalid allowed_cidrs JSON") from exc
-            if not isinstance(parsed, list):
-                raise ValueError("allowed_cidrs JSON must be a list")
-            items = [str(item) for item in parsed]
-        else:
-            items = stripped.split(",")
-    elif isinstance(raw, (list, tuple, set)):
-        items = [str(item) for item in raw]
-    else:
-        raise ValueError("allowed_cidrs must be a list or comma-separated string")
-
     normalized: list[str] = []
-    for item in items:
+    for item in _extract_cidr_items(raw):
         cleaned = item.strip()
         if not cleaned:
             continue
@@ -900,7 +904,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         row = dict(r)
         ts = now if now is not None else int(time.time())
         expires_at = row.get("expires_at")
-        expired = bool(expires_at is not None and int(expires_at) <= ts)
+        expired = expires_at is not None and int(expires_at) <= ts
         active = bool(row.get("active", 0))
         if not active:
             status = "revoked"
@@ -968,7 +972,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     ) -> dict[str, Any]:
         clean_label = (label or "").strip() or "api-token"
         parsed_cidrs = parse_allowed_cidrs(allowed_cidrs)
-        if ttl_seconds is not None and int(ttl_seconds) <= 0:
+        if ttl_seconds is not None and ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be a positive integer")
         with self._conn() as conn:
             row = conn.execute("SELECT id, org_role, active FROM principals WHERE id = ?", (principal_id,)).fetchone()
@@ -1085,8 +1089,8 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         n_b64 = (nonce or "").strip()
         if not ct or not n_b64:
             raise ValueError("ciphertext and nonce are required")
-        ttl = int(ttl_seconds)
-        views = int(max_views)
+        ttl = ttl_seconds
+        views = max_views
         if ttl < 60 or ttl > 2592000:
             raise ValueError("ttl_seconds must be between 60 and 2592000 (30 days)")
         if views < 1 or views > 100:
@@ -1932,7 +1936,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         action_like = f"{action.strip()}%" if action else None
         clean_vault = vault_name.strip() if vault_name else None
         clean_principal = principal_id.strip() if principal_id else None
-        since_val = int(since) if since is not None else None
+        since_val = since if since is not None else None
         row_limit = max(1, min(limit, 5000))
         with self._conn() as conn:
             rows = conn.execute(

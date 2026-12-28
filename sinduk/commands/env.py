@@ -590,7 +590,8 @@ def _build_run_child_env(
     )
     if layered is None:
         return None
-    parent_env = ({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}) if clean_env else os.environ.copy()
+    clean_parent = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
+    parent_env = clean_parent if clean_env else os.environ.copy()
     resolved = (
         resolve_env_interpolation(layered, fallback=parent_env, strict=strict_interpolate) if interpolate else layered
     )
