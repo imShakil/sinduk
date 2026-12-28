@@ -614,6 +614,7 @@ class SecretStore:
         )
         self._record_revision(new_id, label, encrypted, secret_type, now)
         self.conn.commit()
+        return new_id
 
     def get_secret(self, label):
         fernet = self.require_fernet()
