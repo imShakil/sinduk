@@ -359,3 +359,16 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
    sinduk org webhook create https://hooks.example.com/sinduk --events bundle.pushed,request.created,principal.offboarded
    ```
    Webhooks deliver metadata-only JSON events (never secret values) with optional HMAC-SHA256 `X-Sinduk-Signature` verification.
+
+---
+
+## 7. Browser Extension (`extension/` + `sinduk-nm`)
+
+1. Load `extension/` unpacked in Chrome/Edge (`chrome://extensions` → Developer mode → Load unpacked) and note the Extension ID.
+2. Register the local Native Messaging host manifest:
+   ```bash
+   sinduk browser install-host --chrome --extension-id <your_extension_id>
+   # Or for Firefox:
+   sinduk browser install-host --firefox
+   ```
+3. Unlock in the extension popup with your master password (optionally cached in the OS keychain). Keys stay strictly inside `sinduk-nm` memory and auto-lock on inactivity.

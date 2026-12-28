@@ -15,6 +15,7 @@ from .commands.server import server
 from .commands.org import org
 from .commands.env import project, env, run, identity, history, rollback, compact
 from .commands.device import device, recovery
+from .commands.browser import browser
 from .commands.login import login, logout
 from .commands.scan import scan
 from .commands.vault_tools import doctor, generate, trash
@@ -127,3 +128,6 @@ cli.add_command(generate)
 cli.add_command(doctor)
 cli.add_command(trash)
 cli.add_command(scan)
+
+# Browser Extension Host (Phase 9)
+cli.add_command(browser)

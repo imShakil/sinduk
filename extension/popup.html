@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Sinduk</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="Sinduk" width="20" height="20" />
+      <span class="brand-name">Sinduk</span>
+      <span id="statusBadge" class="badge badge-warn">Locked</span>
+    </div>
+    <div class="top-actions">
+      <button id="openWebBtn" type="button" class="btn btn-ghost btn-xs" title="Open full Sinduk Web UI">Web UI</button>
+      <button id="lockBtn" type="button" class="btn btn-ghost btn-xs hidden">Lock</button>
+    </div>
+  </header>
+
+  <div id="msgBanner" class="banner hidden" role="status"></div>
+
+  <section id="lockedView" class="view">
+    <h2>Unlock Vault</h2>
+    <p class="muted">Keys stay inside the local <code>sinduk-nm</code> host. Nothing is stored in browser storage.</p>
+    <label class="field">
+      <span>Master password</span>
+      <input id="masterPw" type="password" autocomplete="current-password" placeholder="Enter master password" />
+    </label>
+    <label class="field">
+      <span>OS Keychain cache (optional)</span>
+      <select id="rememberTtl">
+        <option value="0">Don't cache</option>
+        <option value="900">15 minutes</option>
+        <option value="3600">1 hour</option>
+        <option value="28800">8 hours</option>
+      </select>
+    </label>
+    <button id="unlockBtn" type="button" class="btn btn-primary btn-full">Unlock</button>
+    <div id="hostHint" class="hint hidden">
+      Native Messaging host not connected. Run:
+      <code id="installCmd"></code>
+    </div>
+  </section>
+
+  <section id="unlockedView" class="view hidden">
+    <nav class="tabs" aria-label="Extension sections">
+      <button type="button" class="tab active" data-tab="site">This site</button>
+      <button type="button" class="tab" data-tab="vault">Vault</button>
+      <button type="button" class="tab" data-tab="gen">Generator</button>
+      <button type="button" class="tab" data-tab="settings">Settings</button>
+    </nav>
+
+    <div id="tab-site" class="tab-panel active">
+      <div id="siteHost" class="site-host muted"></div>
+      <div id="siteMatches" class="list"></div>
+    </div>
+
+    <div id="tab-vault" class="tab-panel">
+      <div class="toolbar">
+        <input id="vaultSearch" type="search" placeholder="Search secrets, users, tags…" aria-label="Search vault" />
+        <button id="newItemBtn" type="button" class="btn btn-primary btn-xs">+ New</button>
+      </div>
+      <div class="filters">
+        <select id="vaultFilter" aria-label="Filter by vault"><option value="">All vaults</option></select>
+        <select id="typeFilter" aria-label="Filter by type">
+          <option value="">All types</option>
+          <option value="password">Password</option>
+          <option value="token">Token</option>
+          <option value="ssh">SSH</option>
+          <option value="note">Note</option>
+        </select>
+      </div>
+
+      <form id="itemForm" class="card hidden">
+        <div class="form-head">
+          <strong id="formTitle">New secret</strong>
+          <button id="cancelFormBtn" type="button" class="btn btn-ghost btn-xs">Cancel</button>
+        </div>
+        <select id="fVault" aria-label="Target vault"></select>
+        <select id="fType" aria-label="Secret type">
+          <option value="password">Password / Login</option>
+          <option value="token">API Token</option>
+          <option value="ssh">SSH Credential</option>
+          <option value="note">Secure Note</option>
+        </select>
+        <input id="fLabel" type="text" placeholder="Label (e.g. github, prod-api)" required />
+        <div id="fieldsPassword">
+          <input id="fUsername" type="text" placeholder="Username / Email" />
+          <input id="fPassword" type="password" placeholder="Password" />
+          <input id="fDomain" type="text" placeholder="Domain or URL (e.g. github.com)" />
+          <input id="fTotp" type="text" placeholder="TOTP secret or otpauth:// (optional)" />
+        </div>
+        <div id="fieldsToken" class="hidden">
+          <input id="fTokenSecret" type="password" placeholder="Token / API Key value" />
+          <input id="fTokenId" type="text" placeholder="Token ID / Key ID (optional)" />
+          <input id="fTokenDomain" type="text" placeholder="Associated domain (optional)" />
+        </div>
+        <div id="fieldsSsh" class="hidden">
+          <input id="fSshUser" type="text" placeholder="SSH user (e.g. ubuntu)" />
+          <input id="fSshHost" type="text" placeholder="SSH host / IP" />
+          <input id="fSshPort" type="number" value="22" placeholder="Port" />
+          <input id="fSshKey" type="text" placeholder="Key path (e.g. ~/.ssh/id_ed25519)" />
+          <input id="fSshPass" type="password" placeholder="Passphrase / password (optional)" />
+        </div>
+        <div id="fieldsNote" class="hidden">
+          <textarea id="fNoteBody" rows="3" placeholder="Secure note content"></textarea>
+        </div>
+        <input id="fTags" type="text" placeholder="Tags (comma-separated, optional)" />
+        <button id="saveFormBtn" type="submit" class="btn btn-primary btn-full">Save</button>
+      </form>
+
+      <div id="vaultList" class="list"></div>
+    </div>
+
+    <div id="tab-gen" class="tab-panel">
+      <div class="card">
+        <div class="gen-output" id="genValue">—</div>
+        <div class="gen-controls">
+          <label class="check"><input id="genPassphrase" type="checkbox" /> Diceware passphrase</label>
+          <label class="field">
+            <span id="genLenLabel">Length: 20</span>
+            <input id="genLength" type="range" min="8" max="64" value="20" />
+          </label>
+        </div>
+        <div class="row-actions">
+          <button id="regenBtn" type="button" class="btn btn-ghost btn-sm">Regenerate</button>
+          <button id="copyGenBtn" type="button" class="btn btn-primary btn-sm">Copy</button>
+          <button id="useGenBtn" type="button" class="btn btn-ghost btn-sm">Use in new item</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-settings" class="tab-panel">
+      <div class="card settings-card">
+        <label class="field">
+          <span>Auto-lock timeout (minutes)</span>
+          <input id="sAutoLock" type="number" min="1" max="480" value="15" />
+        </label>
+        <label class="check"><input id="sAutoTotp" type="checkbox" /> Auto-copy TOTP code on autofill</label>
+        <label class="check"><input id="sTokenDetect" type="checkbox" /> Detect copied API tokens and prompt to save</label>
+        <label class="field">
+          <span>Save behavior on login submit</span>
+          <select id="sAutoSaveMode">
+            <option value="prompt">Ask before saving (recommended)</option>
+            <option value="new_only">Auto-save new logins without prompt</option>
+            <option value="all">Auto-save new &amp; password updates</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Default save vault</span>
+          <select id="sDefaultVault"></select>
+        </label>
+        <label class="field">
+          <span>Local Web UI URL</span>
+          <input id="sWebUiUrl" type="url" value="http://127.0.0.1:5000" />
+        </label>
+        <label class="field">
+          <span>Ignored domains (comma-separated)</span>
+          <input id="sIgnoredDomains" type="text" placeholder="localhost, internal.dev" />
+        </label>
+        <button id="saveSettingsBtn" type="button" class="btn btn-primary btn-full">Save settings</button>
+      </div>
+    </div>
+  </section>
+
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

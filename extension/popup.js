@@ -1,0 +1,439 @@
+/* Popup controller for Sinduk MV3 extension. */
+
+let activeTab = null;
+let cachedVaults = [];
+let editingItem = null;
+let currentSettings = { ...DEFAULT_SETTINGS };
+
+function showMsg(text, isError = false) {
+  const el = document.getElementById("msgBanner");
+  el.textContent = text;
+  el.className = isError ? "banner error" : "banner";
+  setTimeout(() => { el.classList.add("hidden"); }, 3500);
+}
+
+async function copyText(val, label = "Copied") {
+  if (!val) return;
+  await navigator.clipboard.writeText(val);
+  showMsg(`${label} copied to clipboard.`);
+}
+
+function makeBtn(label, cls, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = `btn ${cls}`;
+  btn.textContent = label;
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+function setLockedUI(masterSet = true, hostError = "") {
+  document.getElementById("statusBadge").textContent = "Locked";
+  document.getElementById("statusBadge").className = "badge badge-warn";
+  document.getElementById("lockBtn").classList.add("hidden");
+  document.getElementById("lockedView").classList.remove("hidden");
+  document.getElementById("unlockedView").classList.add("hidden");
+  const hint = document.getElementById("hostHint");
+  if (hostError) {
+    document.getElementById("installCmd").textContent = `sinduk browser install-host --chrome --extension-id ${chrome.runtime.id}`;
+    hint.classList.remove("hidden");
+  } else if (!masterSet) {
+    document.getElementById("installCmd").textContent = "sinduk init";
+    hint.classList.remove("hidden");
+  } else {
+    hint.classList.add("hidden");
+  }
+}
+
+function populateVaultSelects(vaults) {
+  cachedVaults = vaults || [{ name: "personal", writable: true }];
+  const writable = cachedVaults.filter((v) => v.writable);
+  for (const id of ["vaultFilter", "fVault", "sDefaultVault"]) {
+    const sel = document.getElementById(id);
+    const prev = sel.value;
+    sel.replaceChildren();
+    if (id === "vaultFilter") {
+      sel.append(new Option("All vaults", ""));
+    }
+    const list = id === "vaultFilter" ? cachedVaults : writable;
+    for (const v of list) {
+      sel.append(new Option(v.name === "personal" ? "Personal Store" : v.name, v.name));
+    }
+    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+}
+
+async function fillIntoActiveTab(match) {
+  if (!activeTab?.id) return;
+  try {
+    const resp = await chrome.tabs.sendMessage(activeTab.id, {
+      type: "SINDUK_AUTOFILL",
+      match,
+      autoCopyTotp: Boolean(currentSettings.autoCopyTotp),
+    });
+    if (resp?.ok) {
+      showMsg(currentSettings.autoCopyTotp && match.has_totp ? "Filled login & copied TOTP." : "Filled login.");
+    } else {
+      showMsg(resp?.error || "Could not fill on this page.", true);
+    }
+  } catch {
+    showMsg("Reload the tab before autofilling.", true);
+  }
+}
+
+function renderSiteMatches(matches) {
+  const list = document.getElementById("siteMatches");
+  document.getElementById("siteHost").textContent = activeTab?.url ? getHostnameFromUrl(activeTab.url) || "Unsupported tab" : "";
+  list.replaceChildren();
+  if (!matches.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No saved logins match this site.";
+    list.append(empty);
+    return;
+  }
+  for (const m of matches) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = m.label;
+    const tag = document.createElement("span");
+    tag.className = "badge badge-ok";
+    tag.textContent = m.vault === "personal" ? "Personal" : m.vault;
+    head.append(title, tag);
+
+    const sub = document.createElement("div");
+    sub.className = "item-sub";
+    sub.textContent = `${m.username || "(no username)"} · ${m.match_kind}`;
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    actions.append(
+      makeBtn("Fill", "btn-primary btn-xs", () => { void fillIntoActiveTab(m); }),
+      makeBtn("User", "btn-ghost btn-xs", () => { void copyText(m.username, "Username"); }),
+      makeBtn("Pass", "btn-ghost btn-xs", () => { void copyText(m.password, "Password"); })
+    );
+    if (m.has_totp && m.totp_code) {
+      actions.append(
+        makeBtn(`TOTP ${m.totp_code} (${m.totp_remaining}s)`, "btn-ghost btn-xs", () => {
+          void copyText(m.totp_code, "TOTP code");
+        })
+      );
+    }
+    card.append(head, sub, actions);
+    list.append(card);
+  }
+}
+
+function itemSubtitle(item) {
+  if (item.type === "password") return `${item.username || "(no user)"} · ${item.domain || item.vault}`;
+  if (item.type === "ssh") return `${item.ssh_user || "user"}@${item.ssh_host || "host"}:${item.ssh_port || 22}`;
+  return `${item.type} · ${item.vault}`;
+}
+
+function itemPrimaryCopy(item) {
+  if (item.type === "ssh") {
+    const keyPart = item.ssh_key_path ? ` -i ${item.ssh_key_path}` : "";
+    const portPart = item.ssh_port && item.ssh_port !== 22 ? ` -p ${item.ssh_port}` : "";
+    return `ssh${portPart}${keyPart} ${item.ssh_user ? item.ssh_user + "@" : ""}${item.ssh_host}`;
+  }
+  return item.password || item.secret || "";
+}
+
+function renderVaultList(items) {
+  const list = document.getElementById("vaultList");
+  list.replaceChildren();
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No matching secrets found.";
+    list.append(empty);
+    return;
+  }
+  for (const item of items) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = item.label;
+    const badge = document.createElement("span");
+    badge.className = "badge badge-ok";
+    badge.textContent = `${item.type} · ${item.vault}`;
+    head.append(title, badge);
+
+    const sub = document.createElement("div");
+    sub.className = "item-sub";
+    sub.textContent = itemSubtitle(item);
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    actions.append(makeBtn(item.type === "ssh" ? "Copy SSH" : "Copy", "btn-ghost btn-xs", () => {
+      void copyText(itemPrimaryCopy(item), item.label);
+    }));
+    if (item.has_totp && item.totp_code) {
+      actions.append(makeBtn(`TOTP ${item.totp_code}`, "btn-ghost btn-xs", () => {
+        void copyText(item.totp_code, "TOTP");
+      }));
+    }
+    if (item.writable) {
+      actions.append(
+        makeBtn("Edit", "btn-ghost btn-xs", () => openItemForm(item)),
+        makeBtn("Trash", "btn-danger btn-xs", () => { void deleteItem(item); })
+      );
+    }
+    card.append(head, sub, actions);
+    list.append(card);
+  }
+}
+
+function toggleTypeFields() {
+  const t = document.getElementById("fType").value;
+  document.getElementById("fieldsPassword").classList.toggle("hidden", t !== "password");
+  document.getElementById("fieldsToken").classList.toggle("hidden", t !== "token");
+  document.getElementById("fieldsSsh").classList.toggle("hidden", t !== "ssh");
+  document.getElementById("fieldsNote").classList.toggle("hidden", t !== "note");
+}
+
+function openItemForm(item = null, prefillPassword = "") {
+  editingItem = item;
+  const form = document.getElementById("itemForm");
+  form.classList.remove("hidden");
+  document.getElementById("formTitle").textContent = item ? `Edit ${item.label}` : "New secret";
+  document.getElementById("fVault").value = item?.vault || currentSettings.defaultVault || "personal";
+  document.getElementById("fVault").disabled = Boolean(item);
+  document.getElementById("fType").value = item?.type || "password";
+  document.getElementById("fType").disabled = Boolean(item);
+  document.getElementById("fLabel").value = item?.label || "";
+  document.getElementById("fLabel").disabled = Boolean(item);
+  document.getElementById("fUsername").value = item?.username || "";
+  document.getElementById("fPassword").value = prefillPassword || item?.password || "";
+  document.getElementById("fDomain").value = item?.domain || getHostnameFromUrl(activeTab?.url || "");
+  document.getElementById("fTotp").value = item?.totp || "";
+  document.getElementById("fTokenSecret").value = item?.type === "token" ? item.secret || "" : "";
+  document.getElementById("fTokenId").value = "";
+  document.getElementById("fTokenDomain").value = item?.domain || "";
+  document.getElementById("fSshUser").value = item?.ssh_user || "";
+  document.getElementById("fSshHost").value = item?.ssh_host || "";
+  document.getElementById("fSshPort").value = String(item?.ssh_port || 22);
+  document.getElementById("fSshKey").value = item?.ssh_key_path || "";
+  document.getElementById("fSshPass").value = item?.type === "ssh" ? item.password || "" : "";
+  document.getElementById("fNoteBody").value = item?.type === "note" ? item.secret || "" : "";
+  document.getElementById("fTags").value = (item?.tags || []).join(", ");
+  toggleTypeFields();
+}
+
+function collectFormPayload() {
+  const type = document.getElementById("fType").value;
+  const tags = document.getElementById("fTags").value.split(",").map((s) => s.trim()).filter(Boolean);
+  const base = { vault: document.getElementById("fVault").value, label: document.getElementById("fLabel").value.trim(), type, tags };
+  if (type === "password") {
+    return {
+      ...base,
+      username: document.getElementById("fUsername").value.trim(),
+      password: document.getElementById("fPassword").value,
+      domain: document.getElementById("fDomain").value.trim(),
+      totp: document.getElementById("fTotp").value.trim(),
+    };
+  }
+  if (type === "token") {
+    return {
+      ...base,
+      secret: document.getElementById("fTokenSecret").value,
+      token_id: document.getElementById("fTokenId").value.trim(),
+      domain: document.getElementById("fTokenDomain").value.trim(),
+    };
+  }
+  if (type === "ssh") {
+    return {
+      ...base,
+      ssh_user: document.getElementById("fSshUser").value.trim(),
+      ssh_host: document.getElementById("fSshHost").value.trim(),
+      ssh_port: Number(document.getElementById("fSshPort").value || 22),
+      ssh_key_path: document.getElementById("fSshKey").value.trim(),
+      password: document.getElementById("fSshPass").value,
+    };
+  }
+  return { ...base, notes: document.getElementById("fNoteBody").value };
+}
+
+async function deleteItem(item) {
+  try {
+    await sendHost("delete_item", { vault: item.vault, id: item.id });
+    showMsg(`Moved ${item.label} to trash.`);
+    await refreshVaultList();
+  } catch (e) {
+    showMsg(e.message, true);
+  }
+}
+
+async function refreshVaultList() {
+  const res = await sendHost("list_items", {
+    vault: document.getElementById("vaultFilter").value,
+    item_type: document.getElementById("typeFilter").value,
+    query: document.getElementById("vaultSearch").value.trim(),
+  });
+  renderVaultList(res.items || []);
+}
+
+async function refreshUnlockedData() {
+  const res = await sendHost("status");
+  if (!res.unlocked) {
+    setLockedUI(res.master_set);
+    return;
+  }
+  document.getElementById("statusBadge").textContent = "Unlocked";
+  document.getElementById("statusBadge").className = "badge badge-ok";
+  document.getElementById("lockBtn").classList.remove("hidden");
+  document.getElementById("lockedView").classList.add("hidden");
+  document.getElementById("unlockedView").classList.remove("hidden");
+  populateVaultSelects(res.vaults);
+  document.getElementById("sDefaultVault").value = currentSettings.defaultVault || "personal";
+
+  if (activeTab?.url) {
+    const matchRes = await sendHost("match_tab", { url: activeTab.url }).catch(() => ({ matches: [] }));
+    renderSiteMatches(matchRes.matches || []);
+  }
+  await refreshVaultList();
+}
+
+async function regenerateValue() {
+  const passphrase = document.getElementById("genPassphrase").checked;
+  const val = Number(document.getElementById("genLength").value);
+  document.getElementById("genLenLabel").textContent = passphrase ? `Words: ${val}` : `Length: ${val}`;
+  const res = await sendHost("generate_password", passphrase ? { passphrase: true, words: val } : { length: val });
+  document.getElementById("genValue").textContent = res.value;
+}
+
+function populateSettingsUI() {
+  document.getElementById("sAutoLock").value = String(currentSettings.autoLockMinutes);
+  document.getElementById("sAutoTotp").checked = Boolean(currentSettings.autoCopyTotp);
+  document.getElementById("sTokenDetect").checked = Boolean(currentSettings.tokenDetectionEnabled);
+  document.getElementById("sAutoSaveMode").value = currentSettings.autoSaveMode || "prompt";
+  document.getElementById("sWebUiUrl").value = currentSettings.webUiUrl || "http://127.0.0.1:5000";
+  document.getElementById("sIgnoredDomains").value = (currentSettings.ignoredDomains || []).join(", ");
+}
+
+async function initPopup() {
+  currentSettings = await loadSettings();
+  populateSettingsUI();
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  activeTab = tab || null;
+  try {
+    await refreshUnlockedData();
+    await regenerateValue();
+  } catch (e) {
+    setLockedUI(true, e.message);
+  }
+}
+
+document.getElementById("unlockBtn").addEventListener("click", async () => {
+  try {
+    const pw = document.getElementById("masterPw").value;
+    const ttl = Number(document.getElementById("rememberTtl").value || 0);
+    await sendHost("unlock", {
+      password: pw,
+      remember_ttl: ttl || null,
+      idle_timeout_seconds: currentSettings.autoLockMinutes * 60,
+    });
+    document.getElementById("masterPw").value = "";
+    await refreshUnlockedData();
+    await regenerateValue();
+  } catch (e) {
+    showMsg(e.message, true);
+  }
+});
+
+document.getElementById("masterPw").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") document.getElementById("unlockBtn").click();
+});
+
+document.getElementById("lockBtn").addEventListener("click", async () => {
+  await sendHost("lock", { clear_keychain: true }).catch(() => {});
+  setLockedUI(true);
+});
+
+document.getElementById("openWebBtn").addEventListener("click", () => {
+  void chrome.tabs.create({ url: currentSettings.webUiUrl || "http://127.0.0.1:5000" });
+});
+
+for (const btn of document.querySelectorAll(".tab")) {
+  btn.addEventListener("click", () => {
+    for (const b of document.querySelectorAll(".tab")) b.classList.remove("active");
+    for (const p of document.querySelectorAll(".tab-panel")) p.classList.remove("active");
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+}
+
+document.getElementById("newItemBtn").addEventListener("click", () => openItemForm(null));
+document.getElementById("cancelFormBtn").addEventListener("click", () => {
+  document.getElementById("itemForm").classList.add("hidden");
+  editingItem = null;
+});
+document.getElementById("fType").addEventListener("change", toggleTypeFields);
+
+document.getElementById("itemForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const payload = collectFormPayload();
+    if (editingItem) {
+      await sendHost("update_item", { ...payload, id: editingItem.id });
+      showMsg(`Updated ${editingItem.label}.`);
+    } else {
+      await sendHost("save_item", payload);
+      showMsg(`Saved ${payload.label}.`);
+    }
+    document.getElementById("itemForm").classList.add("hidden");
+    editingItem = null;
+    await refreshUnlockedData();
+  } catch (err) {
+    showMsg(err.message, true);
+  }
+});
+
+for (const id of ["vaultSearch", "vaultFilter", "typeFilter"]) {
+  document.getElementById(id).addEventListener("input", () => { void refreshVaultList(); });
+}
+
+document.getElementById("genPassphrase").addEventListener("change", () => {
+  const slider = document.getElementById("genLength");
+  const isPhrase = document.getElementById("genPassphrase").checked;
+  slider.min = isPhrase ? "3" : "8";
+  slider.max = isPhrase ? "12" : "64";
+  slider.value = isPhrase ? "4" : "20";
+  void regenerateValue();
+});
+document.getElementById("genLength").addEventListener("input", () => { void regenerateValue(); });
+document.getElementById("regenBtn").addEventListener("click", () => { void regenerateValue(); });
+document.getElementById("copyGenBtn").addEventListener("click", () => {
+  void copyText(document.getElementById("genValue").textContent, "Generated secret");
+});
+document.getElementById("useGenBtn").addEventListener("click", () => {
+  const val = document.getElementById("genValue").textContent;
+  document.querySelector('[data-tab="vault"]').click();
+  openItemForm(null, val);
+});
+
+document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
+  const mins = Math.max(1, Number(document.getElementById("sAutoLock").value || 15));
+  const ignored = document.getElementById("sIgnoredDomains").value
+    .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  currentSettings = await saveSettings({
+    autoLockMinutes: mins,
+    autoCopyTotp: document.getElementById("sAutoTotp").checked,
+    tokenDetectionEnabled: document.getElementById("sTokenDetect").checked,
+    autoSaveMode: document.getElementById("sAutoSaveMode").value,
+    defaultVault: document.getElementById("sDefaultVault").value || "personal",
+    webUiUrl: document.getElementById("sWebUiUrl").value.trim() || "http://127.0.0.1:5000",
+    ignoredDomains: ignored,
+  });
+  await sendHost("set_idle_timeout", { seconds: mins * 60 }).catch(() => {});
+  showMsg("Settings saved.");
+});
+
+queueMicrotask(() => { void initPopup(); });
