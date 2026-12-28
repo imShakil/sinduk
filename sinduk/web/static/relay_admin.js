@@ -70,13 +70,60 @@ function makeRow(cells) {
 async function api(path, opts = {}) {
   const headers = {
     "Content-Type": "application/json",
-    "Authorization": "Bearer " + adminToken,
     ...opts.headers,
   };
+  if (adminToken && !headers.Authorization) headers.Authorization = "Bearer " + adminToken;
   const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
   return data;
+}
+
+function principalNameCell(x) {
+  const td = document.createElement("td");
+  td.append(UI.el("div", { textContent: x.name || "" }));
+  if (x.email || x.idp_issuer) {
+    const bits = [];
+    if (x.email) bits.push(x.email);
+    if (x.idp_issuer) {
+      bits.push(String(x.idp_issuer).includes("accounts.google.com") ? "Google verified" : "SSO verified");
+    }
+    td.append(UI.el("div", { className: "sub-meta", textContent: bits.join(" · ") }));
+  }
+  return td;
+}
+
+function principalActionsCell(x, canOffboard, canSetPassword) {
+  const td = document.createElement("td");
+  const wrap = document.createElement("div");
+  wrap.className = "row-actions";
+  if (canSetPassword(x)) {
+    wrap.append(UI.button("Password", "btn-ghost btn-xs", () => setPrincipalPassword(x)));
+  }
+  if (canOffboard(x)) {
+    wrap.append(UI.button("Offboard", "btn-danger btn-xs", () => offboard(x)));
+  }
+  if (wrap.childElementCount) td.append(wrap);
+  return td;
+}
+
+function setConnectedUI(who) {
+  const badge = document.getElementById("connBadge");
+  badge.className = "badge badge-ok";
+  badge.textContent = "Connected";
+  document.getElementById("statusText").textContent = `${who.name} (${ROLES[who.org_role] || "no role"})`;
+  document.getElementById("authCard")?.classList.add("hidden");
+  document.getElementById("logoutBtn")?.classList.remove("hidden");
+}
+
+function setSignedOutUI(statusMsg = "Enter an org admin token or sign in to connect") {
+  const badge = document.getElementById("connBadge");
+  badge.className = "badge badge-warn";
+  badge.textContent = "Not connected";
+  document.getElementById("statusText").textContent = statusMsg;
+  document.getElementById("addPrincipalBtn").disabled = true;
+  document.getElementById("authCard")?.classList.remove("hidden");
+  document.getElementById("logoutBtn")?.classList.add("hidden");
 }
 
 const byName = (a, b) => a.localeCompare(b);
@@ -174,11 +221,11 @@ async function refreshAll() {
     renderPickers(acls);
     const vaultsOf = (id) => acls.filter((x) => x.principal_id === id).map((x) => x.vault_id).sort(byName).join(", ");
     const canOffboard = (x) => canManage && x.active && x.org_role !== "owner" && (x.org_role !== "org_admin" || me.org_role === "owner");
+    const canSetPassword = (x) => x.active && x.kind === "person" && (
+      x.id === me.principal_id || me.org_role === "owner" || (me.org_role === "org_admin" && x.org_role !== "owner" && x.org_role !== "org_admin")
+    );
 
-    const badge = document.getElementById("connBadge");
-    badge.className = "badge badge-ok";
-    badge.textContent = "Connected";
-    document.getElementById("statusText").textContent = `${me.name} (${ROLES[me.org_role] || "no role"})`;
+    setConnectedUI(me);
 
     const activePrincipals = principals.filter((x) => x.active).length;
     const pendingOff = offboarding.filter((x) => x.status === "pending").length;
@@ -199,12 +246,12 @@ async function refreshAll() {
       ...(principals.length
         ? principals.map((x) =>
             makeRow([
-              textCell(x.name),
+              principalNameCell(x),
               textCell(x.kind === "machine" ? "Machine (CI)" : ROLES[x.org_role] || x.org_role),
               textCell(vaultsOf(x.id) || "None"),
               badgeCell(x.active ? "active" : "inactive", x.active ? "Active" : "Offboarded"),
               idCell(x.id),
-              canOffboard(x) ? actionCell("Offboard", "btn-danger", () => offboard(x)) : textCell(""),
+              principalActionsCell(x, canOffboard, canSetPassword),
             ])
           )
         : [emptyRow(6, "No one here yet.")])
@@ -262,8 +309,65 @@ async function refreshAll() {
     badge.className = "badge badge-bad";
     badge.textContent = "Not connected";
     document.getElementById("statusText").textContent = err.message;
+    document.getElementById("addPrincipalBtn").disabled = true;
+    document.getElementById("authCard")?.classList.remove("hidden");
+    document.getElementById("logoutBtn")?.classList.add("hidden");
     showBanner("err", "Failed to load console data: " + err.message);
   }
+}
+
+async function setPrincipalPassword(principal) {
+  const next = await UI.openDialog((close) => {
+    const pw = UI.el("input", {
+      type: "password",
+      id: "pwNext",
+      minlength: "8",
+      autocomplete: "new-password",
+      placeholder: "New password (min 8 chars)",
+    });
+    const confirm = UI.el("input", {
+      type: "password",
+      id: "pwConfirm",
+      minlength: "8",
+      autocomplete: "new-password",
+      placeholder: "Confirm password",
+    });
+    const error = UI.el("div", { className: "alert alert-error hidden" });
+    const submit = () => {
+      if (pw.value.length < 8) {
+        error.textContent = "Password must be at least 8 characters.";
+        error.classList.remove("hidden");
+        return pw.focus();
+      }
+      if (pw.value !== confirm.value) {
+        error.textContent = "Passwords do not match.";
+        error.classList.remove("hidden");
+        return confirm.focus();
+      }
+      return close(pw.value);
+    };
+    confirm.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    return [
+      UI.el("h2", { textContent: `Set relay password for ${principal.name}` }),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "pwNext", textContent: "Password" }), pw),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "pwConfirm", textContent: "Confirm password" }), confirm),
+      error,
+      UI.el(
+        "div",
+        { className: "ui-dialog-actions" },
+        UI.button("Cancel", "btn-ghost", () => close(null)),
+        UI.button("Save password", "btn-primary", submit)
+      ),
+    ];
+  });
+  if (!next) return;
+  try {
+    await api("/api/v2/org/principals/" + encodeURIComponent(principal.id) + "/password", {
+      method: "POST",
+      body: JSON.stringify({ password: next }),
+    });
+    showBanner("ok", `Updated relay password for ${principal.name}.`);
+  } catch (err) { showBanner("err", err.message); }
 }
 
 async function offboard(principal) {
@@ -352,12 +456,110 @@ async function connect() {
   await refreshAll();
 }
 
+async function passwordLogin() {
+  const identifier = document.getElementById("loginIdentifier").value.trim();
+  const password = document.getElementById("loginPassword").value;
+  if (!identifier || !password) {
+    return showBanner("err", "Enter email or username and password.");
+  }
+  try {
+    const res = await api("/api/v2/auth/login", {
+      method: "POST",
+      headers: {},
+      body: JSON.stringify({ identifier, password }),
+    });
+    adminToken = res.token || "";
+    document.getElementById("loginPassword").value = "";
+    document.getElementById("tokenInput").value = "";
+    document.getElementById("banner").classList.remove("show");
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+}
+
+async function logout() {
+  if (adminToken) {
+    await api("/api/v2/auth/logout", { method: "POST" }).catch(() => {});
+  }
+  adminToken = "";
+  cachedAudit = [];
+  cachedPeople = [];
+  me = {};
+  document.getElementById("tokenInput").value = "";
+  document.getElementById("loginPassword").value = "";
+  for (const id of ["statPrincipals", "statOffboarding", "statDevices", "statAcls"]) {
+    document.getElementById(id).textContent = "—";
+  }
+  for (const id of ["cntPeople", "cntOffboard", "cntDevices", "cntAcls", "cntAudit"]) {
+    document.getElementById(id).textContent = "0";
+  }
+  document.getElementById("principalsBody").replaceChildren(emptyRow(6, "Connect with an org admin token to load principals."));
+  document.getElementById("offboardingBody").replaceChildren(emptyRow(5, "No offboarding records."));
+  document.getElementById("devicesBody").replaceChildren(emptyRow(5, "No registered devices."));
+  document.getElementById("aclBody").replaceChildren(emptyRow(4, "No one has access to a vault yet."));
+  document.getElementById("auditBody").replaceChildren(emptyRow(5, "No matching audit entries."));
+  setSignedOutUI("Signed out");
+  showBanner("ok", "Signed out.");
+}
+
+async function initAuth() {
+  const params = new URLSearchParams(location.search);
+  const oidcErr = params.get("oidc_error");
+  const oidcCode = params.get("oidc_code");
+  if (oidcErr || oidcCode) {
+    history.replaceState(null, "", location.pathname);
+  }
+  if (oidcErr) {
+    showBanner("err", oidcErr);
+  } else if (oidcCode) {
+    try {
+      const res = await fetch("/api/v2/auth/oidc/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: oidcCode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      adminToken = data.token || "";
+      document.getElementById("tokenInput").value = "";
+      await refreshAll();
+    } catch (err) { showBanner("err", err.message); }
+  }
+
+  try {
+    const res = await fetch("/api/v2/auth/methods");
+    if (!res.ok) return;
+    const methods = await res.json();
+    const pwEnabled = Boolean(methods.password);
+    const oidcEnabled = Boolean(methods.oidc?.enabled);
+    document.getElementById("passwordAuthBox")?.classList.toggle("hidden", !pwEnabled);
+    document.getElementById("ssoAuthBox")?.classList.toggle("hidden", !oidcEnabled);
+    if (oidcEnabled) {
+      const btn = document.getElementById("ssoLoginBtn");
+      btn.textContent = methods.oidc.label || (methods.oidc.provider === "google" ? "Sign in with Google" : "Sign in with SSO");
+    }
+    if (!pwEnabled && !oidcEnabled) {
+      document.getElementById("authSubtitle").textContent = "Paste an admin bearer token above to connect.";
+    }
+  } catch { /* keep default form usable if endpoint unavailable */ }
+}
+
 UI.renderIcons();
 UI.initTheme();
 UI.bindActions();
 document.getElementById("connectBtn").addEventListener("click", connect);
+document.getElementById("logoutBtn").addEventListener("click", logout);
+document.getElementById("passwordLoginBtn").addEventListener("click", passwordLogin);
+document.getElementById("ssoLoginBtn").addEventListener("click", () => { location.assign("/api/v2/auth/oidc/start"); });
+for (const id of ["loginIdentifier", "loginPassword"]) {
+  document.getElementById(id).addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void passwordLogin();
+  });
+}
 document.getElementById("refreshBtn").addEventListener("click", refreshAll);
 document.getElementById("auditFilter").addEventListener("input", renderAudit);
+queueMicrotask(() => {
+  void initAuth();
+});
 
 /** Rows of "vault + access" inputs for the Add dialog. */
 function accessRow() {
@@ -375,6 +577,19 @@ function accessRow() {
 function askNewPerson() {
   return UI.openDialog((close) => {
     const name = UI.el("input", { type: "text", id: "newName", placeholder: "e.g. Alice, or ci-prod", autocomplete: "off" });
+    const email = UI.el("input", {
+      type: "email",
+      id: "newEmail",
+      placeholder: "alice@example.com (optional, enables SSO invite)",
+      autocomplete: "email",
+    });
+    const password = UI.el("input", {
+      type: "password",
+      id: "newPassword",
+      placeholder: "Optional initial relay password (min 8 chars)",
+      autocomplete: "new-password",
+    });
+    const issueToken = UI.el("input", { type: "checkbox", id: "newIssueToken", checked: true });
     const role = UI.el(
       "select",
       { id: "newRole" },
@@ -394,13 +609,28 @@ function askNewPerson() {
         error.classList.remove("hidden");
         return name.focus();
       }
-      return close({ name: name.value.trim(), role: role.value, access });
+      if (password.value && password.value.length < 8) {
+        error.textContent = "Password must be at least 8 characters.";
+        error.classList.remove("hidden");
+        return password.focus();
+      }
+      return close({
+        name: name.value.trim(),
+        role: role.value,
+        email: email.value.trim(),
+        password: password.value,
+        issueToken: Boolean(issueToken.checked),
+        access,
+      });
     };
     name.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
     return [
-      UI.el("h2", { textContent: "Add a person or machine" }),
+      UI.el("h2", { textContent: "Add or invite a person or machine" }),
       UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newName", textContent: "Name" }), name),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newEmail", textContent: "Email (for invite / SSO)" }), email),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newPassword", textContent: "Initial relay password (optional)" }), password),
       UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newRole", textContent: "Role" }), role),
+      UI.el("label", { className: "check-row", htmlFor: "newIssueToken" }, issueToken, UI.el("span", { textContent: "Issue initial bearer token now" })),
       UI.el(
         "fieldset",
         { className: "field" },
@@ -418,26 +648,35 @@ document.getElementById("addPrincipalBtn").addEventListener("click", async () =>
   const person = await askNewPerson();
   if (!person) return;
   try {
+    const payload = {
+      name: person.name,
+      kind: person.role === "machine" ? "machine" : "person",
+      org_role: person.role,
+      issue_token: person.issueToken,
+    };
+    if (person.email) payload.email = person.email;
+    if (person.password) payload.password = person.password;
     const res = await api("/api/v2/org/principals", {
       method: "POST",
-      body: JSON.stringify({
-        name: person.name,
-        kind: person.role === "machine" ? "machine" : "person",
-        org_role: person.role,
-      }),
+      body: JSON.stringify(payload),
     });
     // The token can't be fetched again, so a failed grant must not hide it
     const failed = [];
     for (const { vault, perm } of person.access) {
       await grantAccess(vault, res.principal.id, perm).catch((err) => failed.push(`${vault}: ${err.message}`));
     }
-    await UI.showOnce({
-      title: `Send this to ${res.principal.name}`,
-      message: "Run this on their computer to connect. It contains their personal access token, so send it privately. "
-        + "It can't be shown again.",
-      value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
-    });
+    if (res.token) {
+      await UI.showOnce({
+        title: `Send this to ${res.principal.name}`,
+        message: "Run this on their computer to connect. It contains their personal access token, so send it privately. "
+          + "It can't be shown again.",
+        value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
+      });
+    }
     await refreshAll();
+    if (!res.token && !failed.length) {
+      showBanner("ok", `Invited ${res.principal.name} (no static bearer token issued).`);
+    }
     if (failed.length) showBanner("err", "Some access was not granted. " + failed.join("; "));
     else if (person.role === "member" && person.access.length) {
       showBanner("ok", `${res.principal.name} can now sync. To read secrets, a vault admin must also add their Sinduk ID to the vault.`);

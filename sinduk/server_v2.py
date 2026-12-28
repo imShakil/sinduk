@@ -4,20 +4,34 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import os
+import secrets
 import sqlite3
 import threading
 import time
+import urllib.parse
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import wraps
-from typing import Protocol
+from typing import Any, Protocol
 
-from flask import Flask, Response, g, has_request_context, jsonify, request, send_from_directory
+from flask import Flask, Response, g, has_request_context, jsonify, redirect, request, send_from_directory
 
 from .core.offboarding import bundle_genesis_hash, removal_verified
 from .core.transport import TransportError, validate_vault_id
 from .log import get_logger
+from .server_auth import (
+    AuthSettings,
+    OIDCClient,
+    RelayLoginThrottle,
+    auth_settings_from_env,
+    build_pkce_pair,
+    dummy_password_verify,
+    hash_password,
+    is_safe_cli_callback,
+    verify_password,
+)
 from .server_storage import (
     ACL_PERMS,
     ORG_ROLES,
@@ -49,6 +63,12 @@ _ERR_INVALID_VAULT_ID = "Invalid vault_id"
 _ERR_VAULT_NOT_FOUND = "Vault not found"
 _ERR_FORBIDDEN = "Forbidden"
 _ERR_OWNER_ONLY_ROLE = "Only org owner can assign owner or org_admin"
+_ERR_DEACTIVATED = "Account is deactivated"
+_ERR_OIDC_DISABLED = "OIDC SSO is not configured on this relay"
+_ORG_AUDIT_VAULT = "_org"
+_AUDIT_LOGIN_FAILED = "auth.login.failed"
+_AUDIT_LOGIN_PW = "auth.login.password"
+_AUDIT_PRINCIPAL_PW = "org.principal.password"
 _DEFAULT_RATE_LIMIT_MAX = 120
 _DEFAULT_RATE_LIMIT_WINDOW = 60
 logger = get_logger("sinduk.server_v2")
@@ -64,6 +84,9 @@ class AuthIdentity:
     org_role: str | None
     token_label: str
     token_hash: str
+    email: str | None = None
+    expires_at: int | None = None
+    auth_method: str = "static"
 
 
 class AuthProvider(Protocol):
@@ -83,24 +106,32 @@ class BearerTokenAuthProvider:
     def authenticate(self, token: str) -> AuthIdentity | None:
         if not token:
             return None
+        now = int(time.time())
         candidate_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with self.db._get_conn() as conn:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute("""
+            rows = conn.execute(
+                """
                 SELECT t.token_hash, t.name AS token_label, t.principal_id,
-                       p.kind, p.name, p.org_role, p.active AS principal_active
+                       t.expires_at, t.auth_method,
+                       p.kind, p.name, p.org_role, p.email, p.active AS principal_active
                 FROM tokens t
                 LEFT JOIN principals p ON p.id = t.principal_id
                 LEFT JOIN devices d ON d.id = t.device_id
                 WHERE t.active = 1
+                  AND (t.expires_at IS NULL OR t.expires_at > ?)
                   AND (t.device_id IS NULL OR d.status = 'active')
-                """).fetchall()
+                """,
+                (now,),
+            ).fetchall()
 
         matched = None
         for row in rows:
             if hmac.compare_digest(candidate_hash, row["token_hash"]):
                 matched = row
         if matched is None:
+            return None
+        if matched["expires_at"] is not None and int(matched["expires_at"]) <= now:
             return None
 
         principal_id = matched["principal_id"]
@@ -114,6 +145,9 @@ class BearerTokenAuthProvider:
             org_role=matched["org_role"],
             token_label=matched["token_label"],
             token_hash=matched["token_hash"],
+            email=matched["email"],
+            expires_at=matched["expires_at"],
+            auth_method=matched["auth_method"] or "static",
         )
 
 
@@ -179,8 +213,21 @@ class SyncServerV2Store:
     def init_schema(self) -> None:
         self.meta.init_schema()
 
-    def bootstrap_owner(self, name: str, token_label: str | None = None) -> dict:
-        return self.meta.bootstrap_owner(name=name, token_label=token_label)
+    def bootstrap_owner(
+        self,
+        name: str,
+        token_label: str | None = None,
+        email: str | None = None,
+        password_hash: str | None = None,
+        issue_token: bool = True,
+    ) -> dict:
+        return self.meta.bootstrap_owner(
+            name=name,
+            token_label=token_label,
+            email=email,
+            password_hash=password_hash,
+            issue_token=issue_token,
+        )
 
     def recover_owner_token(self, token_label: str | None = None) -> dict:
         return self.meta.recover_owner_token(token_label=token_label)
@@ -192,8 +239,98 @@ class SyncServerV2Store:
         org_role: str,
         issue_token: bool = True,
         token_label: str | None = None,
+        email: str | None = None,
+        password_hash: str | None = None,
     ) -> dict:
-        return self.meta.create_principal(kind, name, org_role, issue_token=issue_token, token_label=token_label)
+        return self.meta.create_principal(
+            kind,
+            name,
+            org_role,
+            issue_token=issue_token,
+            token_label=token_label,
+            email=email,
+            password_hash=password_hash,
+        )
+
+    def ensure_env_owner(self, settings: AuthSettings) -> dict | None:
+        """Optionally create the initial active org owner from SINDUK_OWNER_EMAIL / SINDUK_OWNER_PASSWORD."""
+        if not settings.owner_password:
+            return None
+        if any(p["org_role"] == "owner" and p["active"] for p in self.list_principals()):
+            return None
+        return self.bootstrap_owner(
+            name=settings.owner_name,
+            email=settings.owner_email or None,
+            password_hash=hash_password(settings.owner_password),
+            issue_token=False,
+        )
+
+    def set_principal_password(self, principal_id: str, password_hash: str) -> None:
+        self.meta.set_principal_password(principal_id, password_hash)
+
+    def get_principal_auth_by_identifier(self, identifier: str) -> dict | None:
+        return self.meta.get_principal_auth_by_identifier(identifier)
+
+    def issue_session_token(
+        self, principal_id: str, label: str, ttl_seconds: int | None, auth_method: str
+    ) -> dict[str, Any]:
+        return self.meta.issue_session_token(principal_id, label, ttl_seconds, auth_method)
+
+    def revoke_token_by_hash(self, token_hash: str) -> bool:
+        return self.meta.revoke_token_by_hash(token_hash)
+
+    def resolve_or_bind_oidc_principal(
+        self,
+        issuer: str,
+        subject: str,
+        email: str,
+        email_verified: bool,
+        display_name: str,
+        owner_email: str = "",
+        admin_emails: frozenset[str] = frozenset(),
+    ) -> dict:
+        return self.meta.resolve_or_bind_oidc_principal(
+            issuer=issuer,
+            subject=subject,
+            email=email,
+            email_verified=email_verified,
+            display_name=display_name,
+            owner_email=owner_email,
+            admin_emails=admin_emails,
+        )
+
+    def bind_principal_email(self, principal_id: str, email: str, clear_idp: bool = False) -> dict:
+        return self.meta.bind_principal_email(principal_id, email, clear_idp=clear_idp)
+
+    def create_oidc_state(self, **kwargs) -> None:
+        self.meta.create_oidc_state(**kwargs)
+
+    def pop_oidc_state(self, state: str) -> dict | None:
+        return self.meta.pop_oidc_state(state)
+
+    def create_oidc_exchange_code(
+        self, code: str, principal_id: str, auth_method: str, label: str, ttl_seconds: int = 60
+    ) -> None:
+        self.meta.create_oidc_exchange_code(code, principal_id, auth_method, label, ttl_seconds=ttl_seconds)
+
+    def consume_oidc_exchange_code(self, code: str) -> dict | None:
+        return self.meta.consume_oidc_exchange_code(code)
+
+    def create_oidc_device_code(
+        self, device_code: str, user_code: str, ttl_seconds: int = 600, interval_seconds: int = 3
+    ) -> dict:
+        return self.meta.create_oidc_device_code(
+            device_code, user_code, ttl_seconds=ttl_seconds, interval_seconds=interval_seconds
+        )
+
+    def get_oidc_device_by_user_code(self, user_code: str) -> dict | None:
+        return self.meta.get_oidc_device_by_user_code(user_code)
+
+    def approve_oidc_device_code(self, device_code: str, principal_id: str) -> bool:
+        return self.meta.approve_oidc_device_code(device_code, principal_id)
+
+    def poll_oidc_device_code(self, device_code: str) -> dict | None:
+        return self.meta.poll_oidc_device_code(device_code)
 
     def list_principals(self) -> list[dict]:
         return self.meta.list_principals()
@@ -288,7 +425,12 @@ class SyncServerV2Store:
         detail: str = "",
         ip: str | None = None,
     ) -> None:
-        resolved_ip = ip if ip is not None else ((request.remote_addr or "") if has_request_context() else "")
+        if ip is not None:
+            resolved_ip = ip
+        elif has_request_context():
+            resolved_ip = request.remote_addr or ""
+        else:
+            resolved_ip = ""
         self.meta.log_audit(action, vault_name, token_label, principal_id=principal_id, detail=detail, ip=resolved_ip)
 
     def list_audit(self, limit: int = 100) -> list[dict]:
@@ -769,11 +911,22 @@ def _handle_create_principal(store: SyncServerV2Store):
     kind = str(data.get("kind", "person")).strip()
     name = str(data.get("name", "")).strip()
     org_role = str(data.get("org_role", "member")).strip()
+    email = str(data.get("email") or "").strip() or None
+    raw_password = str(data.get("password") or "")
+    issue_token = bool(data.get("issue_token", True))
     if org_role in ("owner", "org_admin") and identity.org_role != "owner":
         return jsonify({"error": _ERR_OWNER_ONLY_ROLE}), 403
 
+    pw_hash = hash_password(raw_password) if raw_password else None
     try:
-        created = store.create_principal(kind=kind, name=name, org_role=org_role, issue_token=True)
+        created = store.create_principal(
+            kind=kind,
+            name=name,
+            org_role=org_role,
+            issue_token=issue_token,
+            email=email,
+            password_hash=pw_hash,
+        )
     except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
 
@@ -785,6 +938,59 @@ def _handle_create_principal(store: SyncServerV2Store):
         f"{created['principal']['id']}:{org_role}",
     )
     return jsonify(created), 201
+
+
+def _can_edit_principal_secret(identity: AuthIdentity, target: dict) -> bool:
+    if identity.principal_id and identity.principal_id == target["id"]:
+        return True
+    if not _can_manage_org_principals(identity):
+        return False
+    if target["org_role"] in ("owner", "org_admin") and identity.org_role != "owner":
+        return False
+    return True
+
+
+def _handle_set_principal_password(store: SyncServerV2Store, principal_id: str):
+    identity: AuthIdentity = g.v2_identity
+    target = store.get_principal(principal_id)
+    if target is None:
+        return jsonify({"error": f"Principal not found: {principal_id}"}), 404
+    if not _can_edit_principal_secret(identity, target):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    data = request.get_json(silent=True) or {}
+    password = str(data.get("password") or "")
+    if len(password) < 8:
+        return jsonify({"error": "Password must be at least 8 characters"}), 400
+    try:
+        store.set_principal_password(principal_id, hash_password(password))
+    except (ValueError, LookupError) as e:
+        return jsonify({"error": str(e)}), 400
+    store.log_audit(_AUDIT_PRINCIPAL_PW, _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, principal_id)
+    return jsonify({"status": "ok", "principal_id": principal_id}), 200
+
+
+def _handle_bind_principal_email(store: SyncServerV2Store, principal_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    target = store.get_principal(principal_id)
+    if target is None:
+        return jsonify({"error": f"Principal not found: {principal_id}"}), 404
+    if target["org_role"] in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email") or "").strip()
+    clear_idp = bool(data.get("clear_idp", False))
+    try:
+        updated = store.bind_principal_email(principal_id, email, clear_idp=clear_idp)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit("org.principal.email", "_org", identity.token_label, identity.principal_id, principal_id)
+    return jsonify({"principal": updated}), 200
 
 
 def _handle_update_principal_role(store: SyncServerV2Store, principal_id: str):
@@ -1016,6 +1222,16 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     def update_principal_role_route(principal_id: str):
         return _handle_update_principal_role(store, principal_id)
 
+    @app.route("/api/v2/org/principals/<principal_id>/password", methods=["POST"])
+    @require_auth
+    def set_principal_password_route(principal_id: str):
+        return _handle_set_principal_password(store, principal_id)
+
+    @app.route("/api/v2/org/principals/<principal_id>/email", methods=["POST"])
+    @require_auth
+    def bind_principal_email_route(principal_id: str):
+        return _handle_bind_principal_email(store, principal_id)
+
     @app.route("/api/v2/org/audit", methods=["GET"])
     @require_auth
     def list_audit_route():
@@ -1089,23 +1305,356 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
         return send_from_directory(ADMIN_ASSETS_DIR, name)
 
 
-def register_v2_routes(
-    app: Flask,
-    db,
-    auth_provider: AuthProvider | None = None,
-    meta_store: MetaStore | None = None,
-    blob_store: BlobStore | None = None,
-    rate_limiter: PrincipalRateLimiter | None = None,
-) -> SyncServerV2Store:
-    """Register Relay /api/v2 endpoints on the given Flask app and return the v2 store."""
-    store = SyncServerV2Store(db, meta_store=meta_store, blob_store=blob_store)
-    provider = auth_provider or BearerTokenAuthProvider(db)
-    limiter = rate_limiter or _rate_limiter_from_env()
-    require_auth = _build_require_v2_auth(provider, limiter)
+def _auth_html_page(title: str, body_html: str, status: int = 200) -> Response:
+    from .web.csp import CONTENT_SECURITY_POLICY
 
-    @app.route("/api/v2/health", methods=["GET"])
-    def health_v2():
-        return jsonify({"status": "ok", "service": "sinduk-sync-server", "api": "v2"})
+    page = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'/>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+        f"<title>{html.escape(title)}</title>"
+        "<style>"
+        "body{font-family:system-ui,sans-serif;background:#0e1217;color:#eef2f7;"
+        "display:grid;place-items:center;min-height:100vh;margin:0;padding:1.5rem}"
+        ".box{max-width:440px;width:100%;background:#171d25;border:1px solid #2b3441;"
+        "border-radius:12px;padding:1.5rem}"
+        "h1{margin:0 0 .5rem;font-size:1.25rem}"
+        "p{color:#b7c2cf;line-height:1.5}"
+        "input,button{width:100%;box-sizing:border-box;padding:.65rem .8rem;border-radius:8px;font:inherit}"
+        "input{background:#0e1217;color:#eef2f7;border:1px solid #394454;margin:.75rem 0}"
+        "button{background:#3ecf8e;color:#08120d;border:0;font-weight:700;cursor:pointer}"
+        "</style></head><body>"
+        f"<div class='box'>{body_html}</div></body></html>"
+    )
+    return Response(
+        page,
+        status=status,
+        mimetype="text/html",
+        headers={"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"},
+    )
+
+
+def _resolve_oidc_redirect_uri(settings: AuthSettings) -> str:
+    if settings.oidc_redirect_uri:
+        return settings.oidc_redirect_uri
+    base = settings.public_url or request.url_root.rstrip("/")
+    return f"{base}/api/v2/auth/oidc/callback"
+
+
+def _append_query_params(url: str, params: dict[str, str]) -> str:
+    parsed = urllib.parse.urlparse(url)
+    existing = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    merged = existing + list(params.items())
+    return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(merged)))
+
+
+def _handle_password_login(store: SyncServerV2Store, settings: AuthSettings, throttle: RelayLoginThrottle):
+    if not settings.password_enabled:
+        return jsonify({"error": "Password login is disabled on this relay"}), 403
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get("identifier") or data.get("email") or data.get("username") or "").strip()
+    password = str(data.get("password") or "")
+    if not identifier or not password:
+        return jsonify({"error": "Email/username and password are required"}), 400
+
+    remote_ip = request.remote_addr or "unknown"
+    ip_key = f"ip:{remote_ip}:{identifier.lower()}"
+    acct_key = f"acct:{identifier.lower()}"
+    wait = max(throttle.try_after(ip_key), throttle.try_after(acct_key))
+    if wait:
+        resp = jsonify({"error": f"Too many login attempts. Try again in {wait}s.", "retry_after": wait})
+        resp.headers["Retry-After"] = str(wait)
+        return resp, 429
+
+    record = store.get_principal_auth_by_identifier(identifier)
+    if not record or not record.get("password_hash"):
+        dummy_password_verify(password)
+        throttle.failed(ip_key)
+        throttle.failed(acct_key)
+        store.log_audit(_AUDIT_LOGIN_FAILED, _ORG_AUDIT_VAULT, identifier, detail="unknown_or_no_password")
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    principal = record["principal"]
+    if not principal.get("active") or principal.get("kind") != "person":
+        dummy_password_verify(password)
+        throttle.failed(ip_key)
+        throttle.failed(acct_key)
+        store.log_audit(_AUDIT_LOGIN_FAILED, _ORG_AUDIT_VAULT, identifier, principal["id"], "inactive_principal")
+        return jsonify({"error": _ERR_DEACTIVATED}), 403
+
+    if not verify_password(password, record["password_hash"]):
+        throttle.failed(ip_key)
+        throttle.failed(acct_key)
+        store.log_audit(_AUDIT_LOGIN_FAILED, _ORG_AUDIT_VAULT, identifier, principal["id"], "bad_password")
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    throttle.succeeded(ip_key)
+    throttle.succeeded(acct_key)
+    label = f"password:{principal.get('email') or principal['name']}"
+    issued = store.issue_session_token(
+        principal["id"],
+        label=label,
+        ttl_seconds=settings.token_ttl_seconds,
+        auth_method="password",
+    )
+    store.log_audit(_AUDIT_LOGIN_PW, _ORG_AUDIT_VAULT, label, principal["id"])
+    return (
+        jsonify(
+            {
+                "token": issued["token"],
+                "token_type": "Bearer",
+                "expires_at": issued["expires_at"],
+                "auth_method": "password",
+                "principal": principal,
+            }
+        ),
+        200,
+    )
+
+
+def _handle_oidc_start(store: SyncServerV2Store, settings: AuthSettings, oidc_client: OIDCClient):
+    if not settings.oidc_enabled:
+        return jsonify({"error": _ERR_OIDC_DISABLED}), 404
+    cli_callback = (request.args.get("cli_callback") or "").strip()
+    if cli_callback and not is_safe_cli_callback(cli_callback):
+        return jsonify({"error": "Invalid cli_callback URL (must be http://127.0.0.1:<port>/...)"}), 400
+
+    user_code = (request.args.get("user_code") or "").strip().upper()
+    device_code = ""
+    if user_code:
+        dev = store.get_oidc_device_by_user_code(user_code)
+        if dev is None or dev["status"] != "pending":
+            return _auth_html_page(
+                "Invalid or Expired Code",
+                "<h1>Code invalid or expired</h1><p>Return to your terminal and run "
+                "<code>sinduk login --sso --device</code> again.</p>",
+                status=400,
+            )
+        device_code = dev["device_code"]
+
+    state = secrets.token_urlsafe(24)
+    nonce = secrets.token_urlsafe(24)
+    verifier, challenge = build_pkce_pair()
+    redirect_uri = _resolve_oidc_redirect_uri(settings)
+    store.create_oidc_state(
+        state=state,
+        code_verifier=verifier,
+        nonce=nonce,
+        redirect_uri=redirect_uri,
+        cli_callback=cli_callback,
+        device_code=device_code,
+    )
+    try:
+        auth_url = oidc_client.build_authorization_url(state, nonce, challenge, redirect_uri)
+    except Exception as exc:
+        logger.warning("OIDC discovery failed: %s", exc)
+        return jsonify({"error": "OIDC provider unavailable"}), 502
+    return redirect(auth_url, code=302)
+
+
+def _exchange_oidc_callback_claims(
+    store: SyncServerV2Store, settings: AuthSettings, oidc_client: OIDCClient, code: str, state_row: dict
+) -> dict:
+    tokens = oidc_client.exchange_code(code, state_row["code_verifier"], state_row["redirect_uri"])
+    id_token = str(tokens.get("id_token") or "")
+    if not id_token:
+        raise ValueError("OIDC token response did not include an id_token")
+    claims = oidc_client.verify_id_token(id_token, expected_nonce=state_row["nonce"])
+    return store.resolve_or_bind_oidc_principal(
+        issuer=str(claims.get("iss") or settings.oidc_issuer),
+        subject=str(claims["sub"]),
+        email=str(claims.get("email") or ""),
+        email_verified=bool(claims.get("email_verified")),
+        display_name=str(claims.get("name") or ""),
+        owner_email=settings.owner_email,
+        admin_emails=settings.admin_emails,
+    )
+
+
+def _finish_oidc_device_flow(store: SyncServerV2Store, state_row: dict, principal: dict):
+    approved = store.approve_oidc_device_code(state_row["device_code"], principal["id"])
+    if not approved:
+        return _auth_html_page("Code Expired", "<h1>Device code expired</h1><p>Please run login again.</p>", 400)
+    who_html = html.escape(principal.get("email") or principal["name"])
+    return _auth_html_page(
+        "Signed In",
+        f"<h1>Signed in to Sinduk</h1><p>Authenticated as <strong>{who_html}</strong>. "
+        "You can close this tab and return to your terminal.</p>",
+    )
+
+
+def _handle_oidc_callback(store: SyncServerV2Store, settings: AuthSettings, oidc_client: OIDCClient):
+    if not settings.oidc_enabled:
+        return jsonify({"error": _ERR_OIDC_DISABLED}), 404
+    if request.args.get("error"):
+        err_desc = request.args.get("error_description") or request.args.get("error") or "Sign-in cancelled"
+        return _auth_html_page("SSO Sign-In Failed", f"<h1>Sign-in failed</h1><p>{html.escape(err_desc)}</p>", 400)
+
+    code = (request.args.get("code") or "").strip()
+    state = (request.args.get("state") or "").strip()
+    if not code or not state:
+        return jsonify({"error": "Missing OIDC code or state"}), 400
+    state_row = store.pop_oidc_state(state)
+    if state_row is None:
+        return _auth_html_page(
+            "Session Expired",
+            "<h1>Login session expired</h1><p>Please restart sign-in from the console or CLI.</p>",
+            400,
+        )
+
+    try:
+        principal = _exchange_oidc_callback_claims(store, settings, oidc_client, code, state_row)
+    except PermissionError as exc:
+        store.log_audit("auth.login.oidc.denied", _ORG_AUDIT_VAULT, "oidc", detail=str(exc))
+        return _auth_html_page("Access Denied", f"<h1>Access denied</h1><p>{html.escape(str(exc))}</p>", 403)
+    except Exception as exc:
+        logger.warning("OIDC callback failed: %s", exc)
+        return _auth_html_page("SSO Failed", f"<h1>SSO verification failed</h1><p>{html.escape(str(exc))}</p>", 400)
+
+    label = f"oidc:{principal.get('email') or principal['name']}"
+    store.log_audit("auth.login.oidc", _ORG_AUDIT_VAULT, label, principal["id"])
+
+    if state_row.get("device_code"):
+        return _finish_oidc_device_flow(store, state_row, principal)
+
+    exchange_code = secrets.token_urlsafe(32)
+    store.create_oidc_exchange_code(exchange_code, principal["id"], "oidc", label, ttl_seconds=60)
+    cli_cb = state_row.get("cli_callback") or ""
+    target_url = cli_cb or "/admin"
+    param_key = "code" if cli_cb else "oidc_code"
+    return redirect(_append_query_params(target_url, {param_key: exchange_code}), code=302)
+
+
+def _handle_oidc_exchange(store: SyncServerV2Store, settings: AuthSettings):
+    data = request.get_json(silent=True) or {}
+    code = str(data.get("code") or "").strip()
+    if not code:
+        return jsonify({"error": "Exchange code is required"}), 400
+    row = store.consume_oidc_exchange_code(code)
+    if row is None:
+        return jsonify({"error": "Invalid or expired exchange code"}), 400
+    try:
+        principal = store.get_principal(row["principal_id"])
+        if principal is None or not principal["active"]:
+            return jsonify({"error": _ERR_DEACTIVATED}), 403
+        issued = store.issue_session_token(
+            row["principal_id"],
+            label=row["label"],
+            ttl_seconds=settings.token_ttl_seconds,
+            auth_method=row["auth_method"],
+        )
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return (
+        jsonify(
+            {
+                "token": issued["token"],
+                "token_type": "Bearer",
+                "expires_at": issued["expires_at"],
+                "auth_method": row["auth_method"],
+                "principal": principal,
+            }
+        ),
+        200,
+    )
+
+
+def _handle_oidc_device_start(store: SyncServerV2Store, settings: AuthSettings):
+    if not settings.oidc_enabled:
+        return jsonify({"error": _ERR_OIDC_DISABLED}), 404
+    device_code = secrets.token_urlsafe(32)
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    raw_u = "".join(secrets.choice(alphabet) for _ in range(8))
+    user_code = f"{raw_u[:4]}-{raw_u[4:]}"
+    created = store.create_oidc_device_code(device_code, user_code)
+    base = settings.public_url or request.url_root.rstrip("/")
+    verification_uri = f"{base}/api/v2/auth/oidc/device"
+    return (
+        jsonify(
+            {
+                **created,
+                "verification_uri": verification_uri,
+                "verification_uri_complete": _append_query_params(verification_uri, {"user_code": user_code}),
+            }
+        ),
+        200,
+    )
+
+
+def _handle_oidc_device_page(settings: AuthSettings):
+    if not settings.oidc_enabled:
+        return _auth_html_page("SSO Not Configured", "<h1>SSO is not configured on this relay.</h1>", 404)
+    prefill = (request.args.get("user_code") or "").strip().upper()
+    return _auth_html_page(
+        "Sinduk CLI Sign-In",
+        "<h1>Authorize Sinduk CLI</h1>"
+        "<p>Confirm the code shown in your terminal, then continue with Google/SSO.</p>"
+        "<form method='GET' action='/api/v2/auth/oidc/start'>"
+        f"<input name='user_code' value='{html.escape(prefill)}' placeholder='XXXX-XXXX' required autocomplete='off'/>"
+        f"<button type='submit'>{html.escape(settings.oidc_provider_label)}</button>"
+        "</form>",
+    )
+
+
+def _handle_oidc_device_token(store: SyncServerV2Store, settings: AuthSettings):
+    data = request.get_json(silent=True) or {}
+    device_code = str(data.get("device_code") or "").strip()
+    if not device_code:
+        return jsonify({"error": "device_code is required"}), 400
+    row = store.poll_oidc_device_code(device_code)
+    if row is None:
+        return jsonify({"error": "invalid_grant"}), 400
+    if row["status"] == "expired":
+        return jsonify({"error": "expired_token"}), 400
+    if row["status"] != "approved":
+        return jsonify({"error": "authorization_pending"}), 400
+
+    principal = store.get_principal(row["principal_id"])
+    if principal is None or not principal["active"]:
+        return jsonify({"error": _ERR_DEACTIVATED}), 403
+    label = f"oidc:{principal.get('email') or principal['name']}"
+    issued = store.issue_session_token(
+        principal["id"],
+        label=label,
+        ttl_seconds=settings.token_ttl_seconds,
+        auth_method="oidc",
+    )
+    return (
+        jsonify(
+            {
+                "token": issued["token"],
+                "token_type": "Bearer",
+                "expires_at": issued["expires_at"],
+                "auth_method": "oidc",
+                "principal": principal,
+            }
+        ),
+        200,
+    )
+
+
+def _register_auth_v2_routes(
+    app: Flask,
+    store: SyncServerV2Store,
+    require_auth,
+    settings: AuthSettings,
+    oidc_client: OIDCClient,
+    login_throttle: RelayLoginThrottle,
+) -> None:
+    @app.route("/api/v2/auth/methods", methods=["GET"])
+    def auth_methods_v2():
+        return jsonify(
+            {
+                "token": "token" in settings.auth_modes,
+                "password": settings.password_enabled,
+                "oidc": {
+                    "enabled": settings.oidc_enabled,
+                    "provider": settings.oidc_provider_name if settings.oidc_enabled else None,
+                    "label": settings.oidc_provider_label if settings.oidc_enabled else None,
+                    "issuer": settings.oidc_issuer if settings.oidc_enabled else None,
+                    "device_flow": settings.oidc_enabled,
+                },
+            }
+        )
 
     @app.route("/api/v2/auth/verify", methods=["GET"])
     @require_auth
@@ -1119,9 +1668,75 @@ def register_v2_routes(
                 "name": identity.name,
                 "org_role": identity.org_role,
                 "label": identity.token_label,
+                "email": identity.email,
+                "auth_method": identity.auth_method,
+                "expires_at": identity.expires_at,
             }
         )
 
+    @app.route("/api/v2/auth/login", methods=["POST"])
+    def login_v2():
+        return _handle_password_login(store, settings, login_throttle)
+
+    @app.route("/api/v2/auth/logout", methods=["POST"])
+    @require_auth
+    def logout_v2():
+        identity: AuthIdentity = g.v2_identity
+        store.revoke_token_by_hash(identity.token_hash)
+        store.log_audit("auth.logout", "_org", identity.token_label, identity.principal_id)
+        return jsonify({"status": "ok"}), 200
+
+    @app.route("/api/v2/auth/oidc/start", methods=["GET"])
+    def oidc_start_v2():
+        return _handle_oidc_start(store, settings, oidc_client)
+
+    @app.route("/api/v2/auth/oidc/callback", methods=["GET"])
+    def oidc_callback_v2():
+        return _handle_oidc_callback(store, settings, oidc_client)
+
+    @app.route("/api/v2/auth/oidc/exchange", methods=["POST"])
+    def oidc_exchange_v2():
+        return _handle_oidc_exchange(store, settings)
+
+    @app.route("/api/v2/auth/oidc/device/start", methods=["POST"])
+    def oidc_device_start_v2():
+        return _handle_oidc_device_start(store, settings)
+
+    @app.route("/api/v2/auth/oidc/device", methods=["GET"])
+    def oidc_device_page_v2():
+        return _handle_oidc_device_page(settings)
+
+    @app.route("/api/v2/auth/oidc/device/token", methods=["POST"])
+    def oidc_device_token_v2():
+        return _handle_oidc_device_token(store, settings)
+
+
+def register_v2_routes(
+    app: Flask,
+    db,
+    auth_provider: AuthProvider | None = None,
+    meta_store: MetaStore | None = None,
+    blob_store: BlobStore | None = None,
+    rate_limiter: PrincipalRateLimiter | None = None,
+    auth_settings: AuthSettings | None = None,
+    oidc_client: OIDCClient | None = None,
+    login_throttle: RelayLoginThrottle | None = None,
+) -> SyncServerV2Store:
+    """Register Relay /api/v2 endpoints on the given Flask app and return the v2 store."""
+    store = SyncServerV2Store(db, meta_store=meta_store, blob_store=blob_store)
+    settings = auth_settings or auth_settings_from_env()
+    store.ensure_env_owner(settings)
+    client = oidc_client or OIDCClient(settings)
+    throttle = login_throttle or RelayLoginThrottle()
+    provider = auth_provider or BearerTokenAuthProvider(db)
+    limiter = rate_limiter or _rate_limiter_from_env()
+    require_auth = _build_require_v2_auth(provider, limiter)
+
+    @app.route("/api/v2/health", methods=["GET"])
+    def health_v2():
+        return jsonify({"status": "ok", "service": "sinduk-sync-server", "api": "v2"})
+
+    _register_auth_v2_routes(app, store, require_auth, settings, client, throttle)
     _register_bundle_v2_routes(app, store, require_auth)
     _register_acl_v2_routes(app, store, require_auth)
     _register_invite_v2_routes(app, store, require_auth)

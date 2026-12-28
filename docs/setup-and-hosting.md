@@ -116,19 +116,23 @@ docker run -d \
 #### Container Admin & Health Commands
 
 ```bash
-# First-time org owner bootstrap (prints bearer token once)
-docker compose exec sinduk-server sinduk org bootstrap --name "Alice Owner"
+# First-time org owner bootstrap (supports optional --email / --prompt-password)
+docker compose exec sinduk-server sinduk org bootstrap --name "Alice Owner" --email alice@example.com --prompt-password
 
 # Recover a new bearer token if lost (without losing org data)
 docker compose exec sinduk-server sinduk org recover-owner
 
-# Add a team member or CI machine principal
-docker compose exec sinduk-server sinduk org add-principal --name "Bob" --kind person --role member
+# Add/invite a team member (by email for password/Google SSO, or with bearer token)
+docker compose exec sinduk-server sinduk org add-principal --name "Bob" --email bob@example.com --kind person --role member
 
 # Check server status & health
 docker compose exec sinduk-server sinduk-server status
 curl -fsS http://127.0.0.1:8742/api/v2/health
 ```
+
+> **Zero-setup headless bootstrap & Invite-Only Google SSO:**
+> On first startup with an empty DB, setting `SINDUK_OWNER_EMAIL` (plus `SINDUK_OWNER_PASSWORD` if using password login) in `.env` automatically creates the owner principal.
+> To enable invite-only Google login, create an OAuth Web Client in Google Cloud Console with authorized redirect URI `https://relay.example.com/api/v2/auth/oidc/callback`, set `SINDUK_PUBLIC_URL`, `SINDUK_OIDC_CLIENT_ID`, and `SINDUK_OIDC_CLIENT_SECRET` in `.env`, and optionally list `SINDUK_ADMIN_EMAILS`. Unknown Google accounts are always rejected unless pre-invited by an admin.
 
 ### Option C: Private Tailscale Mesh (Zero Public Ports)
 
@@ -176,9 +180,9 @@ docker run --rm --user 0 -v sinduk_server_data:/data imshakil/sinduk-server chow
 Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/admin`):
 
 1. Open **`https://relay.example.com/admin`** in your browser.
-2. Paste your org owner/admin bearer token (`sinduk_tok_...`) into the top bar and click **Connect**.
+2. Sign in using your relay email + password, click **Sign in with Google** (if OIDC is configured), or paste an org owner/admin bearer token (`sinduk_tok_...`) into the top bar and click **Connect**.
 3. From the sidebar tabs you can manage:
-   - **People:** Add human (`person`) or CI (`machine`) principals (save the one-time bearer token shown in the banner), or click **Offboard** to immediately revoke a user's relay tokens.
+   - **People:** Add/invite human (`person`, optionally by email/password without static tokens) or CI (`machine`) principals, update relay passwords, or click **Offboard** to immediately revoke a user's relay tokens.
    - **Offboarding:** Track `offboarding pending` status until vault admins have signed `remove_member` + key rotation in all affected vaults.
    - **Devices:** Register or immediately revoke a lost laptop's relay access.
    - **Vault access:** Grant or revoke `read` / `write` / `owner` access per vault (`app/dev`, `app/prod`).
@@ -201,8 +205,15 @@ Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/ad
    sinduk init
    sinduk team init
    ```
-3. **Point your client at the Relay Server:**
+3. **Point your client at the Relay Server (via token or login session):**
    ```bash
+   # Option A: short-lived login session (password or Google SSO)
+   sinduk login --server https://relay.example.com --sso
+   # (On headless machines: sinduk login --server https://relay.example.com --sso --device)
+   # Or password login:
+   sinduk login --server https://relay.example.com --email owner@example.com
+
+   # Option B: static bearer token
    sinduk sync config set --server https://relay.example.com --token <your-sinduk_tok>
    ```
 4. **Create per-environment project vaults:**
@@ -226,12 +237,13 @@ Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/ad
    sinduk team id --copy
    # Outputs: sinduk_id_...
    ```
-2. **Org Admin** opens `/admin`, chooses **Add**, enters Bob's name and gives them access to `app/prod`. The console shows
-   a command with Bob's token once; send it to Bob privately, and Bob runs it:
+2. **Org Admin** opens `/admin`, chooses **Add**, enters Bob's name and email (or copies the one-time connect command) and gives them access to `app/prod`. If Bob uses SSO or password login, he connects with `sinduk login --server https://relay.example.com --sso` (or runs the one-time `sinduk sync config set ...` command):
    ```bash
+   sinduk login --server https://relay.example.com --sso
+   # Or if given a static token:
    sinduk sync config set --server https://relay.example.com --token <bob-sinduk_tok>
    ```
-   (From a terminal: `sinduk org add-principal`, then `sinduk org grant-acl app/prod <bob_principal_id> write`.)
+   (From a terminal: `sinduk org add-principal --name Bob --email bob@example.com`, then `sinduk org grant-acl app/prod <bob_principal_id> write`.)
 3. **Vault Admin** adds Bob cryptographically (verifying his safety code):
    ```bash
    sinduk team add-member app/prod --id <bob_sinduk_id> --role editor

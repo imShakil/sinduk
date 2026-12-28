@@ -19,6 +19,7 @@ from .core.transport import validate_vault_id
 PRINCIPAL_KINDS = ("person", "machine")
 ORG_ROLES = ("owner", "org_admin", "member", "auditor", "machine")
 ACL_PERMS = ("read", "write", "owner")
+_ERR_ACCOUNT_DEACTIVATED = "Account is deactivated"
 
 
 class ConflictError(Exception):
@@ -83,7 +84,14 @@ class MetaStore(Protocol):
         """Initialize metadata schema."""
         ...
 
-    def bootstrap_owner(self, name: str, token_label: str | None = None) -> dict[str, Any]:
+    def bootstrap_owner(
+        self,
+        name: str,
+        token_label: str | None = None,
+        email: str | None = None,
+        password_hash: str | None = None,
+        issue_token: bool = True,
+    ) -> dict[str, Any]:
         """Bootstrap the first active org owner."""
         ...
 
@@ -98,6 +106,8 @@ class MetaStore(Protocol):
         org_role: str,
         issue_token: bool = True,
         token_label: str | None = None,
+        email: str | None = None,
+        password_hash: str | None = None,
     ) -> dict[str, Any]:
         """Create a person or machine principal."""
         ...
@@ -254,6 +264,86 @@ class MetaStore(Protocol):
         """Mark a vault request approved or rejected."""
         ...
 
+    def set_principal_password(self, principal_id: str, password_hash: str) -> None:
+        """Set or replace the password hash for an active person principal."""
+        ...
+
+    def get_principal_auth_by_identifier(self, identifier: str) -> dict[str, Any] | None:
+        """Look up a principal and its credential hash by email or unique display name."""
+        ...
+
+    def issue_session_token(
+        self, principal_id: str, label: str, ttl_seconds: int | None, auth_method: str
+    ) -> dict[str, Any]:
+        """Issue an expiring (or static when ttl_seconds is None) bearer token."""
+        ...
+
+    def revoke_token_by_hash(self, token_hash: str) -> bool:
+        """Revoke the token matching token_hash."""
+        ...
+
+    def resolve_or_bind_oidc_principal(
+        self,
+        issuer: str,
+        subject: str,
+        email: str,
+        email_verified: bool,
+        display_name: str,
+        owner_email: str = "",
+        admin_emails: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        """Resolve an invite-only OIDC login to a principal, binding (issuer, subject) on first login."""
+        ...
+
+    def bind_principal_email(self, principal_id: str, email: str, clear_idp: bool = False) -> dict[str, Any]:
+        """Update a principal's email and optionally reset its IdP binding."""
+        ...
+
+    def create_oidc_state(
+        self,
+        state: str,
+        code_verifier: str,
+        nonce: str,
+        redirect_uri: str,
+        cli_callback: str = "",
+        device_code: str = "",
+        ttl_seconds: int = 600,
+    ) -> None:
+        """Persist an ephemeral PKCE OIDC authorization state."""
+        ...
+
+    def pop_oidc_state(self, state: str) -> dict[str, Any] | None:
+        """Consume and return an unexpired OIDC state row, or None."""
+        ...
+
+    def create_oidc_exchange_code(
+        self, code: str, principal_id: str, auth_method: str, label: str, ttl_seconds: int = 60
+    ) -> None:
+        """Persist a short-lived one-time code exchangeable for a relay session token."""
+        ...
+
+    def consume_oidc_exchange_code(self, code: str) -> dict[str, Any] | None:
+        """Consume an unexpired one-time exchange code."""
+        ...
+
+    def create_oidc_device_code(
+        self, device_code: str, user_code: str, ttl_seconds: int = 600, interval_seconds: int = 3
+    ) -> dict[str, Any]:
+        """Create a pending device-code authorization record."""
+        ...
+
+    def get_oidc_device_by_user_code(self, user_code: str) -> dict[str, Any] | None:
+        """Look up an active pending device-code flow by its short user_code."""
+        ...
+
+    def approve_oidc_device_code(self, device_code: str, principal_id: str) -> bool:
+        """Mark a device-code authorization approved for principal_id."""
+        ...
+
+    def poll_oidc_device_code(self, device_code: str) -> dict[str, Any] | None:
+        """Inspect or consume a device-code flow for polling."""
+        ...
+
 
 class _SQLiteConnMixin:
     def __init__(self, db) -> None:
@@ -350,6 +440,10 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             if "device_id" not in token_cols:
                 # A device-bound token stops working when its device is revoked (#152).
                 conn.execute("ALTER TABLE tokens ADD COLUMN device_id TEXT")
+            if "expires_at" not in token_cols:
+                conn.execute("ALTER TABLE tokens ADD COLUMN expires_at INTEGER")
+            if "auth_method" not in token_cols:
+                conn.execute("ALTER TABLE tokens ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'static'")
 
             audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(server_audit)").fetchall()}
             if "principal_id" not in audit_cols:
@@ -371,6 +465,64 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             if "sinduk_user_id" not in principal_cols:
                 # The vault identity (sdk_…) of a person, used to verify their signed removal (#153).
                 conn.execute("ALTER TABLE principals ADD COLUMN sinduk_user_id TEXT")
+            if "email" not in principal_cols:
+                conn.execute("ALTER TABLE principals ADD COLUMN email TEXT")
+            if "idp_issuer" not in principal_cols:
+                conn.execute("ALTER TABLE principals ADD COLUMN idp_issuer TEXT")
+            if "idp_subject" not in principal_cols:
+                conn.execute("ALTER TABLE principals ADD COLUMN idp_subject TEXT")
+            if "idp_verified_email" not in principal_cols:
+                conn.execute("ALTER TABLE principals ADD COLUMN idp_verified_email INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_principals_email_unique
+                ON principals(lower(email))
+                WHERE email IS NOT NULL AND email != ''
+                """)
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_principals_idp_unique
+                ON principals(idp_issuer, idp_subject)
+                WHERE idp_issuer IS NOT NULL AND idp_subject IS NOT NULL AND idp_subject != ''
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS principal_credentials (
+                    principal_id TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS oidc_auth_states (
+                    state TEXT PRIMARY KEY,
+                    code_verifier TEXT NOT NULL,
+                    nonce TEXT NOT NULL,
+                    redirect_uri TEXT NOT NULL,
+                    cli_callback TEXT NOT NULL DEFAULT '',
+                    device_code TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                )
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS oidc_device_codes (
+                    device_code TEXT PRIMARY KEY,
+                    user_code TEXT UNIQUE NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    principal_id TEXT,
+                    expires_at INTEGER NOT NULL,
+                    interval_seconds INTEGER NOT NULL DEFAULT 3,
+                    created_at INTEGER NOT NULL
+                )
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS oidc_exchange_codes (
+                    code TEXT PRIMARY KEY,
+                    principal_id TEXT NOT NULL,
+                    auth_method TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY,
@@ -463,20 +615,106 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 conn.execute("ALTER TABLE vault_requests ADD COLUMN removal_verified_at INTEGER")
             conn.commit()
 
+    def _normalize_email(self, email: str | None) -> str | None:
+        if email is None:
+            return None
+        clean = email.strip().lower()
+        if not clean:
+            return None
+        if "@" not in clean or any(ch.isspace() for ch in clean):
+            raise ValueError(f"Invalid email address: {email!r}")
+        return clean
+
+    def _row_to_principal(self, r: Any) -> dict[str, Any]:
+        row = dict(r)
+        return {
+            "id": row["id"],
+            "kind": row["kind"],
+            "name": row["name"],
+            "org_role": row["org_role"],
+            "active": bool(row["active"]),
+            "created_at": row["created_at"],
+            "sinduk_user_id": row.get("sinduk_user_id"),
+            "email": row.get("email"),
+            "idp_issuer": row.get("idp_issuer"),
+            "idp_subject": row.get("idp_subject"),
+            "idp_verified_email": bool(row.get("idp_verified_email", False)),
+        }
+
     def _issue_token_for_principal(
-        self, conn, principal_id: str, label: str, role: str = "member", device_id: str | None = None
+        self,
+        conn,
+        principal_id: str,
+        label: str,
+        role: str = "member",
+        device_id: str | None = None,
+        ttl_seconds: int | None = None,
+        auth_method: str = "static",
     ) -> str:
+        raw_token, _expires_at, _token_id = self._insert_token(
+            conn,
+            principal_id=principal_id,
+            label=label,
+            role=role,
+            device_id=device_id,
+            ttl_seconds=ttl_seconds,
+            auth_method=auth_method,
+        )
+        return raw_token
+
+    def _insert_token(
+        self,
+        conn,
+        principal_id: str,
+        label: str,
+        role: str = "member",
+        device_id: str | None = None,
+        ttl_seconds: int | None = None,
+        auth_method: str = "static",
+    ) -> tuple[str, int | None, str]:
+        now = int(time.time())
+        expires_at = (now + ttl_seconds) if (ttl_seconds is not None and ttl_seconds > 0) else None
         raw_token = f"sinduk_tok_{secrets.token_urlsafe(32)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         token_id = uuid.uuid4().hex[:8]
         conn.execute(
             """
-            INSERT INTO tokens (id, name, token_hash, role, created_at, active, principal_id, device_id)
-            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            INSERT INTO tokens
+                (id, name, token_hash, role, created_at, active, principal_id, device_id, expires_at, auth_method)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
             """,
-            (token_id, label, token_hash, role, int(time.time()), principal_id, device_id),
+            (token_id, label, token_hash, role, now, principal_id, device_id, expires_at, auth_method),
         )
-        return raw_token
+        return raw_token, expires_at, token_id
+
+    def issue_session_token(
+        self, principal_id: str, label: str, ttl_seconds: int | None, auth_method: str
+    ) -> dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT org_role, active FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if row is None or not row["active"]:
+                raise LookupError(f"Active principal not found: {principal_id}")
+            raw_token, expires_at, token_id = self._insert_token(
+                conn,
+                principal_id=principal_id,
+                label=label,
+                role=row["org_role"],
+                ttl_seconds=ttl_seconds,
+                auth_method=auth_method,
+            )
+            conn.commit()
+        return {
+            "token": raw_token,
+            "expires_at": expires_at,
+            "token_id": token_id,
+            "auth_method": auth_method,
+        }
+
+    def revoke_token_by_hash(self, token_hash: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("UPDATE tokens SET active = 0 WHERE token_hash = ? AND active = 1", (token_hash,))
+            conn.commit()
+            return cur.rowcount > 0
 
     def issue_device_token(self, device_id: str) -> str:
         with self._conn() as conn:
@@ -485,15 +723,25 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 raise LookupError(f"Device not found: {device_id}")
             if row[1] != "active":
                 raise ValueError(f"Device {device_id} is {row[1]}")
-            token = self._issue_token_for_principal(conn, row[0], f"device:{device_id}", device_id=device_id)
+            token = self._issue_token_for_principal(
+                conn, row[0], f"device:{device_id}", device_id=device_id, auth_method="device"
+            )
             conn.commit()
             return token
 
-    def bootstrap_owner(self, name: str, token_label: str | None = None) -> dict[str, Any]:
+    def bootstrap_owner(
+        self,
+        name: str,
+        token_label: str | None = None,
+        email: str | None = None,
+        password_hash: str | None = None,
+        issue_token: bool = True,
+    ) -> dict[str, Any]:
         resolved_label = token_label or "bootstrap-owner"
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("Owner name is required")
+        clean_email = self._normalize_email(email)
 
         with self._conn() as conn:
             existing = conn.execute(
@@ -504,17 +752,28 @@ class SQLiteMetaStore(_SQLiteConnMixin):
 
             principal_id = str(uuid.uuid4())
             now = int(time.time())
-            conn.execute(
-                """
-                INSERT INTO principals (id, kind, name, org_role, active, created_at)
-                VALUES (?, 'person', ?, 'owner', 1, ?)
-                """,
-                (principal_id, clean_name, now),
-            )
-            raw_token = self._issue_token_for_principal(conn, principal_id, resolved_label)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO principals (id, kind, name, org_role, active, created_at, email)
+                    VALUES (?, 'person', ?, 'owner', 1, ?, ?)
+                    """,
+                    (principal_id, clean_name, now, clean_email),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Email already exists: {clean_email}") from exc
+            if password_hash:
+                conn.execute(
+                    """
+                    INSERT INTO principal_credentials (principal_id, password_hash, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (principal_id, password_hash, now),
+                )
+            raw_token = self._issue_token_for_principal(conn, principal_id, resolved_label) if issue_token else None
             conn.commit()
 
-        return {
+        result: dict[str, Any] = {
             "principal": {
                 "id": principal_id,
                 "kind": "person",
@@ -522,30 +781,29 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 "org_role": "owner",
                 "active": True,
                 "created_at": now,
-            },
-            "token": raw_token,
+                "email": clean_email,
+                "idp_issuer": None,
+                "idp_subject": None,
+                "idp_verified_email": False,
+            }
         }
+        if raw_token is not None:
+            result["token"] = raw_token
+        return result
+
+    def _fetch_principal_by_id(self, conn, principal_id: str) -> Any:
+        return conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
 
     def recover_owner_token(self, token_label: str | None = None) -> dict[str, Any]:
         with self._conn() as conn:
-            row = conn.execute(
-                "SELECT id, kind, name, org_role, active, created_at FROM principals "
-                "WHERE org_role = 'owner' AND active = 1 LIMIT 1"
-            ).fetchone()
+            row = conn.execute("SELECT * FROM principals WHERE org_role = 'owner' AND active = 1 LIMIT 1").fetchone()
             if row is None:
                 raise LookupError("No active org owner found. Run 'sinduk org bootstrap' first.")
             resolved_label = (token_label or "recovered-owner").strip()
             raw_token = self._issue_token_for_principal(conn, row["id"], resolved_label, role="admin")
             conn.commit()
         return {
-            "principal": {
-                "id": row["id"],
-                "kind": row["kind"],
-                "name": row["name"],
-                "org_role": row["org_role"],
-                "active": bool(row["active"]),
-                "created_at": row["created_at"],
-            },
+            "principal": self._row_to_principal(row),
             "token": raw_token,
         }
 
@@ -556,6 +814,8 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         org_role: str,
         issue_token: bool = True,
         token_label: str | None = None,
+        email: str | None = None,
+        password_hash: str | None = None,
     ) -> dict[str, Any]:
         if kind not in PRINCIPAL_KINDS:
             raise ValueError(f"Invalid principal kind: {kind!r}")
@@ -566,19 +826,33 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("Principal name is required")
+        clean_email = self._normalize_email(email)
+        if kind == "machine" and (clean_email or password_hash):
+            raise ValueError("Machine principals cannot use email or password credentials")
 
         principal_id = str(uuid.uuid4())
         now = int(time.time())
         raw_token: str | None = None
 
         with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO principals (id, kind, name, org_role, active, created_at)
-                VALUES (?, ?, ?, ?, 1, ?)
-                """,
-                (principal_id, kind, clean_name, org_role, now),
-            )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO principals (id, kind, name, org_role, active, created_at, email)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (principal_id, kind, clean_name, org_role, now, clean_email),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Email already exists: {clean_email}") from exc
+            if password_hash:
+                conn.execute(
+                    """
+                    INSERT INTO principal_credentials (principal_id, password_hash, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (principal_id, password_hash, now),
+                )
             if issue_token:
                 label = token_label or f"{kind}:{clean_name}"
                 raw_token = self._issue_token_for_principal(conn, principal_id, label)
@@ -592,6 +866,10 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 "org_role": org_role,
                 "active": True,
                 "created_at": now,
+                "email": clean_email,
+                "idp_issuer": None,
+                "idp_subject": None,
+                "idp_verified_email": False,
             }
         }
         if raw_token is not None:
@@ -600,40 +878,332 @@ class SQLiteMetaStore(_SQLiteConnMixin):
 
     def list_principals(self) -> list[dict[str, Any]]:
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT id, kind, name, org_role, active, created_at, sinduk_user_id "
-                "FROM principals ORDER BY created_at ASC"
-            ).fetchall()
-            return [
-                {
-                    "id": r["id"],
-                    "kind": r["kind"],
-                    "name": r["name"],
-                    "org_role": r["org_role"],
-                    "active": bool(r["active"]),
-                    "created_at": r["created_at"],
-                    "sinduk_user_id": r["sinduk_user_id"],
-                }
-                for r in rows
-            ]
+            rows = conn.execute("SELECT * FROM principals ORDER BY created_at ASC").fetchall()
+            return [self._row_to_principal(r) for r in rows]
 
     def get_principal(self, principal_id: str) -> dict[str, Any] | None:
         with self._conn() as conn:
-            r = conn.execute(
-                "SELECT id, kind, name, org_role, active, created_at, sinduk_user_id FROM principals WHERE id = ?",
-                (principal_id,),
-            ).fetchone()
-            if r is None:
+            r = self._fetch_principal_by_id(conn, principal_id)
+            return self._row_to_principal(r) if r is not None else None
+
+    def set_principal_password(self, principal_id: str, password_hash: str) -> None:
+        now = int(time.time())
+        with self._conn() as conn:
+            row = conn.execute("SELECT kind, active FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if row is None or not row["active"]:
+                raise LookupError(f"Active principal not found: {principal_id}")
+            if row["kind"] != "person":
+                raise ValueError("Only person principals can have a password")
+            conn.execute(
+                """
+                INSERT INTO principal_credentials (principal_id, password_hash, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(principal_id) DO UPDATE SET
+                    password_hash = excluded.password_hash,
+                    updated_at = excluded.updated_at
+                """,
+                (principal_id, password_hash, now),
+            )
+            conn.commit()
+
+    def get_principal_auth_by_identifier(self, identifier: str) -> dict[str, Any] | None:
+        clean = (identifier or "").strip()
+        if not clean:
+            return None
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.id, p.kind, p.name, p.org_role, p.active, p.created_at, p.sinduk_user_id,
+                       p.email, p.idp_issuer, p.idp_subject, p.idp_verified_email, c.password_hash
+                FROM principals p
+                LEFT JOIN principal_credentials c ON c.principal_id = p.id
+                WHERE lower(p.email) = lower(?)
+                """,
+                (clean,),
+            ).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    """
+                    SELECT p.id, p.kind, p.name, p.org_role, p.active, p.created_at, p.sinduk_user_id,
+                           p.email, p.idp_issuer, p.idp_subject, p.idp_verified_email, c.password_hash
+                    FROM principals p
+                    LEFT JOIN principal_credentials c ON c.principal_id = p.id
+                    WHERE lower(p.name) = lower(?)
+                    """,
+                    (clean,),
+                ).fetchall()
+            if len(rows) != 1:
                 return None
-            return {
-                "id": r["id"],
-                "kind": r["kind"],
-                "name": r["name"],
-                "org_role": r["org_role"],
-                "active": bool(r["active"]),
-                "created_at": r["created_at"],
-                "sinduk_user_id": r["sinduk_user_id"],
-            }
+            r = rows[0]
+            return {"principal": self._row_to_principal(r), "password_hash": r["password_hash"]}
+
+    def bind_principal_email(self, principal_id: str, email: str, clear_idp: bool = False) -> dict[str, Any]:
+        clean_email = self._normalize_email(email)
+        if not clean_email:
+            raise ValueError("Email is required")
+        with self._conn() as conn:
+            row = conn.execute("SELECT kind FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"Principal not found: {principal_id}")
+            if row["kind"] != "person":
+                raise ValueError("Only person principals can bind an email")
+            try:
+                if clear_idp:
+                    conn.execute(
+                        "UPDATE principals SET email = ?, idp_issuer = NULL, idp_subject = NULL, "
+                        "idp_verified_email = 0 WHERE id = ?",
+                        (clean_email, principal_id),
+                    )
+                else:
+                    conn.execute("UPDATE principals SET email = ? WHERE id = ?", (clean_email, principal_id))
+                conn.commit()
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Email already exists: {clean_email}") from exc
+        updated = self.get_principal(principal_id)
+        if updated is None:
+            raise LookupError(f"Principal not found: {principal_id}")
+        return updated
+
+    def _resolve_bound_oidc_principal(
+        self, conn, clean_issuer: str, clean_subject: str, clean_email: str
+    ) -> dict[str, Any] | None:
+        bound = conn.execute(
+            "SELECT * FROM principals WHERE idp_issuer = ? AND idp_subject = ?",
+            (clean_issuer, clean_subject),
+        ).fetchone()
+        if bound is None:
+            return None
+        if not bound["active"]:
+            raise PermissionError(_ERR_ACCOUNT_DEACTIVATED)
+        if clean_email != (bound["email"] or "").lower():
+            try:
+                conn.execute(
+                    "UPDATE principals SET email = ?, idp_verified_email = 1 WHERE id = ?",
+                    (clean_email, bound["id"]),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError:
+                pass
+            bound = self._fetch_principal_by_id(conn, bound["id"])
+        return self._row_to_principal(bound)
+
+    def _bind_email_oidc_principal(
+        self, conn, clean_issuer: str, clean_subject: str, clean_email: str
+    ) -> dict[str, Any] | None:
+        by_email = conn.execute(
+            "SELECT * FROM principals WHERE lower(email) = ?",
+            (clean_email,),
+        ).fetchone()
+        if by_email is None:
+            return None
+        if not by_email["active"]:
+            raise PermissionError(_ERR_ACCOUNT_DEACTIVATED)
+        if by_email["idp_subject"] and (
+            by_email["idp_subject"] != clean_subject or by_email["idp_issuer"] != clean_issuer
+        ):
+            raise PermissionError("Email is already bound to a different OIDC subject")
+        conn.execute(
+            "UPDATE principals SET idp_issuer = ?, idp_subject = ?, idp_verified_email = 1 WHERE id = ?",
+            (clean_issuer, clean_subject, by_email["id"]),
+        )
+        conn.commit()
+        updated = self._fetch_principal_by_id(conn, by_email["id"])
+        return self._row_to_principal(updated)
+
+    def _enroll_allowlisted_oidc_principal(
+        self,
+        conn,
+        clean_issuer: str,
+        clean_subject: str,
+        clean_email: str,
+        display_name: str,
+        clean_owner: str,
+        clean_admins: frozenset[str],
+    ) -> dict[str, Any]:
+        target_role: str | None = None
+        if clean_owner and clean_email == clean_owner:
+            existing_owner = conn.execute(
+                "SELECT id FROM principals WHERE org_role = 'owner' AND active = 1 LIMIT 1"
+            ).fetchone()
+            if existing_owner is None:
+                target_role = "owner"
+        elif clean_email in clean_admins:
+            target_role = "org_admin"
+
+        if target_role is None:
+            raise PermissionError(
+                "Your email is not invited to this relay. Ask an organization admin to invite your email."
+            )
+
+        principal_id = str(uuid.uuid4())
+        now = int(time.time())
+        resolved_name = (display_name or "").strip() or clean_email.split("@", 1)[0]
+        conn.execute(
+            """
+            INSERT INTO principals (
+                id, kind, name, org_role, active, created_at,
+                email, idp_issuer, idp_subject, idp_verified_email
+            )
+            VALUES (?, 'person', ?, ?, 1, ?, ?, ?, ?, 1)
+            """,
+            (principal_id, resolved_name, target_role, now, clean_email, clean_issuer, clean_subject),
+        )
+        conn.commit()
+        created = self._fetch_principal_by_id(conn, principal_id)
+        return self._row_to_principal(created)
+
+    def resolve_or_bind_oidc_principal(
+        self,
+        issuer: str,
+        subject: str,
+        email: str,
+        email_verified: bool,
+        display_name: str,
+        owner_email: str = "",
+        admin_emails: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        if not email_verified:
+            raise PermissionError("Google/OIDC account email must be verified")
+        clean_issuer = issuer.strip().rstrip("/")
+        clean_subject = subject.strip()
+        clean_email = self._normalize_email(email)
+        if not clean_issuer or not clean_subject or not clean_email:
+            raise PermissionError("OIDC claims missing issuer, subject, or email")
+        clean_owner = owner_email.strip().lower()
+        clean_admins = frozenset(e.strip().lower() for e in admin_emails if e.strip())
+
+        with self._conn() as conn:
+            resolved = self._resolve_bound_oidc_principal(conn, clean_issuer, clean_subject, clean_email)
+            if resolved is not None:
+                return resolved
+            bound = self._bind_email_oidc_principal(conn, clean_issuer, clean_subject, clean_email)
+            if bound is not None:
+                return bound
+            return self._enroll_allowlisted_oidc_principal(
+                conn, clean_issuer, clean_subject, clean_email, display_name, clean_owner, clean_admins
+            )
+
+    def create_oidc_state(
+        self,
+        state: str,
+        code_verifier: str,
+        nonce: str,
+        redirect_uri: str,
+        cli_callback: str = "",
+        device_code: str = "",
+        ttl_seconds: int = 600,
+    ) -> None:
+        now = int(time.time())
+        with self._conn() as conn:
+            conn.execute("DELETE FROM oidc_auth_states WHERE expires_at <= ?", (now,))
+            conn.execute(
+                """
+                INSERT INTO oidc_auth_states (
+                    state, code_verifier, nonce, redirect_uri, cli_callback, device_code, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (state, code_verifier, nonce, redirect_uri, cli_callback, device_code, now, now + ttl_seconds),
+            )
+            conn.commit()
+
+    def pop_oidc_state(self, state: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM oidc_auth_states WHERE state = ?", (state,)).fetchone()
+            conn.execute("DELETE FROM oidc_auth_states WHERE state = ?", (state,))
+            conn.commit()
+            if row is None or int(row["expires_at"]) <= now:
+                return None
+            return dict(row)
+
+    def create_oidc_exchange_code(
+        self, code: str, principal_id: str, auth_method: str, label: str, ttl_seconds: int = 60
+    ) -> None:
+        now = int(time.time())
+        with self._conn() as conn:
+            conn.execute("DELETE FROM oidc_exchange_codes WHERE expires_at <= ?", (now,))
+            conn.execute(
+                """
+                INSERT INTO oidc_exchange_codes (code, principal_id, auth_method, label, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (code, principal_id, auth_method, label, now + ttl_seconds, now),
+            )
+            conn.commit()
+
+    def consume_oidc_exchange_code(self, code: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM oidc_exchange_codes WHERE code = ?", (code,)).fetchone()
+            conn.execute("DELETE FROM oidc_exchange_codes WHERE code = ?", (code,))
+            conn.commit()
+            if row is None or int(row["expires_at"]) <= now:
+                return None
+            return dict(row)
+
+    def create_oidc_device_code(
+        self, device_code: str, user_code: str, ttl_seconds: int = 600, interval_seconds: int = 3
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        expires_at = now + ttl_seconds
+        with self._conn() as conn:
+            conn.execute("DELETE FROM oidc_device_codes WHERE expires_at <= ?", (now,))
+            conn.execute(
+                """
+                INSERT INTO oidc_device_codes (
+                    device_code, user_code, status, principal_id, expires_at, interval_seconds, created_at
+                )
+                VALUES (?, ?, 'pending', NULL, ?, ?, ?)
+                """,
+                (device_code, user_code, expires_at, interval_seconds, now),
+            )
+            conn.commit()
+        return {
+            "device_code": device_code,
+            "user_code": user_code,
+            "expires_in": ttl_seconds,
+            "interval": interval_seconds,
+        }
+
+    def get_oidc_device_by_user_code(self, user_code: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        clean = user_code.strip().upper()
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM oidc_device_codes WHERE user_code = ?", (clean,)).fetchone()
+            if row is None or int(row["expires_at"]) <= now:
+                return None
+            return dict(row)
+
+    def approve_oidc_device_code(self, device_code: str, principal_id: str) -> bool:
+        now = int(time.time())
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE oidc_device_codes
+                SET status = 'approved', principal_id = ?
+                WHERE device_code = ? AND status = 'pending' AND expires_at > ?
+                """,
+                (principal_id, device_code, now),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+
+    def poll_oidc_device_code(self, device_code: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM oidc_device_codes WHERE device_code = ?", (device_code,)).fetchone()
+            if row is None:
+                return None
+            data = dict(row)
+            if int(data["expires_at"]) <= now:
+                conn.execute("DELETE FROM oidc_device_codes WHERE device_code = ?", (device_code,))
+                conn.commit()
+                return {"status": "expired"}
+            if data["status"] == "approved":
+                conn.execute("DELETE FROM oidc_device_codes WHERE device_code = ?", (device_code,))
+                conn.commit()
+            return data
 
     def set_org_role(self, principal_id: str, org_role: str) -> dict[str, Any]:
         if org_role not in ORG_ROLES:

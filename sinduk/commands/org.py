@@ -7,12 +7,22 @@ import urllib.parse
 import requests  # type: ignore
 import click
 
+from ..server_auth import hash_password
 from ..server_storage import ACL_PERMS, ORG_ROLES, PRINCIPAL_KINDS
 from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
 
 _CONFIG_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
 _SERVER_DIR = os.path.expanduser((os.environ.get("SINDUK_SERVER_DIR") or os.path.join(_CONFIG_DIR, "server")).strip())
 _DEFAULT_SERVER_DB = os.path.join(_SERVER_DIR, "server.db")
+_MIN_PASSWORD_LENGTH = 8
+_ERR_PASSWORD_TOO_SHORT = f"Password must be at least {_MIN_PASSWORD_LENGTH} characters."
+
+
+def _validate_relay_password(password: str | None) -> str | None:
+    """Validate optional relay password length before hashing or sending."""
+    if password is not None and len(password) < _MIN_PASSWORD_LENGTH:
+        raise click.ClickException(_ERR_PASSWORD_TOO_SHORT)
+    return password
 
 
 def _resolve_db_path(db_path: str | None) -> str:
@@ -49,6 +59,10 @@ def org():
 
 @org.command("bootstrap")
 @click.option("--name", required=True, help="Display name of the initial organization owner.")
+@click.option("--email", default=None, help="Owner email address (enables password or invite-only SSO login).")
+@click.option("--password", "password_opt", default=None, help="Initial relay password for owner (min 8 chars).")
+@click.option("--prompt-password", is_flag=True, help="Prompt interactively for initial owner relay password.")
+@click.option("--no-token", is_flag=True, help="Skip issuing a static bearer token (use password or SSO login).")
 @click.option(
     "--db",
     "db_path",
@@ -56,7 +70,15 @@ def org():
     help="Path to sync server SQLite DB (defaults to SINDUK_SERVER_DB or ~/.config/sinduk/server/server.db).",
 )
 @click.option("--label", default="bootstrap-owner", show_default=True, help="Bearer token label.")
-def org_bootstrap(name: str, db_path: str | None, label: str):
+def org_bootstrap(
+    name: str,
+    email: str | None,
+    password_opt: str | None,
+    prompt_password: bool,
+    no_token: bool,
+    db_path: str | None,
+    label: str,
+):
     """Bootstrap the first organization owner principal on the local server DB."""
     try:
         from ..server import SyncServerDB
@@ -64,16 +86,32 @@ def org_bootstrap(name: str, db_path: str | None, label: str):
     except ImportError as exc:
         raise click.ClickException("Server DB bootstrap requires [server] extra: pip install 'sinduk[server]'") from exc
 
+    pw = password_opt
+    if prompt_password and pw is None:
+        pw = click.prompt("Owner relay password", hide_input=True, confirmation_prompt=True)
+    _validate_relay_password(pw)
+    if no_token and not pw and not (email and email.strip()):
+        raise click.ClickException("--no-token requires --email or --password so the owner can sign in.")
+
     db = SyncServerDB(db_path=_resolve_db_path(db_path))
     store = SyncServerV2Store(db)
     try:
-        res = store.bootstrap_owner(name=name, token_label=label)
+        res = store.bootstrap_owner(
+            name=name,
+            token_label=label,
+            email=email,
+            password_hash=hash_password(pw) if pw else None,
+            issue_token=not no_token,
+        )
     except ValueError as e:
         raise click.ClickException(str(e)) from e
 
     p = res["principal"]
     click.echo(f"Bootstrapped org owner: {p['name']} ({p['id']})")
-    click.echo(f"Bearer token (save securely, shown once): {res['token']}")
+    if p.get("email"):
+        click.echo(f"Email: {p['email']}")
+    if res.get("token"):
+        click.echo(f"Bearer token (save securely, shown once): {res['token']}")
 
 
 @org.command("recover-owner")
@@ -108,22 +146,84 @@ def org_recover_owner(db_path: str | None, label: str):
 @click.option("--name", required=True, help="Principal display name.")
 @click.option("--kind", type=click.Choice(PRINCIPAL_KINDS), default="person", show_default=True)
 @click.option("--role", "org_role", type=click.Choice(ORG_ROLES), default="member", show_default=True)
+@click.option("--email", default=None, help="Principal email address (enables password or invite-only SSO login).")
+@click.option("--password", "password_opt", default=None, help="Initial relay password (min 8 chars).")
+@click.option("--no-token", is_flag=True, help="Invite without issuing a static bearer token immediately.")
 @click.option("--server", "server_url", default=None, help="Relay server URL.")
 @click.option("--token", default=None, help="Bearer token.")
-def org_add_principal(name: str, kind: str, org_role: str, server_url: str | None, token: str | None):
+def org_add_principal(
+    name: str,
+    kind: str,
+    org_role: str,
+    email: str | None,
+    password_opt: str | None,
+    no_token: bool,
+    server_url: str | None,
+    token: str | None,
+):
     """Create a person or machine principal on the Relay v2 server."""
+    _validate_relay_password(password_opt)
     base_url, headers = _resolve_relay_client(server_url, token)
+    payload: dict = {"kind": kind, "name": name, "org_role": org_role, "issue_token": not no_token}
+    if email and email.strip():
+        payload["email"] = email.strip()
+    if password_opt:
+        payload["password"] = password_opt
     resp = requests.post(
         f"{base_url}/api/v2/org/principals",
-        json={"kind": kind, "name": name, "org_role": org_role},
+        json=payload,
         headers=headers,
         timeout=15,
     )
     data = _handle_response(resp)
     p = data["principal"]
     click.echo(f"Created {p['kind']} principal '{p['name']}' ({p['id']}) with role '{p['org_role']}'.")
+    if p.get("email"):
+        click.echo(f"Email: {p['email']}")
     if data.get("token"):
         click.echo(f"Bearer token (shown once): {data['token']}")
+
+
+@org.command("set-password")
+@click.argument("principal_id")
+@click.option("--password", "password_opt", default=None, help="New relay password (min 8 chars; prompted if omitted).")
+@click.option("--server", "server_url", default=None, help="Relay server URL.")
+@click.option("--token", default=None, help="Bearer token.")
+def org_set_password(principal_id: str, password_opt: str | None, server_url: str | None, token: str | None):
+    """Set or rotate the relay password for PRINCIPAL_ID."""
+    pw = password_opt
+    if pw is None:
+        pw = click.prompt("New relay password", hide_input=True, confirmation_prompt=True)
+    _validate_relay_password(pw)
+    base_url, headers = _resolve_relay_client(server_url, token)
+    resp = requests.post(
+        f"{base_url}/api/v2/org/principals/{urllib.parse.quote(principal_id, safe='')}/password",
+        json={"password": pw},
+        headers=headers,
+        timeout=15,
+    )
+    _handle_response(resp)
+    click.echo(f"Updated relay password for {principal_id}.")
+
+
+@org.command("bind-email")
+@click.argument("principal_id")
+@click.argument("email")
+@click.option("--clear-idp", is_flag=True, help="Reset bound SSO issuer/subject so the user can re-link on next login.")
+@click.option("--server", "server_url", default=None, help="Relay server URL.")
+@click.option("--token", default=None, help="Bearer token.")
+def org_bind_email(principal_id: str, email: str, clear_idp: bool, server_url: str | None, token: str | None):
+    """Bind or update the email address on PRINCIPAL_ID (for invite-only SSO / password login)."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    resp = requests.post(
+        f"{base_url}/api/v2/org/principals/{urllib.parse.quote(principal_id, safe='')}/email",
+        json={"email": email, "clear_idp": clear_idp},
+        headers=headers,
+        timeout=15,
+    )
+    data = _handle_response(resp)
+    p = data["principal"]
+    click.echo(f"Bound email '{p.get('email')}' to {p['name']} ({p['id']}).")
 
 
 @org.command("list-principals")
@@ -136,7 +236,8 @@ def org_list_principals(server_url: str | None, token: str | None):
     data = _handle_response(resp)
     for p in data.get("principals", []):
         status = "active" if p.get("active") else "inactive"
-        click.echo(f"{p['id']}  {p['kind']:7s}  {p['org_role']:10s}  {status:8s}  {p['name']}")
+        suffix = f"  <{p['email']}>" if p.get("email") else ""
+        click.echo(f"{p['id']}  {p['kind']:7s}  {p['org_role']:10s}  {status:8s}  {p['name']}{suffix}")
 
 
 @org.command("set-role")

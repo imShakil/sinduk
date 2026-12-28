@@ -45,6 +45,7 @@
         <div class="auth-bar">
           <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="Admin token (sinduk_tok_…)" autocomplete="off" data-enter="connect()" />
           <button id="connectBtn" type="button" class="btn btn-primary btn-sm">Connect</button>
+          <button id="logoutBtn" type="button" class="btn btn-ghost btn-sm hidden">Sign out</button>
           <button id="refreshBtn" type="button" class="btn btn-ghost btn-icon" title="Refresh" aria-label="Refresh"><i data-icon="refresh-cw"></i></button>
           <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
         </div>
@@ -55,6 +56,23 @@
           <div id="bannerMsg"></div>
           <button id="bannerClose" type="button" class="btn btn-ghost btn-xs">Dismiss</button>
         </output>
+
+        <section id="authCard" class="card auth-card" aria-label="Sign in">
+          <div class="card-head">
+            <div>
+              <h2>Sign in to relay console</h2>
+              <p id="authSubtitle">Sign in with your relay email/password, SSO, or paste an admin bearer token above.</p>
+            </div>
+            <div id="ssoAuthBox" class="auth-sso hidden">
+              <button id="ssoLoginBtn" type="button" class="btn btn-ghost btn-sm">Sign in with Google</button>
+            </div>
+          </div>
+          <div id="passwordAuthBox" class="auth-row">
+            <input id="loginIdentifier" type="text" aria-label="Email or username" placeholder="Email or username" autocomplete="username" />
+            <input id="loginPassword" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" />
+            <button id="passwordLoginBtn" type="button" class="btn btn-primary btn-sm">Sign in</button>
+          </div>
+        </section>
 
         <section class="stats" aria-label="Organization summary">
           <div class="stat-card"><div class="stat-label">Active people and machines</div><div id="statPrincipals" class="stat-val">—</div></div>
