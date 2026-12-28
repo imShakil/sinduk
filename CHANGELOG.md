@@ -2,6 +2,20 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 3.1.0 (unreleased)
+
+### Added
+
+- Relay v2 password authentication (`#171`): Argon2id password hashing for owner/admin and person principals,
+  `RelayLoginThrottle` exponential backoff, expiring session tokens (`SINDUK_TOKEN_TTL_SECONDS`), headless env
+  bootstrap (`SINDUK_OWNER_EMAIL` / `SINDUK_OWNER_PASSWORD`), `/api/v2/auth/login` + `/logout`, `/admin` login &
+  password management UI, and `sinduk org bootstrap --email --password` / `set-password`.
+- Invite-only Google/OIDC SSO (`#172`): Authorization Code + PKCE, JWKS ID token verification, strict invite-only policy
+  (`SINDUK_OWNER_EMAIL`, `SINDUK_ADMIN_EMAILS`, pre-invited principals in `principals`), immutable `(idp_issuer, idp_subject)`
+  binding (`#120` prep), and `/admin` Sign in with Google + Invite by Email dialog.
+- Relay CLI authentication (`#118`): `sinduk login` (password, `--sso` browser loopback callback, and `--sso --device`
+  device-code flow) and `sinduk logout`.
+
 ## 3.0.2 (unreleased)
 
 ### Added
