@@ -1,0 +1,286 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 380px;
+  min-height: 440px;
+  max-height: 580px;
+  overflow-y: auto;
+  background: #0b0f0e;
+  color: #e2f0eb;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  background: #111917;
+  border-bottom: 1px solid rgba(52, 211, 153, 0.14);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-name {
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.top-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.badge-ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: #34d399;
+}
+
+.badge-warn {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fbbf24;
+}
+
+.banner {
+  margin: 8px 12px 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: rgba(52, 211, 153, 0.14);
+  color: #e2f0eb;
+  border: 1px solid rgba(52, 211, 153, 0.3);
+}
+
+.banner.error {
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.view {
+  padding: 12px;
+}
+
+.hidden {
+  display: none !important;
+}
+
+h2 {
+  font-size: 15px;
+  margin-bottom: 4px;
+}
+
+.muted {
+  color: #8aab9c;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 9px;
+  font-size: 12px;
+  color: #8aab9c;
+}
+
+input, select, textarea {
+  width: 100%;
+  background: #111917;
+  color: #e2f0eb;
+  border: 1px solid rgba(52, 211, 153, 0.2);
+  border-radius: 7px;
+  padding: 7px 9px;
+  font: inherit;
+  margin-bottom: 7px;
+}
+
+.field input, .field select {
+  margin-bottom: 0;
+}
+
+.btn {
+  border: 0;
+  border-radius: 7px;
+  padding: 7px 11px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-primary {
+  background: #34d399;
+  color: #021a10;
+}
+
+.btn-ghost {
+  background: #18211e;
+  color: #e2f0eb;
+  border: 1px solid rgba(52, 211, 153, 0.16);
+}
+
+.btn-danger {
+  background: rgba(248, 113, 113, 0.15);
+  color: #fca5a5;
+}
+
+.btn-xs {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.btn-sm {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.btn-full {
+  width: 100%;
+}
+
+.tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.tab {
+  background: #111917;
+  color: #8aab9c;
+  border: 1px solid rgba(52, 211, 153, 0.12);
+  border-radius: 7px;
+  padding: 6px 4px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tab.active {
+  background: rgba(52, 211, 153, 0.14);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+}
+
+.tab-panel {
+  display: none;
+}
+
+.tab-panel.active {
+  display: block;
+}
+
+.toolbar, .filters {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.toolbar input {
+  margin-bottom: 0;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.card, .item-card {
+  background: #111917;
+  border: 1px solid rgba(52, 211, 153, 0.14);
+  border-radius: 9px;
+  padding: 10px;
+}
+
+.item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.item-title {
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.item-sub {
+  color: #8aab9c;
+  font-size: 11px;
+  margin: 2px 0 7px;
+  word-break: break-all;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.form-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.gen-output {
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  background: #0b0f0e;
+  border: 1px solid rgba(52, 211, 153, 0.2);
+  border-radius: 7px;
+  padding: 9px;
+  margin-bottom: 9px;
+  word-break: break-all;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.check input {
+  width: auto;
+  margin: 0;
+}
+
+.hint {
+  margin-top: 10px;
+  padding: 8px;
+  border-radius: 7px;
+  background: #111917;
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  font-size: 11px;
+  color: #fbbf24;
+  word-break: break-all;
+}
+
+.hint code {
+  display: block;
+  margin-top: 4px;
+  color: #e2f0eb;
+}

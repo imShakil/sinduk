@@ -81,6 +81,7 @@ Changelog = "https://github.com/imshakil/sinduk/blob/main/CHANGELOG.md"
 [project.scripts]
 sinduk = "sinduk.cli:cli"
 sinduk-server = "sinduk.commands.server:server"
+sinduk-nm = "sinduk.browser_host:main"
 pacli = "sinduk.cli:cli"
 
 [build-system]

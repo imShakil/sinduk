@@ -2,6 +2,19 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 3.3.0 (unreleased)
+
+### Added
+
+- **MV3 Browser Extension & Native Messaging Host (`#186`–`#188`):**
+  - Added `sinduk/browser_host.py` (`sinduk-nm` stdio Native Messaging bridge) and `sinduk browser install-host` /
+    `uninstall-host` / `status` CLI commands with pinned extension IDs and inactivity auto-lock in host memory (`#186`).
+  - Added Chrome/Edge/Firefox MV3 extension under `extension/` with strict `eTLD+1`/exact domain matching,
+    `https://` → `http://` downgrade protection, top-frame-only autofill (`Cmd/Ctrl+Shift+L`), and 1-click fill (`#187`).
+  - Added manual `password`/`token`/`ssh`/`note` item creation, lightweight vault CRUD (search, copy, edit, trash),
+    login submit & opt-in token detection prompts, opt-in auto-save mode with Undo toast, live TOTP copy, and built-in
+    password/passphrase generator (`#188`).
+
 ## 3.2.0 (unreleased)
 
 ### Added
