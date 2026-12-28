@@ -314,7 +314,7 @@ function populateSettingsUI() {
   document.getElementById("sAutoTotp").checked = Boolean(currentSettings.autoCopyTotp);
   document.getElementById("sTokenDetect").checked = Boolean(currentSettings.tokenDetectionEnabled);
   document.getElementById("sAutoSaveMode").value = currentSettings.autoSaveMode || "prompt";
-  document.getElementById("sWebUiUrl").value = currentSettings.webUiUrl || "http://127.0.0.1:5000";
+  document.getElementById("sWebUiUrl").value = currentSettings.webUiUrl || "http://127.0.0.1:58371";
   document.getElementById("sIgnoredDomains").value = (currentSettings.ignoredDomains || []).join(", ");
 }
 
@@ -358,7 +358,11 @@ document.getElementById("lockBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("openWebBtn").addEventListener("click", () => {
-  void chrome.tabs.create({ url: currentSettings.webUiUrl || "http://127.0.0.1:5000" });
+  void chrome.tabs.create({ url: currentSettings.webUiUrl || "http://127.0.0.1:58371" });
+});
+
+document.getElementById("copyInstallCmdBtn").addEventListener("click", () => {
+  void copyText(document.getElementById("installCmd").textContent, "Install command");
 });
 
 for (const btn of document.querySelectorAll(".tab")) {
@@ -429,7 +433,7 @@ document.getElementById("saveSettingsBtn").addEventListener("click", async () =>
     tokenDetectionEnabled: document.getElementById("sTokenDetect").checked,
     autoSaveMode: document.getElementById("sAutoSaveMode").value,
     defaultVault: document.getElementById("sDefaultVault").value || "personal",
-    webUiUrl: document.getElementById("sWebUiUrl").value.trim() || "http://127.0.0.1:5000",
+    webUiUrl: document.getElementById("sWebUiUrl").value.trim() || "http://127.0.0.1:58371",
     ignoredDomains: ignored,
   });
   await sendHost("set_idle_timeout", { seconds: mins * 60 }).catch(() => {});

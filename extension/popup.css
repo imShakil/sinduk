@@ -198,6 +198,11 @@ input, select, textarea {
   margin-bottom: 0;
 }
 
+.toolbar .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .list {
   display: flex;
   flex-direction: column;
@@ -283,4 +288,8 @@ input, select, textarea {
   display: block;
   margin-top: 4px;
   color: #e2f0eb;
+}
+
+.hint-btn {
+  margin-top: 6px;
 }

@@ -248,6 +248,7 @@ def test_browser_cli_install_uninstall_and_extension_manifest(tmp_path):
     ext_dir = Path(__file__).resolve().parent.parent / "extension"
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
+    assert manifest["version"] == "3.2.0"
     assert "nativeMessaging" in manifest["permissions"]
     assert manifest["content_scripts"][0]["all_frames"] is False
     for asset in (
@@ -260,6 +261,40 @@ def test_browser_cli_install_uninstall_and_extension_manifest(tmp_path):
         "icons/icon128.png",
     ):
         assert (ext_dir / asset).is_file(), f"Missing extension asset: {asset}"
+
+    # Ensure Web UI URL defaults consistently point to DEFAULT_WEB_PORT (58371)
+    for ui_file in ("shared.js", "popup.html", "popup.js"):
+        txt = (ext_dir / ui_file).read_text(encoding="utf-8")
+        assert "127.0.0.1:58371" in txt
+        assert "127.0.0.1:5000" not in txt
+
+    # Verify extension packager builds clean Chrome (no Gecko keys) & Firefox zips
+    import importlib.util
+    import zipfile
+
+    pkg_spec = importlib.util.spec_from_file_location(
+        "package_extension", ext_dir.parent / "scripts" / "package_extension.py"
+    )
+    assert pkg_spec is not None and pkg_spec.loader is not None
+    pkg_mod = importlib.util.module_from_spec(pkg_spec)
+    sys.modules["package_extension"] = pkg_mod
+    pkg_spec.loader.exec_module(pkg_mod)
+
+    out_dir = tmp_path / "dist"
+    chrome_zip = pkg_mod.package_extension("chrome", extension_dir=ext_dir, output_dir=out_dir)
+    firefox_zip = pkg_mod.package_extension("firefox", extension_dir=ext_dir, output_dir=out_dir)
+    assert chrome_zip.is_file() and firefox_zip.is_file()
+
+    with zipfile.ZipFile(chrome_zip) as zf:
+        c_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert "browser_specific_settings" not in c_manifest
+        assert "key" not in c_manifest
+        assert "icons/icon128.png" in zf.namelist()
+        assert "logo.svg" not in zf.namelist()
+
+    with zipfile.ZipFile(firefox_zip) as zf:
+        f_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert "browser_specific_settings" in f_manifest
 
 
 def test_phase9_modules_import_without_flask():

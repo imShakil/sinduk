@@ -364,14 +364,14 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
 
 ## 7. Browser Extension (`extension/` + `sinduk-nm`)
 
-1. Load `extension/` unpacked in Chrome/Edge (`chrome://extensions` → Developer mode → Load unpacked) and note the Extension ID.
+1. Install from the Chrome Web Store / unpacked `extension/` in Chrome/Edge (`chrome://extensions` → Developer mode → Load unpacked), or package a clean upload zip via `python3 scripts/package_extension.py --target chrome` (`dist/sinduk-chrome-*.zip`).
 2. Register the local Native Messaging host manifest:
    ```bash
    sinduk browser install-host --chrome --extension-id <your_extension_id>
    # Or for Firefox:
    sinduk browser install-host --firefox
    ```
-3. Unlock in the extension popup with your master password (optionally cached in the OS keychain). Keys stay strictly inside `sinduk-nm` memory and auto-lock on inactivity.
+3. Unlock in the extension popup with your master password (optionally cached in the OS keychain). Keys stay strictly inside `sinduk-nm` memory and auto-lock on inactivity. See [docs/privacy.html](privacy.html) and [docs/chrome-web-store.md](chrome-web-store.md) for privacy and Chrome Web Store submission details.
 
 ---
 
