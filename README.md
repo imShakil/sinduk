@@ -1,4 +1,4 @@
-# 🔐 sinduk
+# <img src="docs/logo.svg" alt="Sinduk logo" width="32" height="32" align="absmiddle" /> sinduk
 
 [![Tests](https://github.com/imShakil/sinduk/actions/workflows/python-app.yml/badge.svg?branch=main)](https://github.com/imShakil/sinduk/actions/workflows/python-app.yml)
 [![PyPI version](https://img.shields.io/pypi/v/sinduk.svg)](https://pypi.org/project/sinduk/)
