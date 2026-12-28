@@ -73,7 +73,11 @@ def create_app():
     app.secret_key = os.urandom(32)
 
     app.config["SESSION_PERMANENT"] = False
-    app.config["SESSION_COOKIE_SECURE"] = False
+    app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SINDUK_WEB_SESSION_COOKIE_SECURE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 

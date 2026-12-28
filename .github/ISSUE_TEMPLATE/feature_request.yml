@@ -1,0 +1,32 @@
+name: Feature request
+description: Propose a new feature or enhancement for sinduk
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target area
+      options:
+        - CLI (sinduk)
+        - Local Web UI (sinduk web)
+        - Relay Server & Admin Console (sinduk-server)
+        - Core Protocol / Crypto
+        - Browser Extension
+        - Documentation / CI
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how this should work while keeping sinduk local-first and zero-knowledge.
+    validations:
+      required: true

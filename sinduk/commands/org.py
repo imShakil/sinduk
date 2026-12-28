@@ -10,7 +10,16 @@ import click
 from ..server_storage import ACL_PERMS, ORG_ROLES, PRINCIPAL_KINDS
 from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
 
-_DEFAULT_SERVER_DB = os.path.expanduser("~/.config/sinduk/server/server.db")
+_CONFIG_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
+_SERVER_DIR = os.path.expanduser((os.environ.get("SINDUK_SERVER_DIR") or os.path.join(_CONFIG_DIR, "server")).strip())
+_DEFAULT_SERVER_DB = os.path.join(_SERVER_DIR, "server.db")
+
+
+def _resolve_db_path(db_path: str | None) -> str:
+    if db_path:
+        return db_path
+    env_db = os.environ.get("SINDUK_SERVER_DB", "").strip()
+    return os.path.expanduser(env_db) if env_db else _DEFAULT_SERVER_DB
 
 
 def _resolve_relay_client(server_url: str | None, token: str | None) -> tuple[str, dict[str, str]]:
@@ -40,9 +49,14 @@ def org():
 
 @org.command("bootstrap")
 @click.option("--name", required=True, help="Display name of the initial organization owner.")
-@click.option("--db", "db_path", default=_DEFAULT_SERVER_DB, show_default=True, help="Path to sync server SQLite DB.")
+@click.option(
+    "--db",
+    "db_path",
+    default=None,
+    help="Path to sync server SQLite DB (defaults to SINDUK_SERVER_DB or ~/.config/sinduk/server/server.db).",
+)
 @click.option("--label", default="bootstrap-owner", show_default=True, help="Bearer token label.")
-def org_bootstrap(name: str, db_path: str, label: str):
+def org_bootstrap(name: str, db_path: str | None, label: str):
     """Bootstrap the first organization owner principal on the local server DB."""
     try:
         from ..server import SyncServerDB
@@ -50,7 +64,7 @@ def org_bootstrap(name: str, db_path: str, label: str):
     except ImportError as exc:
         raise click.ClickException("Server DB bootstrap requires [server] extra: pip install 'sinduk[server]'") from exc
 
-    db = SyncServerDB(db_path=db_path)
+    db = SyncServerDB(db_path=_resolve_db_path(db_path))
     store = SyncServerV2Store(db)
     try:
         res = store.bootstrap_owner(name=name, token_label=label)
@@ -63,9 +77,14 @@ def org_bootstrap(name: str, db_path: str, label: str):
 
 
 @org.command("recover-owner")
-@click.option("--db", "db_path", default=_DEFAULT_SERVER_DB, show_default=True, help="Path to sync server SQLite DB.")
+@click.option(
+    "--db",
+    "db_path",
+    default=None,
+    help="Path to sync server SQLite DB (defaults to SINDUK_SERVER_DB or ~/.config/sinduk/server/server.db).",
+)
 @click.option("--label", default="recovered-owner", show_default=True, help="Bearer token label.")
-def org_recover_owner(db_path: str, label: str):
+def org_recover_owner(db_path: str | None, label: str):
     """Issue a new bearer token for the existing active org owner without losing org data."""
     try:
         from ..server import SyncServerDB
@@ -73,7 +92,7 @@ def org_recover_owner(db_path: str, label: str):
     except ImportError as exc:
         raise click.ClickException("Server DB access requires [server] extra: pip install 'sinduk[server]'") from exc
 
-    db = SyncServerDB(db_path=db_path)
+    db = SyncServerDB(db_path=_resolve_db_path(db_path))
     store = SyncServerV2Store(db)
     try:
         res = store.recover_owner_token(token_label=label)

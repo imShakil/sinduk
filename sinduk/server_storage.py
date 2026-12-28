@@ -173,6 +173,7 @@ class MetaStore(Protocol):
         token_label: str,
         principal_id: str | None = None,
         detail: str = "",
+        ip: str = "",
     ) -> None:
         """Record an audit log entry."""
         ...
@@ -856,6 +857,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         token_label: str,
         principal_id: str | None = None,
         detail: str = "",
+        ip: str = "",
     ) -> None:
         with self._conn() as conn:
             conn.execute(
@@ -863,7 +865,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 INSERT INTO server_audit (id, token_id, vault_name, action, ip, timestamp, principal_id, detail)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (uuid.uuid4().hex[:12], token_label, vault_name, action, "", int(time.time()), principal_id, detail),
+                (uuid.uuid4().hex[:12], token_label, vault_name, action, ip, int(time.time()), principal_id, detail),
             )
             conn.commit()
 
@@ -871,7 +873,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         with self._conn() as conn:
             rows = conn.execute(
                 """
-                SELECT id, timestamp, action, vault_name, token_id AS token_label, detail, principal_id
+                SELECT id, timestamp, action, vault_name, token_id AS token_label, detail, principal_id, ip
                 FROM server_audit
                 ORDER BY timestamp DESC, rowid DESC
                 LIMIT ?

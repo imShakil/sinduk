@@ -13,9 +13,10 @@ own computer, and lets a team share them without trusting the server in between.
   signed.
 - **For CI and apps:** `sinduk run` hands secrets to a command as environment variables, without writing them to disk.
 
-> [!IMPORTANT]
-> **Version 3 is in beta.** Its cryptographic design has not been independently reviewed yet, so keep a separate copy of
-> anything you cannot afford to lose. See the [changelog](CHANGELOG.md) and the [security policy](SECURITY.md).
+> [!NOTE]
+> **Independent cryptography review pending.** Version 3's cryptographic design has not been independently audited yet,
+> so keep a separate copy of anything you cannot afford to lose. See the [changelog](CHANGELOG.md) and the
+> [security policy](SECURITY.md).
 
 **Contents:** [Install](#install) · [Quick start](#quick-start) · [Web UI](#web-ui) · [Share with a team](#share-with-a-team) ·
 [Run a relay](#run-a-relay) · [Environments and CI](#environments-and-ci) · [Backups and recovery](#backups-and-recovery) ·
@@ -24,14 +25,14 @@ own computer, and lets a team share them without trusting the server in between.
 
 ## Install
 
-You need macOS or Linux with Python 3.10 or newer. This guide describes the version 3 beta:
+You need macOS or Linux with Python 3.10 or newer:
 
 ```sh
-pipx install "sinduk[web]==3.0.0b0"
+pipx install "sinduk[web]"
 sinduk --version
 ```
 
-`pip install` works the same way. Without `==3.0.0b0` you get the last stable release, 2.1.0, which works differently.
+`pip install` works the same way (`pip install sinduk` gives the core CLI without web/server extras).
 
 | Extra | Adds |
 |---|---|
@@ -127,14 +128,14 @@ those at their source: nobody can make a person forget what they already saw.
 A relay stores your team's encrypted vaults and decides who may sync them. It cannot read them.
 
 ```sh
-pip install "sinduk[server]==3.0.0b0"
+pip install "sinduk[server]"
 sinduk org bootstrap --name "Alice"           # prints the owner's access token once
 sinduk server start --daemon                  # listens on 127.0.0.1:58380
 ```
 
 Put an HTTPS proxy in front so others can reach it; clients refuse plain `http://` to another machine. The
-[hosting guide](docs/setup-and-hosting.md) has ready-made setups for systemd, Docker, Caddy and Tailscale, plus backups
-and upgrades.
+[hosting guide](docs/setup-and-hosting.md) has ready-made setups for systemd, Docker, Caddy and Tailscale, plus backups,
+upgrades, and [environment variables](.env.example).
 
 Then open `https://relay.example.com/admin`, sign in with the owner's token and choose **Add**. Enter a person's name and
 the vaults they may sync, and the console gives you a command to send them:
@@ -168,7 +169,7 @@ Store the printed `SINDUK_IDENTITY` as a secret in your CI system. With a relay,
 console and store its token. In GitHub Actions:
 
 ```yaml
-- uses: imShakil/sinduk@v3.0.0-beta
+- uses: imShakil/sinduk@v3.0.1
   with:
     identity: ${{ secrets.SINDUK_IDENTITY }}
     server: https://relay.example.com

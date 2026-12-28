@@ -21,7 +21,7 @@ from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_b
 from .log import get_logger
 from .private_files import ensure_private_file
 
-CONFIG_DIR = os.path.expanduser("~/.config/sinduk")
+CONFIG_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
 LEGACY_CONFIG_DIR = os.path.expanduser("~/.config/pacli")
 
 

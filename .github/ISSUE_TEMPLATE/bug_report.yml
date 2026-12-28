@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a bug in the sinduk CLI, Web UI, or Relay server
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - CLI (sinduk)
+        - Local Web UI (sinduk web)
+        - Relay Server & Admin Console (sinduk-server)
+        - Docker / Hosting
+        - GitHub Action / CI
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sinduk version
+      placeholder: "e.g. 3.0.1 (from `sinduk --version`)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS / Runtime
+      placeholder: "e.g. macOS 15 / Ubuntu 24.04, Python 3.11 or Docker"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run '...'
+        2. See error '...'
+    validations:
+      required: true
+  - type: checkboxes
+    id: security
+    attributes:
+      label: Security check
+      options:
+        - label: I confirmed this is NOT a security vulnerability (report vulnerabilities privately via Security Policy).
+          required: true

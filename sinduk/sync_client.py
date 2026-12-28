@@ -13,7 +13,8 @@ from .private_files import write_private
 
 logger = get_logger("sinduk.sync_client")
 
-SYNC_CONFIG_PATH = os.path.expanduser("~/.config/sinduk/sync_config.json")
+_CONFIG_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
+SYNC_CONFIG_PATH = os.path.join(_CONFIG_DIR, "sync_config.json")
 
 
 def get_sync_config() -> dict:

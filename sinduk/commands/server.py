@@ -13,7 +13,8 @@ from ..log import get_logger
 
 logger = get_logger("sinduk.server_cli")
 
-SERVER_DIR = os.path.expanduser("~/.config/sinduk/server")
+_CONFIG_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
+SERVER_DIR = os.path.expanduser((os.environ.get("SINDUK_SERVER_DIR") or os.path.join(_CONFIG_DIR, "server")).strip())
 SERVER_PID_PATH = os.path.join(SERVER_DIR, "server.pid")
 SERVER_STATE_PATH = os.path.join(SERVER_DIR, "server_state.json")
 SERVER_LOG_PATH = os.path.join(SERVER_DIR, "server.log")

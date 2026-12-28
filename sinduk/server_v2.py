@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import sqlite3
 import threading
 import time
@@ -12,10 +13,11 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Protocol
 
-from flask import Flask, Response, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, has_request_context, jsonify, request, send_from_directory
 
 from .core.offboarding import bundle_genesis_hash, removal_verified
 from .core.transport import TransportError, validate_vault_id
+from .log import get_logger
 from .server_storage import (
     ACL_PERMS,
     ORG_ROLES,
@@ -47,6 +49,9 @@ _ERR_INVALID_VAULT_ID = "Invalid vault_id"
 _ERR_VAULT_NOT_FOUND = "Vault not found"
 _ERR_FORBIDDEN = "Forbidden"
 _ERR_OWNER_ONLY_ROLE = "Only org owner can assign owner or org_admin"
+_DEFAULT_RATE_LIMIT_MAX = 120
+_DEFAULT_RATE_LIMIT_WINDOW = 60
+logger = get_logger("sinduk.server_v2")
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,27 @@ class BearerTokenAuthProvider:
             token_label=matched["token_label"],
             token_hash=matched["token_hash"],
         )
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if val > 0:
+            return val
+    except ValueError:
+        pass
+    logger.warning("Invalid %s=%r; using %s", name, raw, default)
+    return default
+
+
+def _rate_limiter_from_env() -> "PrincipalRateLimiter":
+    return PrincipalRateLimiter(
+        max_requests=_positive_int_env("SINDUK_RATE_LIMIT_MAX", _DEFAULT_RATE_LIMIT_MAX),
+        window_seconds=_positive_int_env("SINDUK_RATE_LIMIT_WINDOW", _DEFAULT_RATE_LIMIT_WINDOW),
+    )
 
 
 class PrincipalRateLimiter:
@@ -260,8 +286,10 @@ class SyncServerV2Store:
         token_label: str,
         principal_id: str | None = None,
         detail: str = "",
+        ip: str | None = None,
     ) -> None:
-        self.meta.log_audit(action, vault_name, token_label, principal_id=principal_id, detail=detail)
+        resolved_ip = ip if ip is not None else ((request.remote_addr or "") if has_request_context() else "")
+        self.meta.log_audit(action, vault_name, token_label, principal_id=principal_id, detail=detail, ip=resolved_ip)
 
     def list_audit(self, limit: int = 100) -> list[dict]:
         return self.meta.list_audit(limit=limit)
@@ -1072,7 +1100,7 @@ def register_v2_routes(
     """Register Relay /api/v2 endpoints on the given Flask app and return the v2 store."""
     store = SyncServerV2Store(db, meta_store=meta_store, blob_store=blob_store)
     provider = auth_provider or BearerTokenAuthProvider(db)
-    limiter = rate_limiter or PrincipalRateLimiter()
+    limiter = rate_limiter or _rate_limiter_from_env()
     require_auth = _build_require_v2_auth(provider, limiter)
 
     @app.route("/api/v2/health", methods=["GET"])

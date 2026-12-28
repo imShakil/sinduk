@@ -79,6 +79,9 @@ Complete guide to setting up the **Sinduk Relay Server** on a VPS/cloud host, ma
 #### Using Docker Compose (Recommended)
 
 ```bash
+# Optional: copy and customize environment defaults (domain, upload limits, proxy trust)
+cp .env.example .env
+
 # Start using Docker Hub image (or build locally)
 docker compose up -d
 docker compose up -d --build
@@ -88,6 +91,9 @@ SINDUK_BIND_ADDR=0.0.0.0:8742 docker compose up -d
 
 # Start with built-in Caddy HTTPS reverse proxy profile
 docker compose --profile tls up -d
+
+# Or run both Relay + Client Web UI behind Nginx HTTPS on a VPS
+docker compose -f docker-compose.vps.yml up -d
 
 # View logs, check status, or stop (keeps sinduk_server_data volume)
 docker compose logs -f sinduk-server
