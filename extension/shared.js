@@ -9,7 +9,7 @@ const DEFAULT_SETTINGS = {
   autoSaveMode: "prompt", // "prompt" | "new_only" | "all"
   defaultVault: "personal",
   ignoredDomains: [],
-  webUiUrl: "http://127.0.0.1:5000",
+  webUiUrl: "http://127.0.0.1:58371",
 };
 
 const HIGH_CONFIDENCE_TOKEN_PATTERNS = [

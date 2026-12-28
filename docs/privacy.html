@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sinduk Browser Extension — Privacy Policy</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg" />
+  <style>
+    :root {
+      --bg: #080b0f;
+      --surface: #0e1318;
+      --border: #1e2a35;
+      --accent: #00e5a0;
+      --text: #e4eaf0;
+      --muted: #93a7b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2.5rem 1.25rem 4rem;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.65;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 2rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1rem;
+    }
+    h1 { font-size: 1.5rem; margin: 0; }
+    h2 { font-size: 1.12rem; margin: 1.75rem 0 0.5rem; color: var(--accent); }
+    p, li { color: #d5dfe8; }
+    .meta { color: var(--muted); font-size: 0.9rem; margin: 0.25rem 0 0; }
+    code {
+      background: #141b22;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 0.1rem 0.35rem;
+      font-size: 0.88em;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 0.75rem;
+      font-size: 0.92rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.65rem 0.75rem;
+      border: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { background: #141b22; color: var(--text); }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">
+      <img src="logo.svg" alt="Sinduk logo" width="36" height="36" />
+      <div>
+        <h1>Sinduk Browser Extension — Privacy Policy</h1>
+        <p class="meta">Effective date: December 29, 2026 · Local-first &amp; zero-knowledge</p>
+      </div>
+    </div>
+
+    <p>
+      The <strong>Sinduk</strong> browser extension is open-source, local-first, and zero-knowledge.
+      It communicates strictly with the local <code>sinduk-nm</code> Native Messaging host running on your own machine.
+      We do not collect, track, sell, or transmit your passwords, API tokens, SSH credentials, browsing history,
+      analytics, or personal data to any external server.
+    </p>
+
+    <h2>1. Zero Remote Data Collection</h2>
+    <ul>
+      <li><strong>No telemetry or analytics:</strong> The extension contains zero analytics SDKs, error trackers, ads, or remote scripts.</li>
+      <li><strong>No external network requests:</strong> The extension never contacts third-party APIs or developer-operated cloud services.</li>
+      <li><strong>Local host bridge only:</strong> All vault decryption, Argon2id key derivation, TOTP generation, and saving stay inside your local <code>sinduk-nm</code> CLI process.</li>
+    </ul>
+
+    <h2>2. Local Data &amp; Key Handling</h2>
+    <ul>
+      <li><strong>Browser storage (<code>chrome.storage.local</code>):</strong> Stores only non-secret UI preferences (auto-lock minutes, TOTP auto-copy toggle, optional token prompt toggle, default vault label, local Web UI URL, and ignored domains). Master passwords, raw keys, and decrypted secrets are never written to browser storage.</li>
+      <li><strong>In-memory session &amp; optional OS keychain:</strong> Your vault key remains only in <code>sinduk-nm</code> process memory (auto-locked after your configured inactivity timeout) or your operating system keychain if you explicitly choose a cache TTL on unlock.</li>
+      <li><strong>Team sync (optional):</strong> If you save to a team vault configured with your own self-hosted Sinduk Relay or S3 bucket, <code>sinduk-nm</code> pushes only client-encrypted, signed Bundle v2 ciphertext using your CLI configuration.</li>
+    </ul>
+
+    <h2>3. Permission Explanations</h2>
+    <table>
+      <thead>
+        <tr><th>Permission</th><th>Why It Is Needed</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>nativeMessaging</code></td>
+          <td>Communicates exclusively with your locally installed <code>com.sinduk.host</code> (<code>sinduk-nm</code>) binary over standard input/output.</td>
+        </tr>
+        <tr>
+          <td><code>activeTab</code> &amp; <code>tabs</code></td>
+          <td>Reads the active tab's hostname (with <code>https://</code> downgrade protection) to show matching entry counts on the extension badge, fill the active page on user action, or open your local Web UI tab.</td>
+        </tr>
+        <tr>
+          <td><code>https://*/*</code> &amp; <code>http://*/*</code></td>
+          <td>Runs the top-frame-only content script to match visible login fields, autofill credentials on explicit user click or shortcut, and optionally offer to save submitted logins.</td>
+        </tr>
+        <tr>
+          <td><code>clipboardWrite</code></td>
+          <td>Copies usernames, passwords, TOTP codes, SSH commands, or generated passwords when you click Copy or enable TOTP auto-copy.</td>
+        </tr>
+        <tr>
+          <td><code>contextMenus</code></td>
+          <td>Provides the <em>Save selection as Sinduk Token</em> right-click menu item.</td>
+        </tr>
+        <tr>
+          <td><code>storage</code></td>
+          <td>Saves your local extension preferences in <code>chrome.storage.local</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>4. Open Source &amp; Contact</h2>
+    <p>
+      All source code for the extension and Native Messaging host can be audited in the
+      <a href="https://github.com/imShakil/sinduk" rel="noopener">imShakil/sinduk</a> repository.
+      For security or privacy questions, open an issue on
+      <a href="https://github.com/imShakil/sinduk/issues" rel="noopener">GitHub Issues</a>.
+    </p>
+  </main>
+</body>
+</html>
