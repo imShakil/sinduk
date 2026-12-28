@@ -16,6 +16,8 @@ _SERVER_DIR = os.path.expanduser((os.environ.get("SINDUK_SERVER_DIR") or os.path
 _DEFAULT_SERVER_DB = os.path.join(_SERVER_DIR, "server.db")
 _MIN_PASSWORD_LENGTH = 8
 _ERR_PASSWORD_TOO_SHORT = f"Password must be at least {_MIN_PASSWORD_LENGTH} characters."
+_ORG_AUDIT_VAULT = "_org"
+_AUDIT_PRINCIPAL_PW = "org.principal.password"
 
 
 def _validate_relay_password(password: str | None) -> str | None:
@@ -184,17 +186,56 @@ def org_add_principal(
         click.echo(f"Bearer token (shown once): {data['token']}")
 
 
+def _should_use_local_db(db_path: str | None, local: bool, server_url: str | None, token: str | None) -> bool:
+    if local or db_path is not None:
+        return True
+    if server_url or token:
+        return False
+    cfg_url, cfg_tok = resolve_server_params(None, None)
+    return not (cfg_url and cfg_tok) and os.path.exists(_resolve_db_path(None))
+
+
+def _open_local_v2_store(db_path: str | None):
+    try:
+        from ..server import SyncServerDB
+        from ..server_v2 import SyncServerV2Store
+    except ImportError as exc:
+        raise click.ClickException(
+            "Local server DB access requires [server] extra: pip install 'sinduk[server]'"
+        ) from exc
+    return SyncServerV2Store(SyncServerDB(db_path=_resolve_db_path(db_path)))
+
+
 @org.command("set-password")
 @click.argument("principal_id")
 @click.option("--password", "password_opt", default=None, help="New relay password (min 8 chars; prompted if omitted).")
 @click.option("--server", "server_url", default=None, help="Relay server URL.")
 @click.option("--token", default=None, help="Bearer token.")
-def org_set_password(principal_id: str, password_opt: str | None, server_url: str | None, token: str | None):
-    """Set or rotate the relay password for PRINCIPAL_ID."""
+@click.option("--db", "db_path", default=None, help="Path to local sync server SQLite DB (for relay host usage).")
+@click.option("--local", is_flag=True, help="Modify the local server DB directly on the relay host.")
+def org_set_password(
+    principal_id: str,
+    password_opt: str | None,
+    server_url: str | None,
+    token: str | None,
+    db_path: str | None,
+    local: bool,
+):
+    """Set or rotate the relay password for PRINCIPAL_ID (HTTP API or local host DB)."""
     pw = password_opt
     if pw is None:
         pw = click.prompt("New relay password", hide_input=True, confirmation_prompt=True)
     _validate_relay_password(pw)
+    if _should_use_local_db(db_path, local, server_url, token):
+        store = _open_local_v2_store(db_path)
+        try:
+            store.set_principal_password(principal_id, hash_password(pw or ""))
+        except (ValueError, LookupError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        store.log_audit(_AUDIT_PRINCIPAL_PW, _ORG_AUDIT_VAULT, "host-cli", None, principal_id, ip="local")
+        click.echo(f"Updated relay password for {principal_id} (local DB).")
+        return
+
     base_url, headers = _resolve_relay_client(server_url, token)
     resp = requests.post(
         f"{base_url}/api/v2/org/principals/{urllib.parse.quote(principal_id, safe='')}/password",
@@ -212,8 +253,28 @@ def org_set_password(principal_id: str, password_opt: str | None, server_url: st
 @click.option("--clear-idp", is_flag=True, help="Reset bound SSO issuer/subject so the user can re-link on next login.")
 @click.option("--server", "server_url", default=None, help="Relay server URL.")
 @click.option("--token", default=None, help="Bearer token.")
-def org_bind_email(principal_id: str, email: str, clear_idp: bool, server_url: str | None, token: str | None):
-    """Bind or update the email address on PRINCIPAL_ID (for invite-only SSO / password login)."""
+@click.option("--db", "db_path", default=None, help="Path to local sync server SQLite DB (for relay host usage).")
+@click.option("--local", is_flag=True, help="Modify the local server DB directly on the relay host.")
+def org_bind_email(
+    principal_id: str,
+    email: str,
+    clear_idp: bool,
+    server_url: str | None,
+    token: str | None,
+    db_path: str | None,
+    local: bool,
+):
+    """Bind or update the email address on PRINCIPAL_ID (HTTP API or local host DB)."""
+    if _should_use_local_db(db_path, local, server_url, token):
+        store = _open_local_v2_store(db_path)
+        try:
+            p = store.bind_principal_email(principal_id, email, clear_idp=clear_idp)
+        except (ValueError, LookupError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        store.log_audit("org.principal.email", _ORG_AUDIT_VAULT, "host-cli", None, principal_id, ip="local")
+        click.echo(f"Bound email '{p.get('email')}' to {p['name']} ({p['id']}) (local DB).")
+        return
+
     base_url, headers = _resolve_relay_client(server_url, token)
     resp = requests.post(
         f"{base_url}/api/v2/org/principals/{urllib.parse.quote(principal_id, safe='')}/email",

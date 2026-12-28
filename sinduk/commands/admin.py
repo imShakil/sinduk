@@ -3,7 +3,7 @@ import click
 from getpass import getpass
 from ..decorators import master_password_required
 from ..keychain import clear_cached_key, parse_duration
-from ..store import SecretStore
+from ..store import MasterKeyError, SecretStore
 from ..master_rekey import RekeyError
 from ..log import get_logger
 from .. import __version__, __metadata__
@@ -12,7 +12,8 @@ logger = get_logger("sinduk.commands.admin")
 
 
 @click.command()
-def init():
+@click.option("--no-recovery", is_flag=True, default=False, help="Skip creating an offline Personal Recovery Key.")
+def init(no_recovery):
     """
     (Optional) Explicitly set the master password.
 
@@ -37,6 +38,46 @@ def init():
         return
     store.set_master_password()
     click.echo("✅ Master password set. You can now add secrets.")
+    if not no_recovery:
+        rec = store.create_personal_recovery_key()
+        click.echo("\n🛟 Offline Personal Recovery Key (save securely offline — printed ONCE):")
+        click.echo(f"\nSINDUK_PERSONAL_RECOVERY_KEY={rec['token']}\n")
+        click.echo("   If you forget your master password, run: sinduk recover")
+
+
+@click.command()
+@click.option("--recovery-key", default=None, help="Personal Recovery Key (sinduk_prec_…; reads env or prompts).")
+@click.option("--new-password", default=None, help="New master password (prompted interactively if omitted).")
+@click.option("--rotate", is_flag=True, default=False, help="Generate a new Personal Recovery Key after recovery.")
+def recover(recovery_key, new_password, rotate):
+    """Reset a forgotten master password offline using your Personal Recovery Key."""
+    store = SecretStore()
+    if not store.is_master_set():
+        raise click.ClickException("Master password is not set. Run 'sinduk init' first.")
+    if not store.has_personal_recovery_key():
+        raise click.ClickException(
+            "No offline Personal Recovery Key is wrapped on this computer (recovery_wrap.bin missing)."
+        )
+
+    key_val = (recovery_key or os.environ.get("SINDUK_PERSONAL_RECOVERY_KEY") or "").strip()
+    if not key_val:
+        key_val = click.prompt("🔑 Personal Recovery Key (sinduk_prec_…)", hide_input=True).strip()
+
+    pw = new_password
+    if pw is None:
+        pw = click.prompt("🔐 Enter new master password", hide_input=True, confirmation_prompt=True)
+    if not pw:
+        raise click.ClickException("New master password cannot be empty.")
+
+    try:
+        res = store.recover_with_personal_key(key_val, pw, rotate=rotate)
+    except (MasterKeyError, RekeyError, ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo("✅ Master password reset. Secrets, identity keys, and vault key caches re-encrypted.")
+    if res.get("rotated") and res.get("token"):
+        click.echo("\n🛟 New Personal Recovery Key (printed ONCE — save offline):")
+        click.echo(f"\nSINDUK_PERSONAL_RECOVERY_KEY={res['token']}\n")
 
 
 def _execute_change_master_password():

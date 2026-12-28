@@ -15,6 +15,14 @@ Versions follow [Semantic Versioning](https://semver.org).
   binding (`#120` prep), and `/admin` Sign in with Google + Invite by Email dialog.
 - Relay CLI authentication (`#118`): `sinduk login` (password, `--sso` browser loopback callback, and `--sso --device`
   device-code flow) and `sinduk logout`.
+- Zero-knowledge recovery across personal, team, and relay layers (`#173`–`#176`):
+  - Personal Store offline Personal Recovery Key (`sinduk_prec_…`) wrapped locally in `recovery_wrap.bin` via X25519
+    sealing on `sinduk init` / `sinduk recovery personal`, and atomic `sinduk recover` re-keying (`sqlite3.db`,
+    `user_identity.json`, and vault caches) surviving normal `sinduk passwd` changes.
+  - Web UI Emergency Kit banner & download, **Backup → Recovery Key** tab, **Forgot master password?** lock-screen
+    recovery flow (`/api/auth/recover`), and low-admin (`< 2 admins`) recovery key prompt inside the Team modal.
+  - `sinduk recovery create --all`, guided `sinduk recovery restore --vault …` (with `--pull`, `--remove-user`,
+    `--rotate-recovery`, `--push`), and relay host `--db`/`--local` modes for `sinduk org set-password` & `bind-email`.
 
 ## 3.0.2 (unreleased)
 

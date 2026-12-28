@@ -1,6 +1,7 @@
 """CLI commands for multi-device linking/revocation (#113) and offline recovery keys (#114)."""
 
 import json
+import os
 import re
 import socket
 import urllib.parse
@@ -11,14 +12,15 @@ from ..core.identity import (
     create_device_pairing_code,
     create_recovery_identity,
     decode_device_pairing_code,
+    decode_recovery_identity,
 )
 from ..decorators import master_password_required
 from ..helpers import resolve_vault_target
 from ..log import get_logger
 from ..store import SecretStore
-from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
+from ..sync_client import RelayTransport, _normalize_and_validate_server_url, auto_push_vault, resolve_server_params
 from .. import vault as vault_mod
-from ..vault import VaultManager, VaultRole, get_user_identity
+from ..vault import VaultManager, VaultRole, get_local_user_identity, get_user_identity, set_user_identity
 
 logger = get_logger("sinduk.commands.device")
 _NO_IDENTITY_ERR = "No identity set. Run 'sinduk team init' first."
@@ -282,53 +284,245 @@ def recovery():
     """🛟 Manage offline recovery admin keys for vaults."""
 
 
-@recovery.command("create")
-@click.option("--vault", "-v", "vault_name", default=None, help="Vault to add the recovery admin to.")
-@click.option("--project", default=None, help="Project name (use with --env).")
-@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@recovery.command("personal")
+@click.option("--rotate", is_flag=True, default=False, help="Replace an existing Personal Recovery Key.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output recovery key as JSON.")
 @master_password_required
-def recovery_create(vault_name, project, env_name, as_json):
-    """Generate a print-once offline recovery keypair and add it as an admin member ('recovery')."""
-    if not get_user_identity():
-        raise click.ClickException(_NO_IDENTITY_ERR)
-    target_vault = resolve_vault_target(vault_name, project, env_name)
-    if not target_vault:
-        raise click.ClickException("Specify a vault with --vault or --project/--env.")
-
+def recovery_personal(rotate, as_json):
+    """Generate or rotate an offline Personal Recovery Key (wrapped in recovery_wrap.bin)."""
     store = SecretStore()
-    fernet = store.require_fernet()
-    rec = create_recovery_identity()
-
-    vm = VaultManager()
-    try:
-        vm.add_member(
-            target_vault,
-            rec["user_id"],
-            "recovery",
-            role=VaultRole.ADMIN.value,
-            master_fernet=fernet,
-            target_public_key=rec["public_key"],
-            target_signing_key=rec.get("ed25519_pk"),
+    store.require_fernet()
+    if store.has_personal_recovery_key() and not rotate:
+        status = store.get_personal_recovery_status()
+        raise click.ClickException(
+            f"Personal Recovery Key already configured (key_id={status.get('key_id') or 'unknown'}). "
+            "Pass --rotate to generate a replacement."
         )
-    except (ValueError, PermissionError, RuntimeError) as e:
-        raise click.ClickException(str(e))
 
+    rec = store.create_personal_recovery_key()
     if as_json:
         click.echo(
             json.dumps(
                 {
-                    "vault": target_vault,
-                    "user_id": rec["user_id"],
-                    "user_name": "recovery",
-                    "role": "admin",
-                    "SINDUK_RECOVERY_KEY": rec["token"],
+                    "key_id": rec["key_id"],
+                    "created_at": rec["created_at"],
+                    "SINDUK_PERSONAL_RECOVERY_KEY": rec["token"],
                 },
                 indent=2,
             )
         )
         return
 
-    click.echo(f"🛟 Offline recovery admin 'recovery' ({rec['user_id']}) added to '{target_vault}'.")
+    click.echo(f"🛟 Offline Personal Recovery Key created (key_id={rec['key_id']}).")
+    click.echo("⚠️  Store this key offline — it is printed ONCE and resets a forgotten local master password:")
+    click.echo(f"\nSINDUK_PERSONAL_RECOVERY_KEY={rec['token']}\n")
+
+
+def _add_recovery_to_vaults(
+    vm: VaultManager, vault_names: list[str], rec: dict, fernet, strict: bool
+) -> tuple[list[str], list[tuple[str, str]]]:
+    added: list[str] = []
+    failed: list[tuple[str, str]] = []
+    for vname in vault_names:
+        try:
+            vm.add_member(
+                vname,
+                rec["user_id"],
+                "recovery",
+                role=VaultRole.ADMIN.value,
+                master_fernet=fernet,
+                target_public_key=rec["public_key"],
+                target_signing_key=rec.get("ed25519_pk"),
+            )
+            added.append(vname)
+        except (ValueError, PermissionError, RuntimeError) as e:
+            if strict:
+                raise click.ClickException(str(e))
+            failed.append((vname, str(e)))
+    return added, failed
+
+
+@recovery.command("create")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault to add the recovery admin to.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option(
+    "--all", "all_vaults", is_flag=True, default=False, help="Cover all accessible vaults where you are admin."
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output recovery key as JSON.")
+@master_password_required
+def recovery_create(vault_name, project, env_name, all_vaults, as_json):
+    """Generate a print-once offline recovery keypair and add it as an admin member ('recovery')."""
+    if not get_user_identity():
+        raise click.ClickException(_NO_IDENTITY_ERR)
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    if target_vault and all_vaults:
+        raise click.ClickException("Specify either --vault/--project or --all, not both.")
+    if not target_vault and not all_vaults:
+        raise click.ClickException("Specify a vault with --vault, --project/--env, or --all.")
+
+    store = SecretStore()
+    fernet = store.require_fernet()
+    rec = create_recovery_identity()
+    vm = VaultManager()
+
+    vault_names = [target_vault] if target_vault else [v["name"] for v in vm.list_vaults()]
+    if not vault_names:
+        raise click.ClickException("No accessible vaults found.")
+
+    added, failed = _add_recovery_to_vaults(vm, vault_names, rec, fernet, strict=bool(target_vault))
+    if not added:
+        summary = "; ".join(f"{name}: {err}" for name, err in failed)
+        raise click.ClickException(f"Could not add recovery key to any vault ({summary}).")
+
+    if as_json:
+        payload: dict = {
+            "user_id": rec["user_id"],
+            "user_name": "recovery",
+            "role": "admin",
+            "SINDUK_RECOVERY_KEY": rec["token"],
+        }
+        if target_vault:
+            payload["vault"] = added[0]
+        else:
+            payload["vaults"] = added
+            if failed:
+                payload["skipped"] = [{"vault": n, "reason": r} for n, r in failed]
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    targets_label = f"'{added[0]}'" if len(added) == 1 else f"{len(added)} vault(s): {', '.join(added)}"
+    click.echo(f"🛟 Offline recovery admin 'recovery' ({rec['user_id']}) added to {targets_label}.")
+    for skipped_vault, reason in failed:
+        click.echo(f"   ⏭️  Skipped {skipped_vault}: {reason}")
     click.echo("⚠️  Store this recovery key offline — it is printed ONCE and grants admin access:")
     click.echo(f"\nSINDUK_RECOVERY_KEY={rec['token']}\n")
+
+
+def _ensure_vault_available_for_restore(
+    vm: VaultManager, target_vault: str, raw_rec: str, pull: bool, server_url: str | None, api_token: str | None
+) -> None:
+    if pull:
+        res_url, res_tok = resolve_server_params(server_url, api_token)
+        if not res_url or not res_tok:
+            raise click.ClickException("--pull requires a configured relay server URL and bearer token.")
+        from ..v2_sync import pull_v2
+
+        prev_rec_env = os.environ.get("SINDUK_RECOVERY_KEY")
+        try:
+            os.environ["SINDUK_RECOVERY_KEY"] = raw_rec
+            pulled = pull_v2(target_vault, RelayTransport(res_url, res_tok), store_fernet=None)
+            if pulled is None:
+                raise click.ClickException(f"Vault '{target_vault}' not found on relay.")
+        except click.ClickException:
+            raise
+        except Exception as exc:
+            raise click.ClickException(f"Failed to pull '{target_vault}': {exc}") from exc
+        finally:
+            if prev_rec_env is None:
+                os.environ.pop("SINDUK_RECOVERY_KEY", None)
+            else:
+                os.environ["SINDUK_RECOVERY_KEY"] = prev_rec_env
+        return
+
+    if vm.get_vault(target_vault) is None:
+        raise click.ClickException(
+            f"Vault '{target_vault}' is not stored locally. Pass --pull (with relay configured) to fetch it first."
+        )
+
+
+def _push_restored_vault(target_vault: str, fernet) -> None:
+    prev_rec_env = os.environ.pop("SINDUK_RECOVERY_KEY", None)
+    try:
+        sync_res = auto_push_vault(target_vault, fernet)
+    finally:
+        if prev_rec_env is not None:
+            os.environ["SINDUK_RECOVERY_KEY"] = prev_rec_env
+    if sync_res.get("synced"):
+        click.echo(f"☁️ Pushed updated membership for '{target_vault}' (v{sync_res.get('version')}).")
+    else:
+        click.echo(
+            f"⚠️  Warning: could not push to relay ({sync_res.get('error') or sync_res.get('reason')}).", err=True
+        )
+
+
+@recovery.command("restore")
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault name to restore admin access for.")
+@click.option("--project", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option(
+    "--recovery-key", default=None, help="Offline vault recovery key (sinduk_recovery_…; reads env or prompts)."
+)
+@click.option("--name", "identity_name", default=None, help="Display name if creating a replacement local identity.")
+@click.option("--remove-user", default=None, help="Optional lost/compromised sinduk_user_id to remove and rotate key.")
+@click.option("--rotate-recovery", is_flag=True, default=False, help="Replace the used recovery key with a fresh one.")
+@click.option("--pull", is_flag=True, default=False, help="Pull the vault bundle from the configured relay first.")
+@click.option("--push", is_flag=True, default=False, help="Push updated membership bundle to the configured relay.")
+@click.option("--server", "server_url", default=None, help="Relay server URL (with --pull / --push).")
+@click.option("--token", "api_token", default=None, help="Relay bearer token (with --pull / --push).")
+@master_password_required
+def recovery_restore(
+    vault_name,
+    project,
+    env_name,
+    recovery_key,
+    identity_name,
+    remove_user,
+    rotate_recovery,
+    pull,
+    push,
+    server_url,
+    api_token,
+):
+    """Restore admin access to a vault using an offline SINDUK_RECOVERY_KEY."""
+    target_vault = resolve_vault_target(vault_name, project, env_name)
+    if not target_vault:
+        raise click.ClickException("Specify a vault with --vault or --project/--env.")
+
+    raw_rec = (recovery_key or os.environ.get("SINDUK_RECOVERY_KEY") or "").strip()
+    if not raw_rec:
+        raw_rec = click.prompt("🛟 Offline Vault Recovery Key (sinduk_recovery_…)", hide_input=True).strip()
+    try:
+        rec_identity = decode_recovery_identity(raw_rec)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    store = SecretStore()
+    fernet = store.require_fernet()
+    vm = VaultManager()
+    _ensure_vault_available_for_restore(vm, target_vault, raw_rec, pull, server_url, api_token)
+
+    local_identity = get_local_user_identity()
+    if not local_identity:
+        chosen_name = (identity_name or "").strip() or click.prompt("New local identity name (e.g. Alice Recovery)")
+        local_identity = set_user_identity(chosen_name.strip(), master_fernet=fernet)
+        click.echo(
+            f"🆔 Created replacement local identity '{local_identity['user_name']}' ({local_identity['user_id']})."
+        )
+
+    try:
+        res = vm.restore_admin_with_recovery(
+            target_vault,
+            rec_identity=rec_identity,
+            target_identity=local_identity,
+            master_fernet=fernet,
+            remove_user_id=remove_user,
+            rotate_recovery=rotate_recovery,
+        )
+    except (ValueError, PermissionError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(
+        f"✅ Restored admin access to '{target_vault}' for {local_identity['user_name']} "
+        f"({res['user_id']}, {res['action']})."
+    )
+    if res.get("removed_lost_user"):
+        click.echo(f"🔒 Removed '{remove_user}' and rotated the vault encryption key.")
+
+    new_rec = res.get("new_recovery")
+    if new_rec:
+        click.echo("\n🛟 Rotated offline recovery key (stored ONCE):")
+        click.echo(f"\nSINDUK_RECOVERY_KEY={new_rec['token']}\n")
+
+    if push:
+        _push_restored_vault(target_vault, fernet)

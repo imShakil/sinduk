@@ -80,6 +80,61 @@
     margin-top: 1.25rem;
 }
 
+.auth-alt-toggle {
+    margin-top: .75rem;
+    text-align: center;
+}
+
+.auth-link-btn {
+    width: 100%;
+    color: var(--muted2);
+    justify-content: center;
+}
+
+.recover-check-row {
+    display: flex;
+    align-items: center;
+    gap: .55rem;
+    margin-top: .25rem;
+    font-size: .85rem;
+    color: var(--text);
+    cursor: pointer;
+}
+
+.recover-check-row input {
+    width: auto;
+    margin: 0;
+}
+
+.emergency-banner,
+.team-recovery-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .75rem;
+    margin-bottom: 1rem;
+    color: var(--text);
+}
+
+.emergency-banner.hidden,
+.team-recovery-banner.hidden {
+    display: none;
+}
+
+.emergency-copy {
+    margin-top: .25rem;
+    font-size: .84rem;
+    color: var(--muted2);
+}
+
+.emergency-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem;
+}
+
 /* ============================================================
    App shell
    ============================================================ */

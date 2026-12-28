@@ -29,6 +29,7 @@ from .core.bundle import BUNDLE_MAGIC, BUNDLE_SALT_SIZE, encode_bundle, decode_b
 from .core.identity import (
     _b64u_decode,
     _b64u_encode,
+    create_recovery_identity,
     decode_recovery_identity,
     derive_device_id,
     get_machine_identity_from_env,
@@ -110,6 +111,14 @@ def get_user_identity() -> dict:
         return decode_recovery_identity(recovery_raw)
     if os.path.exists(USER_IDENTITY_PATH):
         with open(USER_IDENTITY_PATH, "r") as f:
+            return json.load(f)
+    return {}
+
+
+def get_local_user_identity() -> dict:
+    """Get the persisted local user identity from USER_IDENTITY_PATH (ignoring env overrides)."""
+    if os.path.exists(USER_IDENTITY_PATH):
+        with open(USER_IDENTITY_PATH, "r", encoding="utf-8") as f:
             return json.load(f)
     return {}
 
@@ -976,6 +985,110 @@ class VaultManager:
     def has_fewer_than_two_admins(self, vault_name: str) -> bool:
         """Return True when a vault has fewer than 2 admins."""
         return self.count_admins(vault_name) < 2
+
+    def _apply_recovery_membership(
+        self,
+        v2: "v2_vault.V2Vault",
+        rec_signer: "v2_vault.Signer",
+        target_signer: "v2_vault.Signer",
+        target_identity: dict,
+        remove_user_id: str | None,
+        rotate_recovery: bool,
+    ) -> tuple[str, bool, dict | None]:
+        key = v2.vault_key(rec_signer)
+        ms = v2.membership()
+        target_uid = target_identity["user_id"]
+        target_ed_pk = target_identity["ed25519_pk"]
+        target_x_pk = _normalize_x25519_pk(target_identity.get("public_key") or target_identity.get("x25519_pk"))
+
+        if target_uid not in ms.members:
+            v2.add_member(
+                rec_signer,
+                key,
+                target_uid,
+                target_identity["user_name"],
+                VaultRole.ADMIN.value,
+                target_ed_pk,
+                target_x_pk,
+            )
+            action = "added_admin"
+        elif ms.members[target_uid].role != VaultRole.ADMIN.value:
+            v2.set_role(rec_signer, key, target_uid, VaultRole.ADMIN.value)
+            action = "promoted_admin"
+        else:
+            key = v2.rotate(rec_signer, key).new_vault_key
+            action = "rewrapped_admin"
+
+        removed = False
+        if remove_user_id and remove_user_id in v2.membership().members:
+            if remove_user_id in (target_uid, rec_signer.user_id):
+                raise ValueError("Cannot remove the restored admin or active recovery key in the same operation.")
+            key = v2.remove_member(rec_signer, key, remove_user_id).new_vault_key
+            removed = True
+
+        new_rec: dict | None = None
+        if rotate_recovery:
+            new_rec = create_recovery_identity()
+            v2.add_member(
+                target_signer,
+                key,
+                new_rec["user_id"],
+                "recovery",
+                VaultRole.ADMIN.value,
+                new_rec["ed25519_pk"],
+                new_rec["public_key"],
+            )
+            if rec_signer.user_id in v2.membership().members:
+                v2.remove_member(target_signer, key, rec_signer.user_id)
+        return action, removed, new_rec
+
+    def restore_admin_with_recovery(
+        self,
+        vault_name: str,
+        rec_identity: dict,
+        target_identity: dict,
+        master_fernet: Fernet,
+        remove_user_id: str | None = None,
+        rotate_recovery: bool = False,
+    ) -> dict:
+        """Use an offline recovery identity to restore or add target_identity as a vault admin."""
+        vault_dir = self._get_vault_dir(vault_name)
+        db_path = os.path.join(vault_dir, VAULT_DB_NAME)
+        if not os.path.exists(db_path):
+            raise ValueError(f"Vault '{vault_name}' not found")
+        self._require_v2(vault_name)
+
+        rec_ed, rec_x = load_identity_keys(rec_identity, None)
+        rec_dev = rec_identity.get("device_id") or derive_device_id(_b64u_decode(rec_identity["ed25519_pk"]))
+        rec_signer = v2_vault.Signer(rec_identity["user_id"], rec_dev, rec_ed, rec_x)
+
+        target_uid = target_identity["user_id"]
+        target_ed, target_x = load_identity_keys(target_identity, master_fernet)
+        target_dev = target_identity.get("device_id") or derive_device_id(_b64u_decode(target_identity["ed25519_pk"]))
+        target_signer = v2_vault.Signer(target_uid, target_dev, target_ed, target_x)
+
+        with v2_vault.V2Vault.editing(vault_dir) as v2:
+            action, removed, new_rec = self._apply_recovery_membership(
+                v2, rec_signer, target_signer, target_identity, remove_user_id, rotate_recovery
+            )
+
+        v2 = v2_vault.V2Vault(vault_dir)
+        view_key = v2.vault_key(target_signer)
+        conn = sqlite3.connect(db_path)
+        try:
+            v2.materialize(conn, view_key)
+        finally:
+            conn.close()
+        self._cache_local_vault_key(db_path, target_uid, view_key, master_fernet)
+        self._vault_fernets.pop(vault_name, None)
+        self._log_audit(vault_name, rec_signer.user_id, "recovery_restore", target_uid, f"Recovery action: {action}")
+        return {
+            "vault": vault_name,
+            "action": action,
+            "user_id": target_uid,
+            "removed_lost_user": removed,
+            "new_recovery": new_rec,
+        }
 
     def _ensure_devices_table(self, conn: sqlite3.Connection) -> None:
         conn.execute("""

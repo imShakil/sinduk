@@ -24,6 +24,8 @@ const S = {
   revealTimer: null,
   sshOutputPoller: null,
   envFile: null,
+  pendingRecoveryKey: '',
+  pendingRecoveryKeyId: '',
 };
 
 // ------------------------------------------------------------------
@@ -152,7 +154,12 @@ async function doSetup() {
   if (pw !== pw2) return showMsg('setup-error', 'error', 'Passwords do not match.');
   hide('setup-error');
   const res = await api('POST', '/api/setup/init', { password: pw, confirm: pw2 });
-  if (res?.success) { hide('setup-overlay'); await enterApp(); }
+  if (res?.success) {
+    S.pendingRecoveryKey = res.recovery_key || '';
+    S.pendingRecoveryKeyId = res.recovery_key_id || '';
+    hide('setup-overlay');
+    await enterApp();
+  }
   else showMsg('setup-error', 'error', res?.error || 'Setup failed.');
 }
 
@@ -161,8 +168,29 @@ async function doSetup() {
 // ------------------------------------------------------------------
 function showLogin() {
   hide('setup-overlay'); hide('app');
+  showPasswordLogin();
   show('login-overlay');
   document.getElementById('login-pw').focus();
+}
+
+function showPasswordLogin() {
+  hide('login-recovery-box');
+  show('login-password-box');
+  const sub = document.getElementById('login-subtitle');
+  if (sub) sub.textContent = 'Enter your master password to continue.';
+  hide('login-error');
+  hide('recover-error');
+  document.getElementById('login-pw')?.focus();
+}
+
+function showRecoveryLogin() {
+  hide('login-password-box');
+  show('login-recovery-box');
+  const sub = document.getElementById('login-subtitle');
+  if (sub) sub.textContent = 'Reset your forgotten master password with your Personal Recovery Key.';
+  hide('login-error');
+  hide('recover-error');
+  document.getElementById('recover-key')?.focus();
 }
 
 async function doLogin() {
@@ -174,6 +202,35 @@ async function doLogin() {
   else showMsg('login-error', 'error', res?.error || 'Invalid password.');
 }
 
+async function doRecoverMaster() {
+  const recoveryKey = val('recover-key');
+  const pw = val('recover-pw');
+  const pw2 = val('recover-pw2');
+  const rotate = Boolean(document.getElementById('recover-rotate')?.checked);
+  if (!recoveryKey) return showMsg('recover-error', 'error', 'Personal Recovery Key is required.');
+  if (pw.length < 6) return showMsg('recover-error', 'error', 'Password must be at least 6 characters.');
+  if (pw !== pw2) return showMsg('recover-error', 'error', 'Passwords do not match.');
+  hide('recover-error');
+  const res = await api('POST', '/api/auth/recover', {
+    recovery_key: recoveryKey,
+    new_password: pw,
+    confirm: pw2,
+    rotate,
+  });
+  if (res?.success) {
+    document.getElementById('recover-key').value = '';
+    document.getElementById('recover-pw').value = '';
+    document.getElementById('recover-pw2').value = '';
+    S.pendingRecoveryKey = res.recovery_key || '';
+    S.pendingRecoveryKeyId = res.key_id || '';
+    hide('login-overlay');
+    await enterApp();
+    showToast('Master password reset and re-encrypted cleanly');
+  } else {
+    showMsg('recover-error', 'error', res?.error || 'Recovery failed.');
+  }
+}
+
 async function doLogout() {
   await api('POST', '/api/auth/logout');
   location.reload(); // drop decrypted values and labels from memory and the page
@@ -181,8 +238,61 @@ async function doLogout() {
 
 async function enterApp() {
   showApp();
+  renderEmergencyKitBanner();
   await loadVaults();
   await loadSecrets();
+}
+
+function renderEmergencyKitBanner() {
+  const banner = document.getElementById('emergency-kit-banner');
+  const preview = document.getElementById('emergency-kit-preview');
+  if (!banner || !preview) return;
+  if (!S.pendingRecoveryKey) {
+    banner.classList.add('hidden');
+    return;
+  }
+  const key = S.pendingRecoveryKey;
+  preview.textContent = key.length > 22 ? `${key.slice(0, 16)}…${key.slice(-6)}` : key;
+  banner.classList.remove('hidden');
+}
+
+function dismissEmergencyKit() {
+  S.pendingRecoveryKey = '';
+  S.pendingRecoveryKeyId = '';
+  renderEmergencyKitBanner();
+  document.getElementById('backup-download-kit-btn')?.classList.add('hidden');
+}
+
+async function copyEmergencyKit() {
+  if (!S.pendingRecoveryKey) return;
+  if (await UI.copy(S.pendingRecoveryKey)) showToast('Personal Recovery Key copied');
+}
+
+function downloadEmergencyKit() {
+  if (!S.pendingRecoveryKey) return;
+  const content = [
+    'SINDUK EMERGENCY RECOVERY KIT',
+    '============================',
+    `Created: ${new Date().toISOString()}`,
+    `Key ID:  ${S.pendingRecoveryKeyId || 'local'}`,
+    '',
+    'Personal Recovery Key (resets a forgotten local master password offline):',
+    S.pendingRecoveryKey,
+    '',
+    'CLI usage:',
+    `  SINDUK_PERSONAL_RECOVERY_KEY="${S.pendingRecoveryKey}" sinduk recover`,
+    '',
+    'Keep this document offline in a safe place. Anyone with this key and access to',
+    'your local ~/.config/sinduk/recovery_wrap.bin can reset your master password.',
+  ].join('\n');
+  const blob = new Blob([content + '\n'], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `sinduk_emergency_kit_${new Date().toISOString().slice(0, 10)}.txt`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast('Emergency Recovery Kit downloaded');
 }
 
 function showApp() {
@@ -1602,8 +1712,42 @@ async function doEnvImport() {
 // ------------------------------------------------------------------
 // Backup
 // ------------------------------------------------------------------
-function openBackupModal() { show('backup-backdrop'); }
+function openBackupModal() {
+  show('backup-backdrop');
+  void loadPersonalRecoveryStatus();
+}
 function closeBackupModal() { hide('backup-backdrop'); }
+
+async function loadPersonalRecoveryStatus() {
+  const statusEl = document.getElementById('personal-recovery-status');
+  const dlBtn = document.getElementById('backup-download-kit-btn');
+  if (!statusEl) return;
+  const res = await api('GET', '/api/recovery/personal');
+  if (res?.configured) {
+    const dt = res.created_at ? new Date(res.created_at * 1000).toLocaleDateString() : 'unknown date';
+    statusEl.textContent = `Configured (key ID: ${res.key_id || 'local'} · created ${dt}).`;
+  } else {
+    statusEl.textContent = 'Not yet configured on this machine. Generate one now to prevent lockouts.';
+  }
+  if (dlBtn) dlBtn.classList.toggle('hidden', !S.pendingRecoveryKey);
+}
+
+async function rotatePersonalRecoveryKey() {
+  hide('backup-recovery-msg');
+  const res = await api('POST', '/api/recovery/personal');
+  if (!res?.success || !res.recovery_key) {
+    return showMsg('backup-recovery-msg', 'error', res?.error || 'Could not generate recovery key.');
+  }
+  S.pendingRecoveryKey = res.recovery_key;
+  S.pendingRecoveryKeyId = res.key_id || '';
+  renderEmergencyKitBanner();
+  await loadPersonalRecoveryStatus();
+  await UI.showOnce({
+    title: 'Save your Personal Recovery Key',
+    message: 'Store this key offline. It unwraps your local master key if you forget your password and will not be shown again.',
+    value: res.recovery_key,
+  });
+}
 
 async function doBackupExport() {
   const pw = val('backup-export-pw'), pw2 = val('backup-export-pw2');
@@ -1855,9 +1999,26 @@ async function loadTeamDetails() {
   const isAdmin = S.myIdentity?.role === 'admin';
   const addBtn = document.getElementById('add-member-toggle-btn');
   if (addBtn) addBtn.style.display = isAdmin ? 'inline-flex' : 'none';
+  const recBanner = document.getElementById('team-recovery-banner');
+  if (recBanner) recBanner.classList.toggle('hidden', !(isAdmin && res?.needs_recovery));
 
   renderTeamMembers(members);
   await loadVaultSyncStatus();
+}
+
+async function createVaultRecoveryKey() {
+  if (!S.currentVault) return;
+  hide('team-msg');
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/recovery-key`);
+  if (!res?.success || !res.recovery_key) {
+    return showMsg('team-msg', 'error', res?.error || 'Failed to create recovery key.');
+  }
+  await loadTeamDetails();
+  await UI.showOnce({
+    title: `Recovery key for ${S.currentVault}`,
+    message: 'Store this offline recovery key somewhere safe. It grants admin recovery access via "sinduk recovery restore" and cannot be shown again.',
+    value: `SINDUK_RECOVERY_KEY=${res.recovery_key}`,
+  });
 }
 
 function _renderMemberRoleOptions(currentRole) {

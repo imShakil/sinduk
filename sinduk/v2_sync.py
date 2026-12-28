@@ -146,9 +146,9 @@ def pull_v2(
     blob = current[0]
 
     vm = VaultManager()
-    if vm.get_vault(vault_name) is not None:
-        vm._require_v2(vault_name)  # never merge into, or overwrite, an unsupported local vault
     vault_dir = vm._get_vault_dir(vault_name)
+    if vm.get_vault(vault_name) is not None and os.path.exists(vault_dir):
+        vm._require_v2(vault_name)  # never merge into, or overwrite, an unsupported local vault
     os.makedirs(vault_dir, mode=0o700, exist_ok=True)
     first_contact = not is_v2(vault_dir)
     if first_contact:
