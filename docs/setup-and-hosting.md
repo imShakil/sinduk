@@ -335,3 +335,27 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
        command: pytest
    ```
    Secrets are fetched from the Relay API, decrypted **in memory**, and injected into the child process with zero `.env` files written to disk.
+
+   **Layering & Client-Side Interpolation:**
+   - `--base-vault`: load shared defaults before the target vault (`sinduk run --base-vault app/base --project app --env prod -- uvicorn app:app`).
+   - `--fallback-env`: load lowest-priority defaults from a `.env` file or environment name in `--project`.
+   - `${VAR}` / `${VAR:-default}` references inside secret values are resolved strictly client-side in memory (use `--no-interpolate` to pass literally or `--strict-interpolate` to fail on missing references).
+
+   **Environment Utilities & Leak Prevention:**
+   ```bash
+   sinduk env diff app prod --file .env.example --json
+   sinduk env template app prod -o .env.example
+   sinduk env clone app dev staging --overwrite
+   sinduk scan --staged
+   sinduk scan --hook-config > .pre-commit-config.yaml
+   ```
+
+   **Relay Token Lifecycle, CIDR Allowlists, Audit Export & Webhooks:**
+   ```bash
+   sinduk org token create <principal_id> --label ci-deploy --ttl 30d --allowed-cidr 10.0.0.0/8
+   sinduk org token list
+   sinduk org token revoke <token_id>
+   sinduk org audit --export csv -o relay-audit.csv
+   sinduk org webhook create https://hooks.example.com/sinduk --events bundle.pushed,request.created,principal.offboarded
+   ```
+   Webhooks deliver metadata-only JSON events (never secret values) with optional HMAC-SHA256 `X-Sinduk-Signature` verification.

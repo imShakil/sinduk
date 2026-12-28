@@ -18,6 +18,15 @@ Versions follow [Semantic Versioning](https://semver.org).
   - Personal Store revision history & soft-delete trash (`#181`): local `secret_revisions` + `deleted_at` with atomic
     master re-key support (`master_rekey.py`), `sinduk history`/`sinduk rollback` Personal Store support, `sinduk trash`
     (`list`, `restore`, `purge`), and Web UI History + Trash views.
+- **Infisical-style EnvOps, Secret Leak Scanner & Relay Token/Webhook Controls (`#182`–`#184`):**
+  - Client-side `${VAR}` / `${VAR:-default}` interpolation with cycle detection and `--base-vault` / `--fallback-env`
+    layering in `sinduk run`, plus `sinduk env diff --file`, `sinduk env template`, and `sinduk env clone` (`#182`).
+  - Client-side secret leak scanner (`#183`): `sinduk scan [PATHS...]` and `sinduk scan --staged` (plus
+    `--hook-config`) to catch leaked Personal Store, Team Vault, or Sinduk token values without printing plaintext.
+  - Relay token lifecycle, CIDR allowlists, audit export, & metadata-only webhooks (`#184`): token listing/revocation,
+    TTL + per-token IP CIDR enforcement, `/admin` **Tokens** & **Webhooks** tabs + audit CSV/JSON export (with CSV
+    formula neutralization), `sinduk org token` / `sinduk org webhook` / `sinduk org audit --export`, and SSRF-validated
+    metadata-only webhooks (`bundle.pushed`, `request.created`, `principal.offboarded`).
 
 ## 3.1.0 (unreleased)
 

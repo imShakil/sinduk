@@ -19,7 +19,14 @@ function textCell(value, mono = false) {
   return td;
 }
 
-const BADGES = { active: "badge-ok", completed: "badge-ok", pending: "badge-warn", completed_unverified: "badge-warn" };
+const BADGES = {
+  active: "badge-ok",
+  completed: "badge-ok",
+  pending: "badge-warn",
+  expired: "badge-warn",
+  revoked: "badge-bad",
+  completed_unverified: "badge-warn",
+};
 const ROLES = { owner: "Owner", org_admin: "Org admin", member: "Member", auditor: "Auditor", machine: "Machine" };
 const PERMS = { read: "Read only", write: "Read and write", owner: "Owner" };
 const OFFBOARDING = { pending: "In progress", completed: "Completed", completed_unverified: "Completed without proof" };
@@ -198,15 +205,101 @@ function renderAudit() {
   );
 }
 
+function renderPrincipals(principals, acls, canManage) {
+  const byVaults = (id) => acls.filter((x) => x.principal_id === id).map((x) => x.vault_id).sort(byName).join(", ");
+  const canOffboard = (x) => canManage && x.active && x.org_role !== "owner" && (x.org_role !== "org_admin" || me.org_role === "owner");
+  const canSetPassword = (x) => x.active && x.kind === "person" && (
+    x.id === me.principal_id || me.org_role === "owner" || (me.org_role === "org_admin" && x.org_role !== "owner" && x.org_role !== "org_admin")
+  );
+  const body = document.getElementById("principalsBody");
+  if (!principals.length) {
+    body.replaceChildren(emptyRow(6, "No one here yet."));
+    return;
+  }
+  body.replaceChildren(
+    ...principals.map((x) =>
+      makeRow([
+        principalNameCell(x),
+        textCell(x.kind === "machine" ? "Machine (CI)" : ROLES[x.org_role] || x.org_role),
+        textCell(byVaults(x.id) || "None"),
+        badgeCell(x.active ? "active" : "inactive", x.active ? "Active" : "Offboarded"),
+        idCell(x.id),
+        principalActionsCell(x, canOffboard, canSetPassword),
+      ])
+    )
+  );
+}
+
+function renderOffboarding(offboarding) {
+  const body = document.getElementById("offboardingBody");
+  if (!offboarding.length) {
+    body.replaceChildren(emptyRow(5, "No offboarding records."));
+    return;
+  }
+  body.replaceChildren(
+    ...offboarding.map((x) => {
+      const proven = (x.vaults || []).filter((v) => v.removal_verified).length;
+      const total = (x.vaults || []).length;
+      return makeRow([
+        textCell(x.name),
+        badgeCell(x.status, `${OFFBOARDING[x.status] || x.status} · ${proven} of ${total} vaults proven`),
+        timeCell(x.requested_at),
+        idCell(x.principal_id),
+        x.status === "pending" ? actionCell("Finish", "btn-ghost", () => completeOffboard(x.principal_id)) : textCell(""),
+      ]);
+    })
+  );
+}
+
+function renderDevices(devices) {
+  const body = document.getElementById("devicesBody");
+  if (!body) return;
+  if (!devices.length) {
+    body.replaceChildren(emptyRow(5, "No registered devices."));
+    return;
+  }
+  body.replaceChildren(
+    ...devices.map((x) =>
+      makeRow([
+        textCell(x.principal_name || x.principal_id),
+        badgeCell(x.status, x.status === "active" ? "Active" : "Revoked"),
+        idCell(x.id),
+        textCell(x.fingerprint, true),
+        x.status === "active" ? actionCell("Revoke", "btn-danger", () => revokeDevice(x)) : textCell(""),
+      ])
+    )
+  );
+}
+
+function renderAcls(acls) {
+  const body = document.getElementById("aclBody");
+  if (!acls.length) {
+    body.replaceChildren(emptyRow(4, "No one has access to a vault yet."));
+    return;
+  }
+  body.replaceChildren(
+    ...acls.map((x) =>
+      makeRow([
+        textCell(x.vault_id, true),
+        textCell(x.principal_name || x.principal_id),
+        textCell(PERMS[x.perm] || x.perm),
+        actionCell("Revoke", "btn-danger", () => revokeAcl(x)),
+      ])
+    )
+  );
+}
+
 async function refreshAll() {
   if (!adminToken) return;
   try {
-    const [who, p, o, d, a, au] = await Promise.all([
+    const [who, p, o, d, a, tk, wh, au] = await Promise.all([
       api("/api/v2/auth/verify"),
       api("/api/v2/org/principals"),
       api("/api/v2/org/offboarding"),
       api("/api/v2/org/devices"),
       api("/api/v2/org/acl"),
+      api("/api/v2/org/tokens"),
+      api("/api/v2/org/webhooks"),
       api("/api/v2/org/audit?limit=100"),
     ]);
     me = who;
@@ -215,105 +308,154 @@ async function refreshAll() {
     const offboarding = o.offboarding || [];
     const devices = d.devices || [];
     const acls = a.acl || [];
+    const tokens = tk.tokens || [];
+    const webhooks = wh.webhooks || [];
     cachedAudit = au.audit || [];
     const canManage = me.org_role === "owner" || me.org_role === "org_admin";
-    document.getElementById("addPrincipalBtn").disabled = !canManage;
+    setConsolePermissions(canManage);
     renderPickers(acls);
-    const vaultsOf = (id) => acls.filter((x) => x.principal_id === id).map((x) => x.vault_id).sort(byName).join(", ");
-    const canOffboard = (x) => canManage && x.active && x.org_role !== "owner" && (x.org_role !== "org_admin" || me.org_role === "owner");
-    const canSetPassword = (x) => x.active && x.kind === "person" && (
-      x.id === me.principal_id || me.org_role === "owner" || (me.org_role === "org_admin" && x.org_role !== "owner" && x.org_role !== "org_admin")
-    );
-
     setConnectedUI(me);
 
-    const activePrincipals = principals.filter((x) => x.active).length;
-    const pendingOff = offboarding.filter((x) => x.status === "pending").length;
-    const activeDevices = devices.filter((x) => x.status === "active").length;
-
-    document.getElementById("statPrincipals").textContent = String(activePrincipals);
-    document.getElementById("statOffboarding").textContent = String(pendingOff);
-    document.getElementById("statDevices").textContent = String(activeDevices);
+    document.getElementById("statPrincipals").textContent = String(principals.filter((x) => x.active).length);
+    document.getElementById("statOffboarding").textContent = String(offboarding.filter((x) => x.status === "pending").length);
+    document.getElementById("statDevices").textContent = String(devices.filter((x) => x.status === "active").length);
     document.getElementById("statAcls").textContent = String(acls.length);
 
     document.getElementById("cntPeople").textContent = String(principals.length);
     document.getElementById("cntOffboard").textContent = String(offboarding.length);
     document.getElementById("cntDevices").textContent = String(devices.length);
     document.getElementById("cntAcls").textContent = String(acls.length);
+    document.getElementById("cntTokens").textContent = String(tokens.length);
+    document.getElementById("cntWebhooks").textContent = String(webhooks.length);
     document.getElementById("cntAudit").textContent = String(cachedAudit.length);
 
-    document.getElementById("principalsBody").replaceChildren(
-      ...(principals.length
-        ? principals.map((x) =>
-            makeRow([
-              principalNameCell(x),
-              textCell(x.kind === "machine" ? "Machine (CI)" : ROLES[x.org_role] || x.org_role),
-              textCell(vaultsOf(x.id) || "None"),
-              badgeCell(x.active ? "active" : "inactive", x.active ? "Active" : "Offboarded"),
-              idCell(x.id),
-              principalActionsCell(x, canOffboard, canSetPassword),
-            ])
-          )
-        : [emptyRow(6, "No one here yet.")])
-    );
-
-    document.getElementById("offboardingBody").replaceChildren(
-      ...(offboarding.length
-        ? offboarding.map((x) =>
-            makeRow([
-              textCell(x.name),
-              badgeCell(
-                x.status,
-                `${OFFBOARDING[x.status] || x.status} · ${(x.vaults || []).filter((v) => v.removal_verified).length} of ${(x.vaults || []).length} vaults proven`
-              ),
-              timeCell(x.requested_at),
-              idCell(x.principal_id),
-              x.status === "pending"
-                ? actionCell("Finish", "btn-ghost", () => completeOffboard(x.principal_id))
-                : textCell(""),
-            ])
-          )
-        : [emptyRow(5, "No offboarding records.")])
-    );
-
-    document.getElementById("devicesBody").replaceChildren(
-      ...(devices.length
-        ? devices.map((x) =>
-            makeRow([
-              textCell(x.principal_name || x.principal_id),
-              badgeCell(x.status, x.status === "active" ? "Active" : "Revoked"),
-              idCell(x.id),
-              textCell(x.fingerprint, true),
-              x.status === "active" ? actionCell("Revoke", "btn-danger", () => revokeDevice(x)) : textCell(""),
-            ])
-          )
-        : [emptyRow(5, "No registered devices.")])
-    );
-
-    document.getElementById("aclBody").replaceChildren(
-      ...(acls.length
-        ? acls.map((x) =>
-            makeRow([
-              textCell(x.vault_id, true),
-              textCell(x.principal_name || x.principal_id),
-              textCell(PERMS[x.perm] || x.perm),
-              actionCell("Revoke", "btn-danger", () => revokeAcl(x)),
-            ])
-          )
-        : [emptyRow(4, "No one has access to a vault yet.")])
-    );
-
+    renderPrincipals(principals, acls, canManage);
+    renderOffboarding(offboarding);
+    renderDevices(devices);
+    renderAcls(acls);
+    renderTokens(tokens, canManage);
+    renderWebhooks(webhooks, canManage);
     renderAudit();
   } catch (err) {
     const badge = document.getElementById("connBadge");
     badge.className = "badge badge-bad";
     badge.textContent = "Not connected";
     document.getElementById("statusText").textContent = err.message;
-    document.getElementById("addPrincipalBtn").disabled = true;
+    setConsolePermissions(false);
+    document.getElementById("exportAuditCsvBtn").disabled = true;
+    document.getElementById("exportAuditJsonBtn").disabled = true;
     document.getElementById("authCard")?.classList.remove("hidden");
     document.getElementById("logoutBtn")?.classList.add("hidden");
     showBanner("err", "Failed to load console data: " + err.message);
   }
+}
+
+function setConsolePermissions(canManage) {
+  document.getElementById("addPrincipalBtn").disabled = !canManage;
+  document.getElementById("issueTokenBtn").disabled = !canManage;
+  document.getElementById("addWebhookBtn").disabled = !canManage;
+  document.getElementById("exportAuditCsvBtn").disabled = false;
+  document.getElementById("exportAuditJsonBtn").disabled = false;
+}
+
+const TOKEN_STATUS_LABELS = { active: "Active", expired: "Expired", revoked: "Revoked" };
+
+function canRevokeToken(tok, canManage) {
+  if (!canManage || !tok.active) return false;
+  return (tok.org_role !== "owner" && tok.org_role !== "org_admin") || me.org_role === "owner";
+}
+
+function renderTokens(tokens, canManage) {
+  const body = document.getElementById("tokensBody");
+  if (!tokens.length) {
+    body.replaceChildren(emptyRow(8, "No bearer tokens issued yet."));
+    return;
+  }
+  body.replaceChildren(
+    ...tokens.map((x) =>
+      makeRow([
+        textCell(x.name),
+        textCell(x.principal_name || x.principal_id || "Legacy"),
+        textCell(x.auth_method || "static"),
+        textCell((x.allowed_cidrs || []).join(", ") || "Any IP", true),
+        x.expires_at ? timeCell(x.expires_at) : textCell("Never"),
+        badgeCell(x.status, TOKEN_STATUS_LABELS[x.status] || x.status),
+        idCell(x.id),
+        canRevokeToken(x, canManage) ? actionCell("Revoke", "btn-danger", () => revokeToken(x)) : textCell(""),
+      ])
+    )
+  );
+}
+
+function renderWebhooks(webhooks, canManage) {
+  const body = document.getElementById("webhooksBody");
+  if (!webhooks.length) {
+    body.replaceChildren(emptyRow(5, "No webhooks configured."));
+    return;
+  }
+  body.replaceChildren(
+    ...webhooks.map((x) =>
+      makeRow([
+        textCell(x.url, true),
+        textCell((x.events || []).join(", ")),
+        textCell(x.has_signing_secret ? "HMAC-SHA256" : "None"),
+        idCell(x.id),
+        canManage ? actionCell("Remove", "btn-danger", () => deleteWebhook(x)) : textCell(""),
+      ])
+    )
+  );
+}
+
+async function revokeToken(tok) {
+  const confirmed = await UI.confirm({
+    title: "Revoke bearer token?",
+    message: `Token "${tok.name}" for ${tok.principal_name || tok.principal_id} will stop working immediately.`,
+    confirmLabel: "Revoke token",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await api("/api/v2/org/tokens/" + encodeURIComponent(tok.id) + "/revoke", { method: "POST" });
+    showBanner("ok", "Token revoked.");
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+}
+
+async function deleteWebhook(hook) {
+  const confirmed = await UI.confirm({
+    title: "Remove webhook?",
+    message: `Stop delivering relay events to ${hook.url}?`,
+    confirmLabel: "Remove",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await api("/api/v2/org/webhooks/" + encodeURIComponent(hook.id), { method: "DELETE" });
+    showBanner("ok", "Webhook removed.");
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+}
+
+async function exportAudit(fmt) {
+  if (!adminToken) return;
+  try {
+    const res = await fetch("/api/v2/org/audit/export?limit=1000&format=" + encodeURIComponent(fmt), {
+      headers: { Authorization: "Bearer " + adminToken },
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || ("HTTP " + res.status));
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "sinduk-audit-log." + fmt;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) { showBanner("err", err.message); }
 }
 
 async function setPrincipalPassword(principal) {
@@ -489,13 +631,19 @@ async function logout() {
   for (const id of ["statPrincipals", "statOffboarding", "statDevices", "statAcls"]) {
     document.getElementById(id).textContent = "—";
   }
-  for (const id of ["cntPeople", "cntOffboard", "cntDevices", "cntAcls", "cntAudit"]) {
+  for (const id of ["cntPeople", "cntOffboard", "cntDevices", "cntAcls", "cntTokens", "cntWebhooks", "cntAudit"]) {
     document.getElementById(id).textContent = "0";
   }
+  document.getElementById("issueTokenBtn").disabled = true;
+  document.getElementById("addWebhookBtn").disabled = true;
+  document.getElementById("exportAuditCsvBtn").disabled = true;
+  document.getElementById("exportAuditJsonBtn").disabled = true;
   document.getElementById("principalsBody").replaceChildren(emptyRow(6, "Connect with an org admin token to load principals."));
   document.getElementById("offboardingBody").replaceChildren(emptyRow(5, "No offboarding records."));
   document.getElementById("devicesBody").replaceChildren(emptyRow(5, "No registered devices."));
   document.getElementById("aclBody").replaceChildren(emptyRow(4, "No one has access to a vault yet."));
+  document.getElementById("tokensBody").replaceChildren(emptyRow(8, "No tokens loaded."));
+  document.getElementById("webhooksBody").replaceChildren(emptyRow(5, "No webhooks configured."));
   document.getElementById("auditBody").replaceChildren(emptyRow(5, "No matching audit entries."));
   setSignedOutUI("Signed out");
   showBanner("ok", "Signed out.");
@@ -557,6 +705,8 @@ for (const id of ["loginIdentifier", "loginPassword"]) {
 }
 document.getElementById("refreshBtn").addEventListener("click", refreshAll);
 document.getElementById("auditFilter").addEventListener("input", renderAudit);
+document.getElementById("exportAuditCsvBtn").addEventListener("click", () => { void exportAudit("csv"); });
+document.getElementById("exportAuditJsonBtn").addEventListener("click", () => { void exportAudit("json"); });
 queueMicrotask(() => {
   void initAuth();
 });
@@ -713,6 +863,44 @@ document.getElementById("grantAclBtn").addEventListener("click", async () => {
     if (!vault || !person) return showBanner("err", "Enter a vault name and choose a person.");
     await grantAccess(vault, person, document.getElementById("aPerm").value);
     showBanner("ok", "Access granted.");
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+});
+
+document.getElementById("issueTokenBtn").addEventListener("click", async () => {
+  try {
+    const principalId = document.getElementById("tPrincipal").value;
+    const label = document.getElementById("tLabel").value.trim() || "api-token";
+    const ttlRaw = document.getElementById("tTtl").value.trim();
+    const cidrsRaw = document.getElementById("tCidrs").value.trim();
+    if (!principalId) return showBanner("err", "Choose a person or machine.");
+    const payload = { principal_id: principalId, label, allowed_cidrs: cidrsRaw };
+    if (ttlRaw) payload.ttl_seconds = Number(ttlRaw);
+    const res = await api("/api/v2/org/tokens", { method: "POST", body: JSON.stringify(payload) });
+    document.getElementById("tLabel").value = "";
+    document.getElementById("tCidrs").value = "";
+    await UI.showOnce({
+      title: "Bearer token issued",
+      message: "Save this token now. It can't be shown again.",
+      value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
+    });
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+});
+
+document.getElementById("addWebhookBtn").addEventListener("click", async () => {
+  try {
+    const url = document.getElementById("wUrl").value.trim();
+    const events = document.getElementById("wEvents").value.trim();
+    const signingSecret = document.getElementById("wSecret").value.trim();
+    if (!url || !events) return showBanner("err", "Enter a webhook URL and events.");
+    await api("/api/v2/org/webhooks", {
+      method: "POST",
+      body: JSON.stringify({ url, events, signing_secret: signingSecret }),
+    });
+    document.getElementById("wUrl").value = "";
+    document.getElementById("wSecret").value = "";
+    showBanner("ok", "Webhook added.");
     await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 });

@@ -206,6 +206,20 @@ main {
     width: min(320px, 100%);
 }
 
+.audit-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem;
+    flex: 1 1 260px;
+    justify-content: flex-end;
+}
+
+.audit-actions input {
+    flex: 1 1 200px;
+    min-width: 0;
+}
+
 .form-row {
     display: flex;
     flex-wrap: wrap;

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
+import os
 import secrets
 import sqlite3
 import struct
 import time
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from typing import Any, Protocol, runtime_checkable
@@ -19,7 +22,110 @@ from .core.transport import validate_vault_id
 PRINCIPAL_KINDS = ("person", "machine")
 ORG_ROLES = ("owner", "org_admin", "member", "auditor", "machine")
 ACL_PERMS = ("read", "write", "owner")
+WEBHOOK_EVENTS = ("bundle.pushed", "request.created", "principal.offboarded")
 _ERR_ACCOUNT_DEACTIVATED = "Account is deactivated"
+
+
+def parse_allowed_cidrs(raw: Any) -> list[str]:
+    """Validate and normalize optional CIDR IP allowlists (empty means unrestricted)."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as exc:
+                raise ValueError("Invalid allowed_cidrs JSON") from exc
+            if not isinstance(parsed, list):
+                raise ValueError("allowed_cidrs JSON must be a list")
+            items = [str(item) for item in parsed]
+        else:
+            items = stripped.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(item) for item in raw]
+    else:
+        raise ValueError("allowed_cidrs must be a list or comma-separated string")
+
+    normalized: list[str] = []
+    for item in items:
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        try:
+            net = str(ipaddress.ip_network(cleaned, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"Invalid CIDR network: {cleaned!r}") from exc
+        if net not in normalized:
+            normalized.append(net)
+    return normalized
+
+
+def ip_in_allowed_cidrs(client_ip: str, cidrs: list[str] | tuple[str, ...]) -> bool:
+    """Return True when client_ip matches any network in cidrs (or cidrs is empty)."""
+    if not cidrs:
+        return True
+    try:
+        addr = ipaddress.ip_address((client_ip or "").strip())
+    except ValueError:
+        return False
+    candidates = [addr]
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        candidates.append(addr.ipv4_mapped)
+    for cidr in cidrs:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if any(cand in net for cand in candidates):
+            return True
+    return False
+
+
+def parse_webhook_events(raw: Any) -> list[str]:
+    """Validate and normalize subscribed metadata-only webhook event names."""
+    if not raw:
+        raise ValueError("At least one webhook event is required")
+    items = [p.strip() for p in raw.split(",") if p.strip()] if isinstance(raw, str) else [str(p).strip() for p in raw]
+    if not items:
+        raise ValueError("At least one webhook event is required")
+    if "*" in items:
+        return list(WEBHOOK_EVENTS)
+    cleaned: list[str] = []
+    for ev in items:
+        if ev not in WEBHOOK_EVENTS:
+            raise ValueError(f"Unsupported webhook event: {ev!r} (allowed: {', '.join(WEBHOOK_EVENTS)})")
+        if ev not in cleaned:
+            cleaned.append(ev)
+    return cleaned
+
+
+def validate_webhook_url(url: str) -> str:
+    """Validate webhook endpoint URL against unsafe schemes and cloud-metadata SSRF targets."""
+    cleaned = (url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Webhook URL must be a valid http(s) URL")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook URL must not contain embedded credentials")
+
+    host = parsed.hostname
+    is_loopback = host in ("localhost", "127.0.0.1", "::1")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise ValueError("Webhook URL host IP is forbidden (link-local/metadata addresses are blocked)")
+        is_loopback = ip_obj.is_loopback
+    except ValueError as exc:
+        if "forbidden" in str(exc):
+            raise
+
+    allow_http = os.environ.get("SINDUK_WEBHOOK_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes")
+    if parsed.scheme == "http" and not is_loopback and not allow_http:
+        raise ValueError("Webhook URL must use https:// (http:// is allowed only for loopback hosts)")
+    return cleaned
 
 
 class ConflictError(Exception):
@@ -188,8 +294,61 @@ class MetaStore(Protocol):
         """Record an audit log entry."""
         ...
 
-    def list_audit(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_audit(
+        self,
+        limit: int = 100,
+        *,
+        action: str | None = None,
+        vault_name: str | None = None,
+        principal_id: str | None = None,
+        since: int | None = None,
+    ) -> list[dict[str, Any]]:
         """List recent audit log entries."""
+        ...
+
+    def list_tokens(self, principal_id: str | None = None) -> list[dict[str, Any]]:
+        """List token metadata rows without returning token hashes."""
+        ...
+
+    def get_token_by_id(self, token_id: str) -> dict[str, Any] | None:
+        """Fetch safe token metadata by token ID."""
+        ...
+
+    def issue_token_for_principal(
+        self,
+        principal_id: str,
+        label: str,
+        ttl_seconds: int | None = None,
+        allowed_cidrs: Any = None,
+        auth_method: str = "static",
+    ) -> dict[str, Any]:
+        """Issue a bearer token (optionally with TTL and CIDR allowlist) for an active principal."""
+        ...
+
+    def revoke_token_by_id(self, token_id: str) -> dict[str, Any]:
+        """Revoke a single bearer token by ID without offboarding its principal."""
+        ...
+
+    def create_webhook(
+        self,
+        url: str,
+        events: Any,
+        signing_secret: str | None = None,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        """Register a metadata-only webhook endpoint."""
+        ...
+
+    def list_webhooks(self, active_only: bool = False) -> list[dict[str, Any]]:
+        """List registered webhooks without exposing signing secrets."""
+        ...
+
+    def list_webhooks_for_dispatch(self, event: str) -> list[dict[str, Any]]:
+        """List active webhooks subscribed to event (internal dispatch helper)."""
+        ...
+
+    def delete_webhook(self, webhook_id: str) -> bool:
+        """Delete a registered webhook by ID."""
         ...
 
     def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict[str, Any]:
@@ -444,6 +603,20 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 conn.execute("ALTER TABLE tokens ADD COLUMN expires_at INTEGER")
             if "auth_method" not in token_cols:
                 conn.execute("ALTER TABLE tokens ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'static'")
+            if "allowed_cidrs" not in token_cols:
+                conn.execute("ALTER TABLE tokens ADD COLUMN allowed_cidrs TEXT NOT NULL DEFAULT ''")
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS webhooks (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    events TEXT NOT NULL,
+                    signing_secret TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    created_by TEXT NOT NULL DEFAULT ''
+                )
+                """)
 
             audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(server_audit)").fetchall()}
             if "principal_id" not in audit_cols:
@@ -650,6 +823,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         device_id: str | None = None,
         ttl_seconds: int | None = None,
         auth_method: str = "static",
+        allowed_cidrs: list[str] | None = None,
     ) -> str:
         raw_token, _expires_at, _token_id = self._insert_token(
             conn,
@@ -659,6 +833,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             device_id=device_id,
             ttl_seconds=ttl_seconds,
             auth_method=auth_method,
+            allowed_cidrs=allowed_cidrs,
         )
         return raw_token
 
@@ -671,21 +846,201 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         device_id: str | None = None,
         ttl_seconds: int | None = None,
         auth_method: str = "static",
+        allowed_cidrs: list[str] | None = None,
     ) -> tuple[str, int | None, str]:
         now = int(time.time())
         expires_at = (now + ttl_seconds) if (ttl_seconds is not None and ttl_seconds > 0) else None
+        cidr_json = json.dumps(allowed_cidrs) if allowed_cidrs else ""
         raw_token = f"sinduk_tok_{secrets.token_urlsafe(32)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         token_id = uuid.uuid4().hex[:8]
         conn.execute(
             """
             INSERT INTO tokens
-                (id, name, token_hash, role, created_at, active, principal_id, device_id, expires_at, auth_method)
-            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                (id, name, token_hash, role, created_at, active, principal_id, device_id,
+                 expires_at, auth_method, allowed_cidrs)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
             """,
-            (token_id, label, token_hash, role, now, principal_id, device_id, expires_at, auth_method),
+            (token_id, label, token_hash, role, now, principal_id, device_id, expires_at, auth_method, cidr_json),
         )
         return raw_token, expires_at, token_id
+
+    def _row_to_token(self, r: Any, now: int | None = None) -> dict[str, Any]:
+        row = dict(r)
+        ts = now if now is not None else int(time.time())
+        expires_at = row.get("expires_at")
+        expired = bool(expires_at is not None and int(expires_at) <= ts)
+        active = bool(row.get("active", 0))
+        if not active:
+            status = "revoked"
+        elif expired:
+            status = "expired"
+        else:
+            status = "active"
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "principal_id": row.get("principal_id"),
+            "principal_name": row.get("principal_name") or row["name"],
+            "principal_kind": row.get("principal_kind") or "legacy",
+            "org_role": row.get("org_role") or row.get("role"),
+            "auth_method": row.get("auth_method") or "static",
+            "device_id": row.get("device_id"),
+            "created_at": row["created_at"],
+            "expires_at": expires_at,
+            "active": active,
+            "expired": expired,
+            "status": status,
+            "allowed_cidrs": parse_allowed_cidrs(row.get("allowed_cidrs")),
+        }
+
+    def list_tokens(self, principal_id: str | None = None) -> list[dict[str, Any]]:
+        now = int(time.time())
+        sql = """
+            SELECT t.id, t.name, t.role, t.created_at, t.active, t.principal_id,
+                   t.device_id, t.expires_at, t.auth_method, t.allowed_cidrs,
+                   p.name AS principal_name, p.kind AS principal_kind, p.org_role AS org_role
+            FROM tokens t
+            LEFT JOIN principals p ON p.id = t.principal_id
+        """
+        params: tuple[Any, ...] = ()
+        if principal_id:
+            sql += " WHERE t.principal_id = ?"
+            params = (principal_id,)
+        sql += " ORDER BY t.created_at DESC, t.rowid DESC"
+        with self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_token(r, now=now) for r in rows]
+
+    def get_token_by_id(self, token_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT t.id, t.name, t.role, t.created_at, t.active, t.principal_id,
+                       t.device_id, t.expires_at, t.auth_method, t.allowed_cidrs,
+                       p.name AS principal_name, p.kind AS principal_kind, p.org_role AS org_role
+                FROM tokens t
+                LEFT JOIN principals p ON p.id = t.principal_id
+                WHERE t.id = ?
+                """,
+                (token_id,),
+            ).fetchone()
+            return self._row_to_token(row) if row is not None else None
+
+    def issue_token_for_principal(
+        self,
+        principal_id: str,
+        label: str,
+        ttl_seconds: int | None = None,
+        allowed_cidrs: Any = None,
+        auth_method: str = "static",
+    ) -> dict[str, Any]:
+        clean_label = (label or "").strip() or "api-token"
+        parsed_cidrs = parse_allowed_cidrs(allowed_cidrs)
+        if ttl_seconds is not None and int(ttl_seconds) <= 0:
+            raise ValueError("ttl_seconds must be a positive integer")
+        with self._conn() as conn:
+            row = conn.execute("SELECT id, org_role, active FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if row is None or not row["active"]:
+                raise LookupError(f"Active principal not found: {principal_id}")
+            raw_token, _expires_at, token_id = self._insert_token(
+                conn,
+                principal_id=principal_id,
+                label=clean_label,
+                role=row["org_role"],
+                ttl_seconds=ttl_seconds,
+                auth_method=auth_method,
+                allowed_cidrs=parsed_cidrs,
+            )
+            conn.commit()
+        token_info = self.get_token_by_id(token_id)
+        return {"token": raw_token, "token_info": token_info}
+
+    def revoke_token_by_id(self, token_id: str) -> dict[str, Any]:
+        with self._conn() as conn:
+            cur = conn.execute("UPDATE tokens SET active = 0 WHERE id = ?", (token_id,))
+            conn.commit()
+            if cur.rowcount == 0:
+                raise LookupError(f"Token not found: {token_id}")
+        info = self.get_token_by_id(token_id)
+        if info is None:
+            raise LookupError(f"Token not found: {token_id}")
+        return info
+
+    def create_webhook(
+        self,
+        url: str,
+        events: Any,
+        signing_secret: str | None = None,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        safe_url = validate_webhook_url(url)
+        event_list = parse_webhook_events(events)
+        wid = f"wh_{uuid.uuid4().hex[:10]}"
+        now = int(time.time())
+        clean_secret = (signing_secret or "").strip()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO webhooks (id, url, events, signing_secret, active, created_at, created_by)
+                VALUES (?, ?, ?, ?, 1, ?, ?)
+                """,
+                (wid, safe_url, json.dumps(event_list), clean_secret, now, created_by),
+            )
+            conn.commit()
+        return {
+            "id": wid,
+            "url": safe_url,
+            "events": event_list,
+            "has_signing_secret": bool(clean_secret),
+            "active": True,
+            "created_at": now,
+            "created_by": created_by,
+        }
+
+    def _row_to_webhook(self, r: Any, include_secret: bool = False) -> dict[str, Any]:
+        row = dict(r)
+        try:
+            ev_list = json.loads(row["events"]) if row.get("events") else []
+        except ValueError:
+            ev_list = []
+        item: dict[str, Any] = {
+            "id": row["id"],
+            "url": row["url"],
+            "events": ev_list,
+            "has_signing_secret": bool(row.get("signing_secret")),
+            "active": bool(row.get("active", 1)),
+            "created_at": row["created_at"],
+            "created_by": row.get("created_by") or "",
+        }
+        if include_secret:
+            item["signing_secret"] = row.get("signing_secret") or ""
+        return item
+
+    def list_webhooks(self, active_only: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM webhooks"
+        if active_only:
+            sql += " WHERE active = 1"
+        sql += " ORDER BY created_at DESC"
+        with self._conn() as conn:
+            rows = conn.execute(sql).fetchall()
+            return [self._row_to_webhook(r, include_secret=False) for r in rows]
+
+    def list_webhooks_for_dispatch(self, event: str) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM webhooks WHERE active = 1 ORDER BY created_at ASC").fetchall()
+        matched: list[dict[str, Any]] = []
+        for row in rows:
+            hook = self._row_to_webhook(row, include_secret=True)
+            if event in hook["events"] or "*" in hook["events"]:
+                matched.append(hook)
+        return matched
+
+    def delete_webhook(self, webhook_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM webhooks WHERE id = ?", (webhook_id,))
+            conn.commit()
+            return cur.rowcount > 0
 
     def issue_session_token(
         self, principal_id: str, label: str, ttl_seconds: int | None, auth_method: str
@@ -1439,16 +1794,43 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             )
             conn.commit()
 
-    def list_audit(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_audit(
+        self,
+        limit: int = 100,
+        *,
+        action: str | None = None,
+        vault_name: str | None = None,
+        principal_id: str | None = None,
+        since: int | None = None,
+    ) -> list[dict[str, Any]]:
+        action_like = f"{action.strip()}%" if action else None
+        clean_vault = vault_name.strip() if vault_name else None
+        clean_principal = principal_id.strip() if principal_id else None
+        since_val = int(since) if since is not None else None
+        row_limit = max(1, min(limit, 5000))
         with self._conn() as conn:
             rows = conn.execute(
                 """
                 SELECT id, timestamp, action, vault_name, token_id AS token_label, detail, principal_id, ip
                 FROM server_audit
+                WHERE (? IS NULL OR action LIKE ?)
+                  AND (? IS NULL OR vault_name = ?)
+                  AND (? IS NULL OR principal_id = ?)
+                  AND (? IS NULL OR timestamp >= ?)
                 ORDER BY timestamp DESC, rowid DESC
                 LIMIT ?
                 """,
-                (max(1, min(limit, 500)),),
+                (
+                    action_like,
+                    action_like,
+                    clean_vault,
+                    clean_vault,
+                    clean_principal,
+                    clean_principal,
+                    since_val,
+                    since_val,
+                    row_limit,
+                ),
             ).fetchall()
             return [dict(r) for r in rows]
 

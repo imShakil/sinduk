@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import hmac
 import html
+import io
+import json
 import os
 import secrets
 import sqlite3
@@ -16,6 +19,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Protocol
 
+import requests
 from flask import Flask, Response, g, has_request_context, jsonify, redirect, request, send_from_directory
 
 from .core.offboarding import bundle_genesis_hash, removal_verified
@@ -36,6 +40,7 @@ from .server_storage import (
     ACL_PERMS,
     ORG_ROLES,
     PRINCIPAL_KINDS,
+    WEBHOOK_EVENTS,
     BlobStore,
     ConflictError,
     FormatError,
@@ -43,6 +48,8 @@ from .server_storage import (
     SQLiteBlobStore,
     SQLiteMetaStore,
     inspect_bundle_v2_seq,
+    ip_in_allowed_cidrs,
+    parse_allowed_cidrs,
 )
 
 __all__ = [
@@ -87,6 +94,7 @@ class AuthIdentity:
     email: str | None = None
     expires_at: int | None = None
     auth_method: str = "static"
+    allowed_cidrs: tuple[str, ...] = ()
 
 
 class AuthProvider(Protocol):
@@ -113,7 +121,7 @@ class BearerTokenAuthProvider:
             rows = conn.execute(
                 """
                 SELECT t.token_hash, t.name AS token_label, t.principal_id,
-                       t.expires_at, t.auth_method,
+                       t.expires_at, t.auth_method, t.allowed_cidrs,
                        p.kind, p.name, p.org_role, p.email, p.active AS principal_active
                 FROM tokens t
                 LEFT JOIN principals p ON p.id = t.principal_id
@@ -148,7 +156,34 @@ class BearerTokenAuthProvider:
             email=matched["email"],
             expires_at=matched["expires_at"],
             auth_method=matched["auth_method"] or "static",
+            allowed_cidrs=tuple(parse_allowed_cidrs(matched["allowed_cidrs"])),
         )
+
+
+def _resolve_client_ip() -> str:
+    if not has_request_context():
+        return ""
+    remote = (request.remote_addr or "").strip()
+    trust_proxy = os.environ.get("SINDUK_SERVER_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes")
+    if trust_proxy:
+        xff = request.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            rightmost = xff.split(",")[-1].strip()
+            if rightmost:
+                return rightmost
+    return remote
+
+
+def _build_webhook_headers(event: str, signing_secret: str, body_bytes: bytes) -> dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "sinduk-relay/1",
+        "X-Sinduk-Event": event,
+    }
+    if signing_secret:
+        sig = hmac.new(signing_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+        headers["X-Sinduk-Signature"] = f"sha256={sig}"
+    return headers
 
 
 def _positive_int_env(name: str, default: int) -> int:
@@ -428,13 +463,96 @@ class SyncServerV2Store:
         if ip is not None:
             resolved_ip = ip
         elif has_request_context():
-            resolved_ip = request.remote_addr or ""
+            resolved_ip = _resolve_client_ip()
         else:
             resolved_ip = ""
         self.meta.log_audit(action, vault_name, token_label, principal_id=principal_id, detail=detail, ip=resolved_ip)
 
-    def list_audit(self, limit: int = 100) -> list[dict]:
-        return self.meta.list_audit(limit=limit)
+    def list_audit(
+        self,
+        limit: int = 100,
+        *,
+        action: str | None = None,
+        vault_name: str | None = None,
+        principal_id: str | None = None,
+        since: int | None = None,
+    ) -> list[dict]:
+        return self.meta.list_audit(
+            limit=limit,
+            action=action,
+            vault_name=vault_name,
+            principal_id=principal_id,
+            since=since,
+        )
+
+    def list_tokens(self, principal_id: str | None = None) -> list[dict]:
+        return self.meta.list_tokens(principal_id=principal_id)
+
+    def get_token_by_id(self, token_id: str) -> dict | None:
+        return self.meta.get_token_by_id(token_id)
+
+    def issue_token_for_principal(
+        self,
+        principal_id: str,
+        label: str,
+        ttl_seconds: int | None = None,
+        allowed_cidrs: Any = None,
+        auth_method: str = "static",
+    ) -> dict:
+        return self.meta.issue_token_for_principal(
+            principal_id=principal_id,
+            label=label,
+            ttl_seconds=ttl_seconds,
+            allowed_cidrs=allowed_cidrs,
+            auth_method=auth_method,
+        )
+
+    def revoke_token_by_id(self, token_id: str) -> dict:
+        return self.meta.revoke_token_by_id(token_id)
+
+    def create_webhook(self, url: str, events: Any, signing_secret: str | None = None, created_by: str = "") -> dict:
+        return self.meta.create_webhook(url=url, events=events, signing_secret=signing_secret, created_by=created_by)
+
+    def list_webhooks(self, active_only: bool = False) -> list[dict]:
+        return self.meta.list_webhooks(active_only=active_only)
+
+    def delete_webhook(self, webhook_id: str) -> bool:
+        return self.meta.delete_webhook(webhook_id)
+
+    def dispatch_webhooks(self, event: str, payload_data: dict[str, Any]) -> int:
+        """Send metadata-only webhook notifications with short timeout; failures never break sync."""
+        hooks = self.meta.list_webhooks_for_dispatch(event)
+        if not hooks:
+            return 0
+        summary = f"sinduk event {event}"
+        if payload_data.get("vault_id"):
+            summary += f" on vault {payload_data['vault_id']}"
+        body: dict[str, Any] = {
+            "event": event,
+            "timestamp": int(time.time()),
+            "text": summary,
+            "data": payload_data,
+        }
+        sent = 0
+        for hook in hooks:
+            hook_body = dict(body)
+            url = hook["url"]
+            if "discord.com/api/webhooks" in url or "discordapp.com/api/webhooks" in url:
+                hook_body["content"] = summary
+            body_bytes = json.dumps(hook_body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            headers = _build_webhook_headers(event, hook.get("signing_secret", ""), body_bytes)
+            try:
+                requests.post(
+                    url,
+                    data=body_bytes,
+                    headers=headers,
+                    timeout=2.0,
+                    allow_redirects=False,
+                )
+                sent += 1
+            except requests.RequestException as exc:
+                logger.warning("Webhook delivery failed for %s: %s", hook["id"], type(exc).__name__)
+        return sent
 
     def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict:
         return self.meta.register_device(device_id, principal_id, fingerprint)
@@ -573,6 +691,8 @@ def _build_require_v2_auth(auth_provider: AuthProvider, limiter: PrincipalRateLi
             identity = auth_provider.authenticate(token)
             if identity is None:
                 return jsonify({"error": "Invalid or revoked token"}), 401
+            if identity.allowed_cidrs and not ip_in_allowed_cidrs(_resolve_client_ip(), identity.allowed_cidrs):
+                return jsonify({"error": "Client IP not permitted for this token"}), 403
             rate_key = identity.principal_id or identity.token_hash
             allowed, retry_after = limiter.allow(rate_key)
             if not allowed:
@@ -685,6 +805,16 @@ def _handle_put_bundle_v2(store: SyncServerV2Store, vault_id: str):
         store.grant_vault_acl(safe_vault, identity.principal_id, "owner")
         store.log_audit("acl.claim", safe_vault, identity.token_label, identity.principal_id, "first push")
     store.log_audit("bundle.write", safe_vault, identity.token_label, identity.principal_id, f"v{version}")
+    store.dispatch_webhooks(
+        "bundle.pushed",
+        {
+            "vault_id": safe_vault,
+            "version": version,
+            "etag": etag,
+            "actor_principal_id": identity.principal_id,
+            "actor_label": identity.token_label,
+        },
+    )
     resp = jsonify({"status": "ok", "vault_id": safe_vault, "version": version, "etag": etag})
     resp.headers["ETag"] = f'"{etag}"'
     return resp, 200
@@ -829,6 +959,15 @@ def _handle_submit_join_request(store: SyncServerV2Store, vault_id: str):
         return jsonify({"error": str(e)}), 409
 
     store.log_audit("join_request.submit", safe_vault, requester_user_id, detail=req_doc["id"])
+    store.dispatch_webhooks(
+        "request.created",
+        {
+            "vault_id": safe_vault,
+            "request_id": req_doc["id"],
+            "action": "join_request",
+            "requester_user_id": requester_user_id,
+        },
+    )
     return jsonify({"request": req_doc}), 201
 
 
@@ -1027,6 +1166,13 @@ def _handle_update_principal_role(store: SyncServerV2Store, principal_id: str):
     return jsonify({"principal": updated}), 200
 
 
+def _csv_safe(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text
+
+
 def _handle_list_audit(store: SyncServerV2Store):
     identity: AuthIdentity = g.v2_identity
     if not _can_read_org_metadata(identity):
@@ -1034,6 +1180,160 @@ def _handle_list_audit(store: SyncServerV2Store):
     raw_limit = request.args.get("limit", "100")
     limit = int(raw_limit) if raw_limit.isdigit() else 100
     return jsonify({"audit": store.list_audit(limit=limit)})
+
+
+def _handle_export_audit(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_read_org_metadata(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    fmt = (request.args.get("format") or "csv").strip().lower()
+    if fmt not in ("csv", "json"):
+        return jsonify({"error": "format must be 'csv' or 'json'"}), 400
+    raw_limit = request.args.get("limit", "1000")
+    limit = int(raw_limit) if raw_limit.isdigit() else 1000
+    raw_since = request.args.get("since", "").strip()
+    since = int(raw_since) if raw_since.isdigit() else None
+    rows = store.list_audit(
+        limit=limit,
+        action=(request.args.get("action") or "").strip() or None,
+        vault_name=(request.args.get("vault_id") or "").strip() or None,
+        principal_id=(request.args.get("principal_id") or "").strip() or None,
+        since=since,
+    )
+    if fmt == "json":
+        payload = json.dumps({"exported_at": int(time.time()), "count": len(rows), "audit": rows}, indent=2) + "\n"
+        return Response(
+            payload,
+            status=200,
+            mimetype="application/json",
+            headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.json"'},
+        )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "timestamp", "action", "vault_name", "principal_id", "token_label", "ip", "detail"])
+    for r in rows:
+        writer.writerow(
+            [
+                _csv_safe(r.get("id")),
+                r.get("timestamp", ""),
+                _csv_safe(r.get("action")),
+                _csv_safe(r.get("vault_name")),
+                _csv_safe(r.get("principal_id") or ""),
+                _csv_safe(r.get("token_label")),
+                _csv_safe(r.get("ip") or ""),
+                _csv_safe(r.get("detail") or ""),
+            ]
+        )
+    return Response(
+        buf.getvalue(),
+        status=200,
+        mimetype="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.csv"'},
+    )
+
+
+def _handle_list_tokens(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_read_org_metadata(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    principal_id = (request.args.get("principal_id") or "").strip() or None
+    return jsonify({"tokens": store.list_tokens(principal_id=principal_id)})
+
+
+def _handle_create_token(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
+    principal_id = str(body.get("principal_id") or "").strip()
+    if not principal_id:
+        return jsonify({"error": "principal_id is required"}), 400
+    target = store.get_principal(principal_id)
+    if target is None:
+        return jsonify({"error": f"Principal not found: {principal_id}"}), 404
+    if target["org_role"] in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": "Only the owner can issue tokens for an owner or org admin"}), 403
+
+    raw_ttl = body.get("ttl_seconds")
+    ttl_seconds: int | None = None
+    if raw_ttl is not None and raw_ttl != "":
+        try:
+            ttl_seconds = int(raw_ttl)
+        except (TypeError, ValueError):
+            return jsonify({"error": "ttl_seconds must be a positive integer"}), 400
+    label = str(body.get("label") or "api-token").strip()
+    allowed_cidrs = body.get("allowed_cidrs")
+    try:
+        issued = store.issue_token_for_principal(
+            principal_id=principal_id,
+            label=label,
+            ttl_seconds=ttl_seconds,
+            allowed_cidrs=allowed_cidrs,
+        )
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    tok_id = issued["token_info"]["id"]
+    store.log_audit(
+        "org.token.create", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, f"{principal_id}:{tok_id}"
+    )
+    return jsonify(issued), 201
+
+
+def _handle_revoke_token(store: SyncServerV2Store, token_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    existing = store.get_token_by_id(token_id)
+    if existing is None:
+        return jsonify({"error": f"Token not found: {token_id}"}), 404
+    if existing.get("org_role") in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": "Only the owner can revoke an owner or org admin token"}), 403
+    try:
+        revoked = store.revoke_token_by_id(token_id)
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit("org.token.revoke", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, token_id)
+    return jsonify({"token": revoked}), 200
+
+
+def _handle_list_webhooks(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"webhooks": store.list_webhooks(), "supported_events": list(WEBHOOK_EVENTS)})
+
+
+def _handle_create_webhook(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
+    url = str(body.get("url") or "").strip()
+    events = body.get("events")
+    signing_secret = str(body.get("signing_secret") or "").strip()
+    try:
+        hook = store.create_webhook(
+            url=url,
+            events=events,
+            signing_secret=signing_secret,
+            created_by=identity.principal_id or identity.token_label,
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    store.log_audit("org.webhook.create", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, hook["id"])
+    return jsonify({"webhook": hook}), 201
+
+
+def _handle_delete_webhook(store: SyncServerV2Store, webhook_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    if not store.delete_webhook(webhook_id):
+        return jsonify({"error": f"Webhook not found: {webhook_id}"}), 404
+    store.log_audit("org.webhook.delete", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, webhook_id)
+    return jsonify({"status": "deleted", "id": webhook_id}), 200
 
 
 def _handle_list_devices(store: SyncServerV2Store):
@@ -1128,6 +1428,15 @@ def _handle_offboard_principal(store: SyncServerV2Store, principal_id: str):
         principal_id=identity.principal_id,
         detail=principal_id,
     )
+    store.dispatch_webhooks(
+        "principal.offboarded",
+        {
+            "principal_id": principal_id,
+            "name": res.get("name", ""),
+            "vault_requests": len(res.get("vault_requests", [])),
+            "actor_principal_id": identity.principal_id,
+        },
+    )
     return jsonify({"offboarding": res}), 200
 
 
@@ -1156,6 +1465,15 @@ def _handle_create_vault_request(store: SyncServerV2Store):
     except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     store.log_audit("vault_request_create", vault_id, identity.token_label, detail=f"{action}:{subject_user_id}")
+    store.dispatch_webhooks(
+        "request.created",
+        {
+            "vault_id": vault_id,
+            "request_id": req["id"],
+            "action": action,
+            "subject_user_id": subject_user_id,
+        },
+    )
     return jsonify({"request": req}), 201
 
 
@@ -1236,6 +1554,42 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @require_auth
     def list_audit_route():
         return _handle_list_audit(store)
+
+    @app.route("/api/v2/org/audit/export", methods=["GET"])
+    @require_auth
+    def export_audit_route():
+        return _handle_export_audit(store)
+
+    @app.route("/api/v2/org/tokens", methods=["GET"])
+    @require_auth
+    def list_tokens_route():
+        return _handle_list_tokens(store)
+
+    @app.route("/api/v2/org/tokens", methods=["POST"])
+    @require_auth
+    def create_token_route():
+        return _handle_create_token(store)
+
+    @app.route("/api/v2/org/tokens/<token_id>/revoke", methods=["POST"])
+    @app.route("/api/v2/org/tokens/<token_id>", methods=["DELETE"])
+    @require_auth
+    def revoke_token_route(token_id: str):
+        return _handle_revoke_token(store, token_id)
+
+    @app.route("/api/v2/org/webhooks", methods=["GET"])
+    @require_auth
+    def list_webhooks_route():
+        return _handle_list_webhooks(store)
+
+    @app.route("/api/v2/org/webhooks", methods=["POST"])
+    @require_auth
+    def create_webhook_route():
+        return _handle_create_webhook(store)
+
+    @app.route("/api/v2/org/webhooks/<webhook_id>", methods=["DELETE"])
+    @require_auth
+    def delete_webhook_route(webhook_id: str):
+        return _handle_delete_webhook(store, webhook_id)
 
     @app.route("/api/v2/org/devices", methods=["GET"])
     @require_auth
@@ -1356,7 +1710,7 @@ def _handle_password_login(store: SyncServerV2Store, settings: AuthSettings, thr
     if not identifier or not password:
         return jsonify({"error": "Email/username and password are required"}), 400
 
-    remote_ip = request.remote_addr or "unknown"
+    remote_ip = _resolve_client_ip() or "unknown"
     ip_key = f"ip:{remote_ip}:{identifier.lower()}"
     acct_key = f"acct:{identifier.lower()}"
     wait = max(throttle.try_after(ip_key), throttle.try_after(acct_key))
