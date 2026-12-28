@@ -6,6 +6,10 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- **Brand Identity & Logo Redesign:**
+  - Redesigned the Sinduk treasure-chest mark (`sinduk/web/static/logo.svg`, `docs/logo.svg`, `extension/logo.svg`),
+    added a multi-size `sinduk/web/static/favicon.ico`, added `sinduk` SVG icon across `sinduk web` and Relay `/admin`,
+    and updated extension icons (`16x16`, `48x48`, `128x128`), `docs/index.html`, and `README.md`.
 - **MV3 Browser Extension & Native Messaging Host (`#186`–`#188`):**
   - Added `sinduk/browser_host.py` (`sinduk-nm` stdio Native Messaging bridge) and `sinduk browser install-host` /
     `uninstall-host` / `status` CLI commands with pinned extension IDs and inactivity auto-lock in host memory (`#186`).

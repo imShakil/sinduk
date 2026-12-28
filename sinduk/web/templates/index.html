@@ -5,6 +5,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sinduk — Secrets Manager</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}" />
   <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}" />
   <link rel="stylesheet" href="{{ url_for('static', filename='ui.css') }}" />
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
@@ -16,7 +17,7 @@
   <div id="setup-overlay" class="overlay hidden">
     <div class="auth-card">
       <div class="auth-logo">
-        <div class="auth-icon"><i data-icon="vault"></i></div>
+        <div class="auth-icon"><i data-icon="sinduk"></i></div>
         <h1>Welcome to Sinduk</h1>
         <p>Create a master password to encrypt your secrets.</p>
       </div>
@@ -38,7 +39,7 @@
   <div id="login-overlay" class="overlay hidden">
     <div class="auth-card">
       <div class="auth-logo">
-        <div class="auth-icon"><i data-icon="vault"></i></div>
+        <div class="auth-icon"><i data-icon="sinduk"></i></div>
         <h1>Sinduk</h1>
         <p id="login-subtitle">Enter your master password to continue.</p>
       </div>
@@ -81,7 +82,7 @@
   <!-- Main app -->
   <div id="app" class="hidden">
     <header class="topbar">
-      <div class="topbar-brand"><span><i data-icon="vault"></i></span> Sinduk</div>
+      <div class="topbar-brand"><span><i data-icon="sinduk"></i></span> Sinduk</div>
       <div class="topbar-actions">
         <span class="topbar-count" id="total-count"></span>
         <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
@@ -832,7 +833,7 @@
   <button id="mobile-drawer-overlay" class="mobile-drawer-overlay hidden" data-click="closeMobileMenu()" aria-label="Close menu" tabindex="0"></button>
   <div id="mobile-drawer" class="mobile-drawer hidden">
     <div class="mobile-drawer-header">
-      <span class="topbar-brand"><span><i data-icon="vault"></i></span> Sinduk</span>
+      <span class="topbar-brand"><span><i data-icon="sinduk"></i></span> Sinduk</span>
       <button type="button" class="modal-close" aria-label="Close" data-click="closeMobileMenu()"><i data-icon="x"></i></button>
     </div>
     <div class="mobile-drawer-body">

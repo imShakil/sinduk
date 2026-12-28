@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#13221d"/>
+      <stop offset="100%" stop-color="#070b0a"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="chest" x1="28" y1="30" x2="100" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1f3b32"/>
+      <stop offset="100%" stop-color="#0d1b17"/>
+    </linearGradient>
+  </defs>
+  <!-- App tile -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="url(#rim)" stroke-width="4"/>
+  <!-- Chest lid (domed strongbox top) -->
+  <path d="M26 52V42C26 33.163 33.163 26 42 26H86C94.837 26 102 33.163 102 42V52H26Z" fill="url(#chest)" stroke="#34d399" stroke-width="4.5" stroke-linejoin="round"/>
+  <!-- Chest body -->
+  <path d="M26 52H102V88C102 95.732 95.732 102 88 102H40C32.268 102 26 95.732 26 88V52Z" fill="url(#chest)" stroke="#34d399" stroke-width="4.5" stroke-linejoin="round"/>
+  <!-- Horizontal clasp band -->
+  <line x1="26" y1="52" x2="102" y2="52" stroke="#34d399" stroke-width="4.5"/>
+  <!-- Vertical reinforcing straps -->
+  <line x1="42" y1="27" x2="42" y2="51" stroke="#10b981" stroke-width="3" stroke-opacity="0.7"/>
+  <line x1="86" y1="27" x2="86" y2="51" stroke="#10b981" stroke-width="3" stroke-opacity="0.7"/>
+  <!-- Central clasp & keyhole shield -->
+  <rect x="52" y="43" width="24" height="32" rx="7" fill="#070b0a" stroke="#34d399" stroke-width="4"/>
+  <circle cx="64" cy="56" r="4.5" fill="#34d399"/>
+  <path d="M62 59.5L60.8 68H67.2L66 59.5H62Z" fill="#34d399"/>
+</svg>
