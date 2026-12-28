@@ -285,6 +285,19 @@ sinduk device revoke <device_id> --all --server https://relay.example.com --toke
 ```
 This revokes the device, rotates keys in every affected vault, and cuts off its relay access immediately.
 
+### Zero-Knowledge Recovery (Master Password, Vault & Relay)
+- **Forgotten local master password (`sinduk_prec_…`):** Generated automatically on `sinduk init` / Web UI setup (or via `sinduk recovery personal`) and wrapped locally in `~/.config/sinduk/recovery_wrap.bin`. Reset offline with `sinduk recover` or click **Forgot master password? Use recovery key** on the Web UI lock screen, or download the Emergency Recovery Kit under **Backup → Recovery Key**.
+- **Lost vault admin device (`sinduk_recovery_…`):** Create an offline recovery admin across all your vaults with `sinduk recovery create --all` (or in the Web UI Team modal when `< 2 admins`). To recover on a new device:
+  ```bash
+  sinduk recovery restore --vault app/prod --pull --remove-user <old_sdk_id> --rotate-recovery --push
+  ```
+- **Relay host account recovery:** Run directly on the relay host (`--db`) or via API:
+  ```bash
+  sinduk org recover-owner
+  sinduk org set-password <principal_id> --db /data/server.db
+  sinduk org bind-email <principal_id> new@example.com --clear-idp --db /data/server.db
+  ```
+
 ### Offboarding a Person Leaving the Team
 1. **Immediate relay cut-off (Org Admin):**
    In `/admin` click **Offboard**, or via CLI:

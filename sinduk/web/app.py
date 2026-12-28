@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import base64
 import ipaddress
@@ -11,8 +13,9 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from functools import wraps
 from datetime import datetime
 from urllib.parse import urlparse
-from ..core.identity import _b64u_encode, decode_sinduk_id
-from ..store import SecretStore
+from ..core.identity import _b64u_encode, create_recovery_identity, decode_sinduk_id
+from ..master_rekey import RekeyError
+from ..store import MasterKeyError, SecretStore
 from ..vault import VaultManager, get_user_identity, set_user_identity
 from ..helpers import parse_secret_payload, generate_secure_password
 from ..log import get_logger
@@ -104,6 +107,7 @@ def create_app():
 
     _register_page_routes(app)
     _register_auth_routes(app, store)
+    _register_personal_recovery_routes(app, store, require_auth)
     _register_secret_routes(app, store, require_auth)
     _register_backup_routes(app, store, require_auth)
     _register_ssh_rest_routes(app, store, ssh_manager, require_auth)
@@ -222,10 +226,12 @@ def _register_page_routes(app):
 
 
 def _register_auth_routes(app, store):
+    throttle = LoginThrottle()
     _register_setup_status_route(app, store)
     _register_setup_init_route(app, store)
     _register_auth_check_route(app, store)
-    _register_auth_login_route(app, store)
+    _register_auth_login_route(app, store, throttle)
+    _register_auth_recover_route(app, store, throttle)
     _register_auth_logout_route(app)
 
 
@@ -241,7 +247,7 @@ def _register_setup_init_route(app, store):
         if store.is_master_set():
             return jsonify({"error": "Already configured"}), 400  # Noncompliant
 
-        data = request.get_json()
+        data = request.get_json() or {}
         password = data.get("password", "")
         if len(password) < 6:
             return jsonify({"error": "Password must be at least 6 characters"}), 400
@@ -251,12 +257,17 @@ def _register_setup_init_route(app, store):
             return jsonify({"error": "Passwords do not match"}), 400  # Noncompliant
 
         store.initialize_master_password(password)
-        store._last_activity = time.monotonic()
-
-        session.permanent = False
-        session["authenticated"] = True
+        _mark_web_authenticated(store)
+        payload: dict = {"success": True}
+        if hasattr(store, "create_personal_recovery_key"):
+            try:
+                rec = store.create_personal_recovery_key()
+                payload["recovery_key"] = rec["token"]
+                payload["recovery_key_id"] = rec["key_id"]
+            except Exception as exc:
+                logger.warning("Could not create personal recovery key during setup: %s", exc)
         logger.info("Master password set via Web UI.")
-        return jsonify({"success": True})
+        return jsonify(payload)
 
 
 def _register_auth_check_route(app, store):
@@ -302,33 +313,115 @@ class LoginThrottle:
             self._failures, self._blocked_until = 0, 0.0
 
 
-def _register_auth_login_route(app, store):
+def _mark_web_authenticated(store) -> None:
+    session.permanent = False
+    session["authenticated"] = True
+    store._last_activity = time.monotonic()
+
+
+def _throttle_wait_response(throttle: LoginThrottle):
+    wait = throttle.try_after()
+    if not wait:
+        return None
+    error = f"Too many wrong attempts. Try again in {wait} second{'s' if wait != 1 else ''}."
+    response = jsonify({"error": error, "retry_after": wait})
+    response.headers["Retry-After"] = str(wait)
+    return response, 429
+
+
+def _register_auth_login_route(app, store, throttle: LoginThrottle | None = None):
     # One counter for the whole app: it guards a single password, whoever is guessing.
-    throttle = LoginThrottle()
+    active_throttle = throttle or LoginThrottle()
 
     @app.route("/api/auth/login", methods=["POST"])
     def login():
-        data = request.get_json()
+        data = request.get_json() or {}
         password = data.get("password")
         if not password:
             return jsonify({"error": "Password required"}), 400
         if not store.is_master_set():
             return jsonify({"error": "Not configured", "configured": False}), 400
-        wait = throttle.try_after()
-        if wait:
-            error = f"Too many wrong passwords. Try again in {wait} second{'s' if wait != 1 else ''}."
-            response = jsonify({"error": error, "retry_after": wait})
-            response.headers["Retry-After"] = str(wait)
-            return response, 429
+        blocked = _throttle_wait_response(active_throttle)
+        if blocked is not None:
+            return blocked
         if store.verify_master_password(password):
-            throttle.succeeded()
-            session.permanent = False
-            session["authenticated"] = True
+            active_throttle.succeeded()
             store.require_fernet(password)
-            store._last_activity = time.monotonic()
+            _mark_web_authenticated(store)
             return jsonify({"success": True})
-        throttle.failed()
+        active_throttle.failed()
         return jsonify({"error": "Invalid master password"}), 401
+
+
+def _register_auth_recover_route(app, store, throttle: LoginThrottle):
+    @app.route("/api/auth/recover", methods=["POST"])
+    def recover_master():
+        if not store.is_master_set():
+            return jsonify({"error": "Not configured", "configured": False}), 400
+        blocked = _throttle_wait_response(throttle)
+        if blocked is not None:
+            return blocked
+        if not hasattr(store, "recover_with_personal_key"):
+            return jsonify({"error": "Personal recovery key is not supported on this store."}), 400
+
+        data = request.get_json() or {}
+        recovery_key = (data.get("recovery_key") or "").strip()
+        new_password = data.get("new_password") or ""
+        confirm = data.get("confirm") or ""
+        rotate = bool(data.get("rotate", False))
+
+        if not recovery_key:
+            return jsonify({"error": "Personal recovery key is required"}), 400
+        if len(new_password) < 6:
+            return jsonify({"error": "Password must be at least 6 characters"}), 400
+        if new_password != confirm:
+            return jsonify({"error": "Passwords do not match"}), 400
+
+        try:
+            res = store.recover_with_personal_key(recovery_key, new_password, rotate=rotate)
+        except MasterKeyError as exc:
+            throttle.failed()
+            return jsonify({"error": str(exc)}), 401
+        except (ValueError, RuntimeError, RekeyError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        throttle.succeeded()
+        _mark_web_authenticated(store)
+        return jsonify(
+            {
+                "success": True,
+                "rotated": bool(res.get("rotated")),
+                "recovery_key": res.get("token"),
+                "key_id": res.get("key_id", ""),
+            }
+        )
+
+
+def _register_personal_recovery_routes(app, store, require_auth):
+    @app.route("/api/recovery/personal", methods=["GET"])
+    @require_auth
+    def personal_recovery_status():
+        if not hasattr(store, "get_personal_recovery_status"):
+            return jsonify({"configured": False})
+        return jsonify(store.get_personal_recovery_status())
+
+    @app.route("/api/recovery/personal", methods=["POST"])
+    @require_auth
+    def rotate_personal_recovery():
+        if not hasattr(store, "create_personal_recovery_key"):
+            return jsonify({"error": "Personal recovery keys are not supported."}), 400
+        try:
+            rec = store.create_personal_recovery_key()
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(
+            {
+                "success": True,
+                "recovery_key": rec["token"],
+                "key_id": rec["key_id"],
+                "created_at": rec["created_at"],
+            }
+        )
 
 
 def _register_auth_logout_route(app):
@@ -1069,6 +1162,7 @@ def _register_vault_members_routes(app, store, vault_manager, require_auth):
     _register_add_vault_member_route(app, store, vault_manager, require_auth)
     _register_remove_vault_member_route(app, store, vault_manager, require_auth)
     _register_set_vault_member_role_route(app, store, vault_manager, require_auth)
+    _register_vault_recovery_route(app, store, vault_manager, require_auth)
     _register_vault_crypto_routes(app, store, vault_manager, require_auth)
 
 
@@ -1078,13 +1172,50 @@ def _register_list_vault_members_route(app, vault_manager, require_auth):
     def list_vault_members(vault_name):
         try:
             members = vault_manager.list_members(vault_name)
-            return jsonify({"members": members})
+            admin_count = sum(1 for m in members if m.get("role") == "admin")
+            return jsonify({"members": members, "admin_count": admin_count, "needs_recovery": admin_count < 2})
         except PermissionError as e:
             return jsonify({"error": str(e)}), 403
         except ValueError as e:
             return jsonify({"error": str(e)}), 404
         except Exception as e:
             return jsonify({"error": str(e)}), 500
+
+
+def _register_vault_recovery_route(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/recovery-key", methods=["POST"])
+    @require_auth
+    def create_vault_recovery_key(vault_name):
+        try:
+            rec = create_recovery_identity()
+            vault_manager.add_member(
+                vault_name,
+                rec["user_id"],
+                "recovery",
+                "admin",
+                store.fernet,
+                target_public_key=rec["public_key"],
+                target_signing_key=rec.get("ed25519_pk"),
+            )
+            from ..sync_client import auto_push_vault
+
+            auto_push_vault(vault_name, store.fernet)
+            return (
+                jsonify(
+                    {
+                        "success": True,
+                        "vault": vault_name,
+                        "user_id": rec["user_id"],
+                        "recovery_key": rec["token"],
+                    }
+                ),
+                201,
+            )
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            return jsonify({"error": str(exc)}), 403
+        except Exception as exc:
+            logger.error("Error creating vault recovery key: %s", exc)
+            return jsonify({"error": str(exc)}), 500
 
 
 def _register_add_vault_member_route(app, store, vault_manager, require_auth):

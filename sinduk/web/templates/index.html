@@ -40,16 +40,41 @@
       <div class="auth-logo">
         <div class="auth-icon"><i data-icon="vault"></i></div>
         <h1>Sinduk</h1>
-        <p>Enter your master password to continue.</p>
+        <p id="login-subtitle">Enter your master password to continue.</p>
       </div>
-      <div class="field"><label for="login-pw">Master password</label>
-        <input type="password" id="login-pw" placeholder="Master password"
-          data-enter="doLogin()" />
+      <div id="login-password-box">
+        <div class="field"><label for="login-pw">Master password</label>
+          <input type="password" id="login-pw" placeholder="Master password"
+            data-enter="doLogin()" />
+        </div>
+        <div class="auth-actions">
+          <button class="btn btn-primary btn-block" data-click="doLogin()">Unlock →</button>
+        </div>
+        <div class="auth-alt-toggle">
+          <button type="button" id="forgot-pw-btn" class="btn btn-ghost btn-sm auth-link-btn" data-click="showRecoveryLogin()">Forgot master password? Use recovery key</button>
+        </div>
+        <div id="login-error" class="alert alert-error hidden"></div>
       </div>
-      <div class="auth-actions">
-        <button class="btn btn-primary btn-block" data-click="doLogin()">Unlock →</button>
+      <div id="login-recovery-box" class="hidden">
+        <div class="field"><label for="recover-key">Personal Recovery Key</label>
+          <input type="password" id="recover-key" placeholder="sinduk_prec_…" autocomplete="off" />
+        </div>
+        <div class="field"><label for="recover-pw">New master password</label>
+          <input type="password" id="recover-pw" placeholder="Choose a new password (min 6 chars)" autocomplete="new-password" />
+        </div>
+        <div class="field"><label for="recover-pw2">Confirm new password</label>
+          <input type="password" id="recover-pw2" placeholder="Repeat new password" autocomplete="new-password" data-enter="doRecoverMaster()" />
+        </div>
+        <label for="recover-rotate" class="recover-check-row">
+          <input type="checkbox" id="recover-rotate" checked />
+          <span>Generate a new Personal Recovery Key after reset</span>
+        </label>
+        <div class="auth-actions">
+          <button type="button" id="recover-submit-btn" class="btn btn-primary btn-block" data-click="doRecoverMaster()">Reset Password &amp; Unlock →</button>
+          <button type="button" class="btn btn-ghost btn-sm auth-link-btn" data-click="showPasswordLogin()">Back to password login</button>
+        </div>
+        <div id="recover-error" class="alert alert-error hidden"></div>
       </div>
-      <div id="login-error" class="alert alert-error hidden"></div>
     </div>
   </div>
 
@@ -139,6 +164,17 @@
             </button>
           </div>
         </div>
+        <section id="emergency-kit-banner" class="alert alert-info emergency-banner hidden" aria-label="Emergency Recovery Kit">
+          <div>
+            <strong>Save your Emergency Recovery Kit</strong>
+            <p class="emergency-copy">If you forget your master password, this offline key is the only way to recover Personal Store secrets and local device keys: <code id="emergency-kit-preview" class="inline-code"></code></p>
+          </div>
+          <div class="emergency-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-click="downloadEmergencyKit()"><i data-icon="download"></i> Download Kit</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-click="copyEmergencyKit()">Copy</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-click="dismissEmergencyKit()">Saved, dismiss</button>
+          </div>
+        </section>
         <section id="setup-guide" class="setup-guide hidden" aria-label="Getting started"></section>
         <div id="vaults-folder-grid" class="vaults-folder-grid"></div>
         <div id="secrets-grid" class="secrets-grid hidden"></div>
@@ -401,6 +437,7 @@
         <div class="tabs">
           <button class="tab-btn active" data-click="switchTab('backup','export',this)">Export</button>
           <button class="tab-btn" data-click="switchTab('backup','import',this)">Import</button>
+          <button class="tab-btn" data-click="switchTab('backup','recovery',this)">Recovery Key</button>
         </div>
         <div id="backup-panel-export" class="tab-panel active">
           <div class="backup-box">
@@ -437,6 +474,18 @@
             <button class="btn btn-primary" data-click="doBackupImport()"><i data-icon="upload"></i> Import Secrets</button>
           </div>
           <div id="backup-import-msg" class="alert hidden"></div>
+        </div>
+        <div id="backup-panel-recovery" class="tab-panel">
+          <div class="backup-box">
+            <h4>Offline Personal Recovery Key</h4>
+            <p>Your master key is wrapped locally in <code class="inline-code">recovery_wrap.bin</code> (zero server key escrow). Keep a printed or downloaded Emergency Kit offline so you can reset a forgotten master password via <code class="inline-code">sinduk recover</code> or the lock screen.</p>
+            <div id="personal-recovery-status" class="alert alert-info">Checking recovery key status…</div>
+            <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.75rem;">
+              <button type="button" class="btn btn-primary" data-click="rotatePersonalRecoveryKey()"><i data-icon="refresh-cw"></i> Generate / Rotate Recovery Key</button>
+              <button type="button" id="backup-download-kit-btn" class="btn btn-ghost hidden" data-click="downloadEmergencyKit()"><i data-icon="download"></i> Download Emergency Kit</button>
+            </div>
+          </div>
+          <div id="backup-recovery-msg" class="alert hidden"></div>
         </div>
       </div>
     </div>
@@ -525,6 +574,15 @@
             <button class="btn btn-primary btn-sm" data-click="doAddMember()">Add Member</button>
           </div>
           <div id="add-member-error" class="alert alert-error hidden" style="margin-top:.5rem"></div>
+        </div>
+
+        <!-- Low-admin recovery warning (#176) -->
+        <div id="team-recovery-banner" class="alert alert-info team-recovery-banner hidden">
+          <div>
+            <strong>Only 1 admin in this vault</strong>
+            <p class="emergency-copy">If this device is lost, nobody can open the vault. Add another admin or create an offline recovery key.</p>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-click="createVaultRecoveryKey()">Create Recovery Key</button>
         </div>
 
         <!-- Members list -->
