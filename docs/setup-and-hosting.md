@@ -372,3 +372,21 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
    sinduk browser install-host --firefox
    ```
 3. Unlock in the extension popup with your master password (optionally cached in the OS keychain). Keys stay strictly inside `sinduk-nm` memory and auto-lock on inactivity.
+
+---
+
+## 8. Ephemeral Sharing, Watcher, Kubernetes Sync & Python SDK (`#189`–`#191`)
+
+- **One-time secret sharing (`sinduk send`):** Encrypts locally with AES-256-GCM and keeps the key exclusively in the URL `#fragment`:
+  ```bash
+  sinduk send create --secret STRIPE_KEY --ttl 1h --max-views 1 --clip
+  sinduk send receive "https://relay.example.com/send/<id>#<key>"
+  ```
+- **Runtime watcher & infra bridges:**
+  ```bash
+  sinduk run --watch --project app --env prod -- uvicorn app:app
+  sinduk k8s sync --name app-secrets --namespace prod --project app --env prod
+  sinduk export --format tfvars --project app --env prod -o terraform.tfvars --yes
+  ```
+- **Python SDK (`sinduk.sdk`):** Call `from sinduk.sdk import load_env; load_env(project="app", env="prod")` to load secrets strictly in memory.
+- **Cryptography audit specification:** See [CRYPTO_REVIEW.md](CRYPTO_REVIEW.md).

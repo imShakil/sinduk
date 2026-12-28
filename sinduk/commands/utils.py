@@ -1,4 +1,3 @@
-import os
 import sys
 import click
 import datetime
@@ -15,7 +14,6 @@ from ..exporters import (
     format_export_payload,
     write_secret_file_0600,
 )
-from ..linklyhq import LinklyHQ
 
 logger = get_logger("sinduk.commands.utils")
 
@@ -124,7 +122,7 @@ def import_cmd(file_path, fmt, vault_name, project, env_name, apply):
     type=click.Choice(EXPORT_FORMATS),
     default="csv",
     show_default=True,
-    help="Export format (json, csv, env, k8s-yaml).",
+    help="Export format (json, csv, env, k8s-yaml, tfvars).",
 )
 @click.option("--output", "-o", default=None, help="Output file path (use '-' for stdout).")
 @click.option("--vault", "-v", "vault_name", default=None, help="Export from a team vault instead of personal store.")
@@ -158,7 +156,7 @@ def export(format, output, vault_name, project, env_name, k8s_name, yes, force):
         click.echo("Cancelled.")
         return
 
-    ext_map = {"json": "json", "csv": "csv", "env": "env", "k8s-yaml": "yaml"}
+    ext_map = {"json": "json", "csv": "csv", "env": "env", "k8s-yaml": "yaml", "tfvars": "tfvars"}
     payload = format_export_payload(export_data, format, k8s_name=k8s_name)
 
     try:
@@ -173,31 +171,6 @@ def export(format, output, vault_name, project, env_name, k8s_name, yes, force):
     except Exception as e:
         click.echo(f"❌ Export failed: {e}")
         logger.error(f"Export failed: {e}")
-
-
-@click.command()
-@click.argument("url", required=True)
-@click.option("--name", "-n", help="Custom name for the shortened URL")
-@click.option("--clip", "-c", is_flag=True, help="Copy the shortened URL to clipboard instead of printing.")
-def short(url, name, clip):
-    """[Deprecated] Shorten URL with linklyhq.com (to be removed from core in v3.0)."""
-    click.echo("⚠️  Notice: 'sinduk short' is deprecated and will be removed from core in v3.0.", err=True)
-    api_key = os.getenv("PACLI_LINKLYHQ_KEY")
-    workspace_id = os.getenv("PACLI_LINKLYHQ_WID")
-
-    if not api_key or not workspace_id:
-        click.echo("❌ API KEY not found. Set PACLI_LINKLYHQ_KEY and PACLI_LINKLYHQ_WID environment variables.")
-        return
-    linklyhq = LinklyHQ(api_key, workspace_id)
-    shortened_url = linklyhq.shorten(url, name)
-    if shortened_url:
-        if clip:
-            copy_to_clipboard(shortened_url)
-        else:
-            click.echo(f"🔗 Shortened URL: {shortened_url}")
-    else:
-        click.echo("❌ Failed to shorten URL.")
-        logger.error(f"Failed to shorten URL: {url}")
 
 
 @click.command()

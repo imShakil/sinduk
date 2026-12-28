@@ -78,6 +78,7 @@ _AUDIT_LOGIN_PW = "auth.login.password"
 _AUDIT_PRINCIPAL_PW = "org.principal.password"
 _DEFAULT_RATE_LIMIT_MAX = 120
 _DEFAULT_RATE_LIMIT_WINDOW = 60
+_MIME_HTML = "text/html"
 logger = get_logger("sinduk.server_v2")
 
 
@@ -518,6 +519,28 @@ class SyncServerV2Store:
 
     def delete_webhook(self, webhook_id: str) -> bool:
         return self.meta.delete_webhook(webhook_id)
+
+    def create_ephemeral_send(
+        self,
+        ciphertext: str,
+        nonce: str,
+        ttl_seconds: int = 86400,
+        max_views: int = 1,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        return self.meta.create_ephemeral_send(
+            ciphertext=ciphertext,
+            nonce=nonce,
+            ttl_seconds=ttl_seconds,
+            max_views=max_views,
+            created_by=created_by,
+        )
+
+    def consume_ephemeral_send(self, send_id: str) -> dict[str, Any] | None:
+        return self.meta.consume_ephemeral_send(send_id)
+
+    def delete_ephemeral_send(self, send_id: str, actor: str | None = None, is_admin: bool = False) -> bool:
+        return self.meta.delete_ephemeral_send(send_id, actor=actor, is_admin=is_admin)
 
     def dispatch_webhooks(self, event: str, payload_data: dict[str, Any]) -> int:
         """Send metadata-only webhook notifications with short timeout; failures never break sync."""
@@ -1182,32 +1205,17 @@ def _handle_list_audit(store: SyncServerV2Store):
     return jsonify({"audit": store.list_audit(limit=limit)})
 
 
-def _handle_export_audit(store: SyncServerV2Store):
-    identity: AuthIdentity = g.v2_identity
-    if not _can_read_org_metadata(identity):
-        return jsonify({"error": _ERR_FORBIDDEN}), 403
-    fmt = (request.args.get("format") or "csv").strip().lower()
-    if fmt not in ("csv", "json"):
-        return jsonify({"error": "format must be 'csv' or 'json'"}), 400
-    raw_limit = request.args.get("limit", "1000")
-    limit = int(raw_limit) if raw_limit.isdigit() else 1000
-    raw_since = request.args.get("since", "").strip()
-    since = int(raw_since) if raw_since.isdigit() else None
-    rows = store.list_audit(
-        limit=limit,
-        action=(request.args.get("action") or "").strip() or None,
-        vault_name=(request.args.get("vault_id") or "").strip() or None,
-        principal_id=(request.args.get("principal_id") or "").strip() or None,
-        since=since,
+def _render_audit_json(rows: list[dict[str, Any]]) -> Response:
+    payload = json.dumps({"exported_at": int(time.time()), "count": len(rows), "audit": rows}, indent=2) + "\n"
+    return Response(
+        payload,
+        status=200,
+        mimetype="application/json",
+        headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.json"'},
     )
-    if fmt == "json":
-        payload = json.dumps({"exported_at": int(time.time()), "count": len(rows), "audit": rows}, indent=2) + "\n"
-        return Response(
-            payload,
-            status=200,
-            mimetype="application/json",
-            headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.json"'},
-        )
+
+
+def _render_audit_csv(rows: list[dict[str, Any]]) -> Response:
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["id", "timestamp", "action", "vault_name", "principal_id", "token_label", "ip", "detail"])
@@ -1230,6 +1238,29 @@ def _handle_export_audit(store: SyncServerV2Store):
         mimetype="text/csv",
         headers={"Content-Disposition": 'attachment; filename="sinduk-audit-log.csv"'},
     )
+
+
+def _handle_export_audit(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_read_org_metadata(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    fmt = (request.args.get("format") or "csv").strip().lower()
+    if fmt not in ("csv", "json"):
+        return jsonify({"error": "format must be 'csv' or 'json'"}), 400
+    raw_limit = request.args.get("limit", "1000")
+    limit = int(raw_limit) if raw_limit.isdigit() else 1000
+    raw_since = request.args.get("since", "").strip()
+    since = int(raw_since) if raw_since.isdigit() else None
+    rows = store.list_audit(
+        limit=limit,
+        action=(request.args.get("action") or "").strip() or None,
+        vault_name=(request.args.get("vault_id") or "").strip() or None,
+        principal_id=(request.args.get("principal_id") or "").strip() or None,
+        since=since,
+    )
+    if fmt == "json":
+        return _render_audit_json(rows)
+    return _render_audit_csv(rows)
 
 
 def _handle_list_tokens(store: SyncServerV2Store):
@@ -1648,13 +1679,86 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
         from .web.csp import CONTENT_SECURITY_POLICY
 
         headers = {"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"}
-        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype="text/html", headers=headers)
+        return Response(ADMIN_CONSOLE_HTML, status=200, mimetype=_MIME_HTML, headers=headers)
 
     @app.route("/admin/assets/<path:name>", methods=["GET"])
     def relay_admin_asset(name: str):
         from .server_console import ADMIN_ASSETS, ADMIN_ASSETS_DIR
 
         if name not in ADMIN_ASSETS:
+            return jsonify({"error": "Not found"}), 404
+        return send_from_directory(ADMIN_ASSETS_DIR, name)
+
+
+def _handle_create_send(store: SyncServerV2Store):
+    identity: AuthIdentity = g.v2_identity
+    if identity.org_role == "auditor":
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    body = request.get_json(silent=True) or {}
+    ciphertext = str(body.get("ciphertext") or "")
+    nonce = str(body.get("nonce") or "")
+    try:
+        ttl_seconds = int(body.get("ttl_seconds", 86400))
+        max_views = int(body.get("max_views", 1))
+        created = store.create_ephemeral_send(
+            ciphertext=ciphertext,
+            nonce=nonce,
+            ttl_seconds=ttl_seconds,
+            max_views=max_views,
+            created_by=identity.principal_id or identity.token_label,
+        )
+    except (TypeError, ValueError) as e:
+        return jsonify({"error": str(e)}), 400
+    store.log_audit("send.create", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, created["id"])
+    return jsonify(created), 201
+
+
+def _handle_consume_send(store: SyncServerV2Store, send_id: str):
+    item = store.consume_ephemeral_send(send_id)
+    if item is None:
+        return jsonify({"error": "Send not found, expired, or already burned"}), 404
+    store.log_audit("send.consume", _ORG_AUDIT_VAULT, "recipient", detail=send_id)
+    return jsonify(item), 200
+
+
+def _handle_delete_send(store: SyncServerV2Store, send_id: str):
+    identity: AuthIdentity = g.v2_identity
+    actor = identity.principal_id or identity.token_label
+    is_admin = identity.org_role in ("owner", "org_admin")
+    if not store.delete_ephemeral_send(send_id, actor=actor, is_admin=is_admin):
+        return jsonify({"error": "Send not found or forbidden"}), 404
+    store.log_audit("send.delete", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, send_id)
+    return jsonify({"status": "deleted", "id": send_id}), 200
+
+
+def _register_sends_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
+    @app.route("/api/v2/sends", methods=["POST"])
+    @require_auth
+    def create_send_v2():
+        return _handle_create_send(store)
+
+    @app.route("/api/v2/sends/<send_id>", methods=["GET"])
+    def get_send_v2(send_id: str):
+        return _handle_consume_send(store, send_id)
+
+    @app.route("/api/v2/sends/<send_id>", methods=["DELETE"])
+    @require_auth
+    def delete_send_v2(send_id: str):
+        return _handle_delete_send(store, send_id)
+
+    @app.route("/send/<send_id>", methods=["GET"])
+    def view_send_page(send_id: str):
+        from .server_console import SEND_VIEW_HTML
+        from .web.csp import CONTENT_SECURITY_POLICY
+
+        headers = {"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"}
+        return Response(SEND_VIEW_HTML, status=200, mimetype=_MIME_HTML, headers=headers)
+
+    @app.route("/send/assets/<path:name>", methods=["GET"])
+    def send_view_asset(name: str):
+        from .server_console import ADMIN_ASSETS_DIR, SEND_ASSETS
+
+        if name not in SEND_ASSETS:
             return jsonify({"error": "Not found"}), 404
         return send_from_directory(ADMIN_ASSETS_DIR, name)
 
@@ -1682,7 +1786,7 @@ def _auth_html_page(title: str, body_html: str, status: int = 200) -> Response:
     return Response(
         page,
         status=status,
-        mimetype="text/html",
+        mimetype=_MIME_HTML,
         headers={"Content-Security-Policy": CONTENT_SECURITY_POLICY, "X-Content-Type-Options": "nosniff"},
     )
 
@@ -2095,4 +2199,5 @@ def register_v2_routes(
     _register_acl_v2_routes(app, store, require_auth)
     _register_invite_v2_routes(app, store, require_auth)
     _register_org_v2_routes(app, store, require_auth)
+    _register_sends_v2_routes(app, store, require_auth)
     return store

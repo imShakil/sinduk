@@ -4,7 +4,7 @@ import click
 from .commands.admin import init, passwd, change_master_key, recover, version, unlock, lock
 from .commands.secrets import add, get, get_by_id, list, update, update_by_id, delete, delete_by_id
 from .commands.ssh import ssh
-from .commands.utils import export, import_cmd, short, cc
+from .commands.utils import export, import_cmd, cc
 from .keychain import parse_duration
 from .store import MasterKeyError
 from .commands.backup import backup
@@ -16,8 +16,10 @@ from .commands.org import org
 from .commands.env import project, env, run, identity, history, rollback, compact
 from .commands.device import device, recovery
 from .commands.browser import browser
+from .commands.k8s import k8s
 from .commands.login import login, logout
 from .commands.scan import scan
+from .commands.send import send
 from .commands.vault_tools import doctor, generate, trash
 
 
@@ -85,7 +87,6 @@ cli.add_command(ssh)
 # Utils
 cli.add_command(export)
 cli.add_command(import_cmd, name="import")
-cli.add_command(short)
 cli.add_command(cc)
 
 # Backup
@@ -129,5 +130,7 @@ cli.add_command(doctor)
 cli.add_command(trash)
 cli.add_command(scan)
 
-# Browser Extension Host (Phase 9)
+# Browser Extension Host & Phase 9 Features
 cli.add_command(browser)
+cli.add_command(send)
+cli.add_command(k8s)

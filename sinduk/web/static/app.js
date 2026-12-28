@@ -177,7 +177,72 @@ function showLogin() {
   hide('setup-overlay'); hide('app');
   showPasswordLogin();
   show('login-overlay');
+  void checkWebAuthnStatus();
   document.getElementById('login-pw').focus();
+}
+
+function bufToB64u(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCodePoint(b);
+  const b64 = btoa(bin).replaceAll('+', '-').replaceAll('/', '_');
+  let end = b64.length;
+  while (end > 0 && b64[end - 1] === '=') end--;
+  return b64.slice(0, end);
+}
+
+function b64uToBuf(str) {
+  const clean = String(str || '').replaceAll('-', '+').replaceAll('_', '/');
+  const pad = clean.length % 4 ? '='.repeat(4 - (clean.length % 4)) : '';
+  const bin = atob(clean + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.codePointAt(i);
+  return out;
+}
+
+async function checkWebAuthnStatus() {
+  const btn = document.getElementById('login-passkey-btn');
+  if (!btn || !globalThis.PublicKeyCredential) return;
+  try {
+    const st = await api('GET', '/api/auth/webauthn/status');
+    btn.classList.toggle('hidden', !st?.registered);
+  } catch {
+    btn.classList.add('hidden');
+  }
+}
+
+async function doPasskeyLogin() {
+  if (!globalThis.PublicKeyCredential) return showMsg('login-error', 'error', 'Passkeys not supported in this browser.');
+  hide('login-error');
+  try {
+    const opts = await api('POST', '/api/auth/webauthn/login/options', {});
+    if (opts?.error) return showMsg('login-error', 'error', opts.error);
+    const cred = await navigator.credentials.get({
+      publicKey: {
+        challenge: b64uToBuf(opts.challenge),
+        rpId: opts.rpId,
+        timeout: opts.timeout || 60000,
+        userVerification: opts.userVerification || 'preferred',
+        allowCredentials: (opts.allowCredentials || []).map((c) => ({ type: 'public-key', id: b64uToBuf(c.id) })),
+      },
+    });
+    if (!cred?.response) return showMsg('login-error', 'error', 'Passkey prompt cancelled.');
+    const res = await api('POST', '/api/auth/webauthn/login/verify', {
+      id: cred.id,
+      challenge: opts.challenge,
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      authenticatorData: bufToB64u(cred.response.authenticatorData),
+      signature: bufToB64u(cred.response.signature),
+    });
+    if (res?.success) {
+      hide('login-overlay');
+      await enterApp();
+    } else {
+      showMsg('login-error', 'error', res?.error || 'Passkey unlock failed.');
+    }
+  } catch (e) {
+    showMsg('login-error', 'error', e?.message || 'Passkey unlock failed.');
+  }
 }
 
 function showPasswordLogin() {
@@ -2315,8 +2380,108 @@ async function doEnvImport() {
 function openBackupModal() {
   show('backup-backdrop');
   void loadPersonalRecoveryStatus();
+  void loadPasskeyStatus();
 }
 function closeBackupModal() { hide('backup-backdrop'); }
+
+async function loadPasskeyStatus() {
+  const statusEl = document.getElementById('passkey-status-msg');
+  const listEl = document.getElementById('passkey-creds-list');
+  if (!statusEl || !listEl) return;
+  const res = await api('GET', '/api/auth/webauthn/status').catch(() => null);
+  const creds = res?.credentials || [];
+  statusEl.textContent = creds.length
+    ? `${creds.length} passkey(s) registered for quick unlock.`
+    : 'No passkeys registered yet. Requires http://localhost or HTTPS.';
+  listEl.replaceChildren();
+  for (const c of creds) {
+    const row = UI.el('div', { style: 'display:flex;justify-content:space-between;align-items:center;padding:.35rem 0' });
+    row.append(
+      UI.el('span', { textContent: `${c.label} (${c.rp_id})` }),
+      UI.button('Remove', 'btn-danger btn-xs', async () => {
+        await api('DELETE', '/api/auth/webauthn/credentials/' + encodeURIComponent(c.id));
+        await loadPasskeyStatus();
+      })
+    );
+    listEl.append(row);
+  }
+}
+
+async function registerPasskey() {
+  hide('backup-passkey-msg');
+  if (!globalThis.PublicKeyCredential) {
+    return showMsg('backup-passkey-msg', 'error', 'WebAuthn Passkeys are not supported in this context.');
+  }
+  try {
+    const opts = await api('POST', '/api/auth/webauthn/register/options', { label: 'Sinduk Passkey' });
+    if (opts?.error) return showMsg('backup-passkey-msg', 'error', opts.error);
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        ...opts,
+        challenge: b64uToBuf(opts.challenge),
+        user: { ...opts.user, id: b64uToBuf(opts.user.id) },
+        excludeCredentials: (opts.excludeCredentials || []).map((c) => ({ type: 'public-key', id: b64uToBuf(c.id) })),
+      },
+    });
+    const spki = cred?.response?.getPublicKey?.();
+    if (!cred?.response || !spki) {
+      return showMsg('backup-passkey-msg', 'error', 'Browser did not return an ES256 SPKI public key.');
+    }
+    const verify = await api('POST', '/api/auth/webauthn/register/verify', {
+      id: cred.id,
+      challenge: opts.challenge,
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      authenticatorData: bufToB64u(cred.response.getAuthenticatorData()),
+      publicKeySpki: bufToB64u(spki),
+      label: 'Sinduk Passkey',
+    });
+    if (!verify?.success) return showMsg('backup-passkey-msg', 'error', verify?.error || 'Registration failed.');
+    showMsg('backup-passkey-msg', 'success', 'Passkey registered for quick unlock.');
+    await loadPasskeyStatus();
+  } catch (e) {
+    showMsg('backup-passkey-msg', 'error', e?.message || 'Passkey registration cancelled or failed.');
+  }
+}
+
+async function shareSecretOnce() {
+  if (!S.currentId) return;
+  const form = await UI.openDialog((close) => {
+    const ttl = UI.el(
+      'select',
+      { id: 'sendTtlSelect' },
+      UI.el('option', { value: '3600', textContent: '1 hour' }),
+      UI.el('option', { value: '86400', textContent: '24 hours' }),
+      UI.el('option', { value: '604800', textContent: '7 days' })
+    );
+    ttl.value = '86400';
+    const views = UI.el('input', { type: 'number', id: 'sendViewsInput', min: '1', max: '20', value: '1' });
+    return [
+      UI.el('h2', { textContent: 'Create ephemeral Send link' }),
+      UI.el('p', { textContent: 'Encrypts locally and places the decryption key only in the URL #fragment.' }),
+      UI.el('div', { className: 'field' }, UI.el('label', { htmlFor: 'sendTtlSelect', textContent: 'Expires after' }), ttl),
+      UI.el('div', { className: 'field' }, UI.el('label', { htmlFor: 'sendViewsInput', textContent: 'Maximum views' }), views),
+      UI.el(
+        'div',
+        { className: 'ui-dialog-actions' },
+        UI.button('Cancel', 'btn-ghost', () => close(null)),
+        UI.button('Create Send link', 'btn-primary', () => close({ ttl: Number(ttl.value), views: Number(views.value) || 1 }))
+      ),
+    ];
+  });
+  if (!form) return;
+  const res = await api('POST', '/api/send', {
+    secret_id: S.currentId,
+    vault_name: S.currentVault || '',
+    ttl_seconds: form.ttl,
+    max_views: form.views,
+  });
+  if (!res?.url) return showMsg('view-msg', 'error', res?.error || 'Failed to create ephemeral Send link.');
+  await UI.showOnce({
+    title: 'Ephemeral Send link ready',
+    message: 'The decryption key is in the #fragment and never stored on the relay. Send it privately.',
+    value: res.url,
+  });
+}
 
 async function loadPersonalRecoveryStatus() {
   const statusEl = document.getElementById('personal-recovery-status');

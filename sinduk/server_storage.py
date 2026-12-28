@@ -26,31 +26,35 @@ WEBHOOK_EVENTS = ("bundle.pushed", "request.created", "principal.offboarded")
 _ERR_ACCOUNT_DEACTIVATED = "Account is deactivated"
 
 
+def _parse_cidr_json_string(stripped: str) -> list[str]:
+    try:
+        parsed = json.loads(stripped)
+    except ValueError as exc:
+        raise ValueError("Invalid allowed_cidrs JSON") from exc
+    if not isinstance(parsed, list):
+        raise ValueError("allowed_cidrs JSON must be a list")
+    return [str(item) for item in parsed]
+
+
+def _extract_cidr_items(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple, set)):
+        return [str(item) for item in raw]
+    if not isinstance(raw, str):
+        raise ValueError("allowed_cidrs must be a list or comma-separated string")
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        return _parse_cidr_json_string(stripped)
+    return stripped.split(",")
+
+
 def parse_allowed_cidrs(raw: Any) -> list[str]:
     """Validate and normalize optional CIDR IP allowlists (empty means unrestricted)."""
     if not raw:
         return []
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            return []
-        if stripped.startswith("["):
-            try:
-                parsed = json.loads(stripped)
-            except ValueError as exc:
-                raise ValueError("Invalid allowed_cidrs JSON") from exc
-            if not isinstance(parsed, list):
-                raise ValueError("allowed_cidrs JSON must be a list")
-            items = [str(item) for item in parsed]
-        else:
-            items = stripped.split(",")
-    elif isinstance(raw, (list, tuple, set)):
-        items = [str(item) for item in raw]
-    else:
-        raise ValueError("allowed_cidrs must be a list or comma-separated string")
-
     normalized: list[str] = []
-    for item in items:
+    for item in _extract_cidr_items(raw):
         cleaned = item.strip()
         if not cleaned:
             continue
@@ -351,6 +355,25 @@ class MetaStore(Protocol):
         """Delete a registered webhook by ID."""
         ...
 
+    def create_ephemeral_send(
+        self,
+        ciphertext: str,
+        nonce: str,
+        ttl_seconds: int = 86400,
+        max_views: int = 1,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        """Store an opaque encrypted ephemeral Send (server never sees key)."""
+        ...
+
+    def consume_ephemeral_send(self, send_id: str) -> dict[str, Any] | None:
+        """Atomically fetch and burn/decrement an active ephemeral Send."""
+        ...
+
+    def delete_ephemeral_send(self, send_id: str, actor: str | None = None, is_admin: bool = False) -> bool:
+        """Revoke an active ephemeral Send early."""
+        ...
+
     def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict[str, Any]:
         """Register or reactivate a device for a principal."""
         ...
@@ -617,6 +640,18 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                     created_by TEXT NOT NULL DEFAULT ''
                 )
                 """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS ephemeral_sends (
+                    id TEXT PRIMARY KEY,
+                    ciphertext TEXT NOT NULL,
+                    nonce TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    max_views INTEGER NOT NULL DEFAULT 1,
+                    view_count INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    created_by TEXT NOT NULL DEFAULT ''
+                )
+                """)
 
             audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(server_audit)").fetchall()}
             if "principal_id" not in audit_cols:
@@ -869,7 +904,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         row = dict(r)
         ts = now if now is not None else int(time.time())
         expires_at = row.get("expires_at")
-        expired = bool(expires_at is not None and int(expires_at) <= ts)
+        expired = expires_at is not None and int(expires_at) <= ts
         active = bool(row.get("active", 0))
         if not active:
             status = "revoked"
@@ -937,7 +972,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     ) -> dict[str, Any]:
         clean_label = (label or "").strip() or "api-token"
         parsed_cidrs = parse_allowed_cidrs(allowed_cidrs)
-        if ttl_seconds is not None and int(ttl_seconds) <= 0:
+        if ttl_seconds is not None and ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be a positive integer")
         with self._conn() as conn:
             row = conn.execute("SELECT id, org_role, active FROM principals WHERE id = ?", (principal_id,)).fetchone()
@@ -1039,6 +1074,101 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     def delete_webhook(self, webhook_id: str) -> bool:
         with self._conn() as conn:
             cur = conn.execute("DELETE FROM webhooks WHERE id = ?", (webhook_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def create_ephemeral_send(
+        self,
+        ciphertext: str,
+        nonce: str,
+        ttl_seconds: int = 86400,
+        max_views: int = 1,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        ct = (ciphertext or "").strip()
+        n_b64 = (nonce or "").strip()
+        if not ct or not n_b64:
+            raise ValueError("ciphertext and nonce are required")
+        ttl = ttl_seconds
+        views = max_views
+        if ttl < 60 or ttl > 2592000:
+            raise ValueError("ttl_seconds must be between 60 and 2592000 (30 days)")
+        if views < 1 or views > 100:
+            raise ValueError("max_views must be between 1 and 100")
+
+        now = int(time.time())
+        expires_at = now + ttl
+        send_id = f"snd_{secrets.token_urlsafe(12)}"
+        with self._conn() as conn:
+            conn.execute(
+                "DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views",
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO ephemeral_sends
+                    (id, ciphertext, nonce, expires_at, max_views, view_count, created_at, created_by)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (send_id, ct, n_b64, expires_at, views, now, created_by),
+            )
+            conn.commit()
+        return {
+            "id": send_id,
+            "expires_at": expires_at,
+            "max_views": views,
+            "view_count": 0,
+            "created_at": now,
+        }
+
+    def consume_ephemeral_send(self, send_id: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        clean_id = (send_id or "").strip()
+        if not clean_id:
+            return None
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views", (now,))
+            row = conn.execute(
+                """
+                SELECT id, ciphertext, nonce, expires_at, max_views, view_count
+                FROM ephemeral_sends
+                WHERE id = ? AND expires_at > ? AND view_count < max_views
+                """,
+                (clean_id, now),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+
+            next_views = int(row["view_count"]) + 1
+            max_views = int(row["max_views"])
+            burned = next_views >= max_views
+            if burned:
+                conn.execute("DELETE FROM ephemeral_sends WHERE id = ?", (clean_id,))
+            else:
+                conn.execute("UPDATE ephemeral_sends SET view_count = ? WHERE id = ?", (next_views, clean_id))
+            conn.commit()
+            return {
+                "id": row["id"],
+                "ciphertext": row["ciphertext"],
+                "nonce": row["nonce"],
+                "expires_at": row["expires_at"],
+                "max_views": max_views,
+                "view_count": next_views,
+                "burned": burned,
+            }
+
+    def delete_ephemeral_send(self, send_id: str, actor: str | None = None, is_admin: bool = False) -> bool:
+        clean_id = (send_id or "").strip()
+        with self._conn() as conn:
+            if is_admin:
+                cur = conn.execute("DELETE FROM ephemeral_sends WHERE id = ?", (clean_id,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM ephemeral_sends WHERE id = ? AND created_by = ?",
+                    (clean_id, actor or ""),
+                )
             conn.commit()
             return cur.rowcount > 0
 
@@ -1806,7 +1936,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
         action_like = f"{action.strip()}%" if action else None
         clean_vault = vault_name.strip() if vault_name else None
         clean_principal = principal_id.strip() if principal_id else None
-        since_val = int(since) if since is not None else None
+        since_val = since if since is not None else None
         row_limit = max(1, min(limit, 5000))
         with self._conn() as conn:
             rows = conn.execute(

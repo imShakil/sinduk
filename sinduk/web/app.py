@@ -7,19 +7,23 @@ import math
 import threading
 import time
 import uuid
+from cryptography.fernet import Fernet
 from flask import Flask, render_template, request, jsonify, session
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from werkzeug.middleware.proxy_fix import ProxyFix
 from functools import wraps
 from datetime import datetime
 from urllib.parse import urlparse
+import requests as http_requests  # type: ignore
 from ..core.identity import _b64u_encode, create_recovery_identity, decode_sinduk_id
-from ..master_rekey import RekeyError
-from ..store import MasterKeyError, SecretStore
+from ..master_rekey import RekeyError, probe_master_key
+from ..send import build_send_url, encrypt_send_payload
+from ..store import MasterKeyError, SecretStore, _get_master_check_path, MASTER_CHECK_PLAINTEXT
 from ..vault import VaultManager, get_user_identity, set_user_identity
 from ..health import analyze_vault_health, generate_passphrase
 from ..helpers import extract_secret_metadata, parse_secret_payload, generate_secure_password
 from ..totp import generate_totp, parse_totp_input
+from ..webauthn import WebAuthnManager, resolve_rp_id
 from ..log import get_logger
 from .csp import CONTENT_SECURITY_POLICY
 from .ssh_handler import SSHConnectionManager
@@ -27,6 +31,8 @@ from .ssh_handler import SSHConnectionManager
 logger = get_logger("sinduk.web")
 ERR_SECRET_NOT_FOUND = "Secret not found"
 _ERR_TRASH_UNSUPPORTED = "Trash not supported"
+_ERR_NOT_CONFIGURED = "Not configured"
+_DEFAULT_PASSKEY_LABEL = "Sinduk Passkey"
 _DT_FMT = "%Y-%m-%d %H:%M"
 _K_EXPIRES_AT = "expires_at"
 _K_NEEDS_ROTATION = "needs_rotation"
@@ -114,9 +120,11 @@ def create_app():
 
     _register_page_routes(app)
     _register_auth_routes(app, store)
+    _register_webauthn_routes(app, store, require_auth)
     _register_personal_recovery_routes(app, store, require_auth)
     _register_secret_routes(app, store, require_auth)
     _register_backup_routes(app, store, require_auth)
+    _register_send_routes(app, store, vault_manager, require_auth)
     _register_ssh_rest_routes(app, store, ssh_manager, require_auth)
     _register_socket_handlers(socketio, store, ssh_manager)
     _register_vault_routes(app, store, vault_manager, require_auth)
@@ -383,7 +391,7 @@ def _register_auth_login_route(app, store, throttle: LoginThrottle | None = None
         if not password:
             return jsonify({"error": "Password required"}), 400
         if not store.is_master_set():
-            return jsonify({"error": "Not configured", "configured": False}), 400
+            return jsonify({"error": _ERR_NOT_CONFIGURED, "configured": False}), 400
         blocked = _throttle_wait_response(active_throttle)
         if blocked is not None:
             return blocked
@@ -400,7 +408,7 @@ def _register_auth_recover_route(app, store, throttle: LoginThrottle):
     @app.route("/api/auth/recover", methods=["POST"])
     def recover_master():
         if not store.is_master_set():
-            return jsonify({"error": "Not configured", "configured": False}), 400
+            return jsonify({"error": _ERR_NOT_CONFIGURED, "configured": False}), 400
         blocked = _throttle_wait_response(throttle)
         if blocked is not None:
             return blocked
@@ -2005,3 +2013,203 @@ def _register_sync_routes(app, store, vault_manager, require_auth):
     _register_sync_push_route(app, store, require_auth)
     _register_sync_pull_route(app, store, require_auth)
     _register_sync_status_route(app, vault_manager, require_auth)
+
+
+def _resolve_send_secret_text(store, vault_manager, data: dict) -> tuple[str, str]:
+    raw_text = data.get("text")
+    title = str(data.get("name") or "").strip()
+    if raw_text:
+        return str(raw_text), title
+    secret_id = str(data.get("secret_id") or "").strip()
+    vault_name = str(data.get("vault_name") or "").strip()
+    if not secret_id:
+        raise ValueError("Secret text or secret_id is required.")
+    item = (
+        vault_manager.get_secret_by_id(vault_name, secret_id, store.fernet)
+        if vault_name
+        else store.get_secret_by_id(secret_id)
+    )
+    if not item:
+        raise LookupError(ERR_SECRET_NOT_FOUND)
+    meta = extract_secret_metadata(str(item["secret"]), item_type=str(item.get("type") or ""))
+    val = meta["primary"] or meta["note"] or str(item["secret"])
+    return val, title or str(item.get("label") or "")
+
+
+def _register_send_routes(app, store, vault_manager, require_auth):
+    @app.route("/api/send", methods=["POST"])
+    @require_auth
+    def create_web_send():
+        from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
+
+        data = request.get_json() or {}
+        server_url, token = resolve_server_params(data.get("server_url"), data.get("token"))
+        if not server_url or not token:
+            return jsonify({"error": "Configure a Sync Relay server & token first."}), 400
+        clean_url, err = _normalize_and_validate_server_url(server_url)
+        if err or not clean_url:
+            return jsonify({"error": err or "Invalid sync server URL."}), 400
+
+        try:
+            text, title = _resolve_send_secret_text(store, vault_manager, data)
+            ttl_seconds = int(data.get("ttl_seconds") or 86400)
+            max_views = int(data.get("max_views") or 1)
+            enc = encrypt_send_payload(text, name=title)
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        try:
+            resp = http_requests.post(
+                f"{clean_url}/api/v2/sends",
+                json={
+                    "ciphertext": enc["ciphertext"],
+                    "nonce": enc["nonce"],
+                    "ttl_seconds": ttl_seconds,
+                    "max_views": max_views,
+                },
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=15,
+            )
+            payload = resp.json()
+        except Exception as exc:
+            return jsonify({"error": f"Relay error: {exc}"}), 502
+        if resp.status_code >= 400:
+            return jsonify({"error": payload.get("error") or f"Relay HTTP {resp.status_code}"}), resp.status_code
+        return (
+            jsonify(
+                {
+                    "id": payload["id"],
+                    "url": build_send_url(clean_url, payload["id"], enc["key_b64"]),
+                    "expires_at": payload["expires_at"],
+                    "max_views": payload["max_views"],
+                }
+            ),
+            201,
+        )
+
+
+def _verify_unwrapped_master_key(store, raw_key: bytes) -> bool:
+    check_path = _get_master_check_path()
+    try:
+        fernet = Fernet(raw_key)
+    except Exception:
+        return False
+    if os.path.exists(check_path):
+        try:
+            with open(check_path, "rb") as f:
+                return fernet.decrypt(f.read().strip()) == MASTER_CHECK_PLAINTEXT
+        except Exception:
+            return False
+    return probe_master_key(os.path.dirname(store.db_path), fernet) is not False
+
+
+def _handle_webauthn_register_options(wa: WebAuthnManager):
+    body = request.get_json(silent=True) or {}
+    rp_id = resolve_rp_id(request.host)
+    label = str(body.get("label") or _DEFAULT_PASSKEY_LABEL).strip()
+    return jsonify(wa.begin_registration(rp_id, label=label))
+
+
+def _handle_webauthn_register_verify(wa: WebAuthnManager, store):
+    body = request.get_json(silent=True) or {}
+    raw_key = getattr(store, "_raw_key", None)
+    if not raw_key:
+        return jsonify({"error": "Unlock with master password first."}), 400
+    rp_id = resolve_rp_id(request.host)
+    expected_origin = request.host_url.rstrip("/")
+    try:
+        entry = wa.complete_registration(
+            credential_id=str(body.get("id") or ""),
+            client_data_b64=str(body.get("clientDataJSON") or ""),
+            authenticator_data_b64=str(body.get("authenticatorData") or ""),
+            public_key_spki_b64=str(body.get("publicKeySpki") or ""),
+            challenge=str(body.get("challenge") or ""),
+            rp_id=rp_id,
+            expected_origin=expected_origin,
+            raw_fernet_key=raw_key,
+            label=str(body.get("label") or _DEFAULT_PASSKEY_LABEL),
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"success": True, "credential": {"id": entry["id"], "label": entry["label"]}}), 201
+
+
+def _handle_webauthn_login_options(wa: WebAuthnManager, store):
+    if not store.is_master_set():
+        return jsonify({"error": _ERR_NOT_CONFIGURED}), 400
+    rp_id = resolve_rp_id(request.host)
+    try:
+        opts = wa.begin_authentication(rp_id)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify(opts)
+
+
+def _handle_webauthn_login_verify(wa: WebAuthnManager, store, throttle: LoginThrottle):
+    blocked = _throttle_wait_response(throttle)
+    if blocked is not None:
+        return blocked
+    body = request.get_json(silent=True) or {}
+    rp_id = resolve_rp_id(request.host)
+    expected_origin = request.host_url.rstrip("/")
+    try:
+        raw_key = wa.complete_authentication(
+            credential_id=str(body.get("id") or ""),
+            client_data_b64=str(body.get("clientDataJSON") or ""),
+            authenticator_data_b64=str(body.get("authenticatorData") or ""),
+            signature_b64=str(body.get("signature") or ""),
+            challenge=str(body.get("challenge") or ""),
+            rp_id=rp_id,
+            expected_origin=expected_origin,
+        )
+    except LookupError as exc:
+        throttle.failed()
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        throttle.failed()
+        return jsonify({"error": str(exc)}), 401
+
+    if not _verify_unwrapped_master_key(store, raw_key):
+        wa.clear_wrap()
+        throttle.failed()
+        return jsonify({"error": "Master password changed; re-register Passkey after signing in."}), 401
+    throttle.succeeded()
+    store._set_key(raw_key)
+    _mark_web_authenticated(store)
+    return jsonify({"success": True})
+
+
+def _register_webauthn_routes(app, store, require_auth):
+    wa = WebAuthnManager(os.path.dirname(store.db_path))
+    throttle = LoginThrottle()
+
+    @app.route("/api/auth/webauthn/status", methods=["GET"])
+    def webauthn_status():
+        return jsonify(wa.status())
+
+    @app.route("/api/auth/webauthn/register/options", methods=["POST"])
+    @require_auth
+    def webauthn_register_options():
+        return _handle_webauthn_register_options(wa)
+
+    @app.route("/api/auth/webauthn/register/verify", methods=["POST"])
+    @require_auth
+    def webauthn_register_verify():
+        return _handle_webauthn_register_verify(wa, store)
+
+    @app.route("/api/auth/webauthn/login/options", methods=["POST"])
+    def webauthn_login_options():
+        return _handle_webauthn_login_options(wa, store)
+
+    @app.route("/api/auth/webauthn/login/verify", methods=["POST"])
+    def webauthn_login_verify():
+        return _handle_webauthn_login_verify(wa, store, throttle)
+
+    @app.route("/api/auth/webauthn/credentials/<cred_id>", methods=["DELETE"])
+    @require_auth
+    def webauthn_delete_credential(cred_id: str):
+        if not wa.remove_credential(cred_id):
+            return jsonify({"error": "Passkey credential not found"}), 404
+        return jsonify({"success": True})

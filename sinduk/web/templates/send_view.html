@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sinduk — Ephemeral Secret</title>
+  <link rel="icon" type="image/svg+xml" href="/send/assets/logo.svg" />
+  <link rel="stylesheet" href="/send/assets/ui.css" />
+</head>
+<body class="send-page">
+  <main class="send-wrap" style="max-width:480px;margin:8vh auto;padding:1.5rem">
+    <section class="card" style="background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:1.5rem">
+      <div style="display:flex;align-items:center;gap:.65rem;margin-bottom:1rem">
+        <img src="/send/assets/logo.svg" alt="Sinduk" width="28" height="28" />
+        <div>
+          <h1 style="font-size:1.15rem;margin:0">Encrypted Ephemeral Secret</h1>
+          <p style="font-size:.82rem;color:var(--muted);margin:0">Decrypted only in your browser using the URL fragment key.</p>
+        </div>
+      </div>
+
+      <div id="sendPrompt">
+        <p style="font-size:.9rem;color:var(--muted2);margin-bottom:1rem">
+          Revealing this secret fetches the ciphertext once and may permanently delete it from the relay.
+        </p>
+        <button id="revealSendBtn" type="button" class="btn btn-primary" style="width:100%">Reveal Secret</button>
+      </div>
+
+      <div id="sendResult" class="hidden" style="margin-top:1rem">
+        <label for="sendPlaintext" id="sendTitle" style="display:block;font-weight:700;margin-bottom:.4rem">Decrypted secret</label>
+        <textarea id="sendPlaintext" readonly rows="5" style="width:100%;font-family:var(--font-mono)"></textarea>
+        <div style="display:flex;gap:.5rem;margin-top:.75rem;align-items:center;justify-content:space-between">
+          <span id="sendMeta" style="font-size:.78rem;color:var(--muted)"></span>
+          <button id="copySendBtn" type="button" class="btn btn-ghost btn-sm">Copy</button>
+        </div>
+      </div>
+
+      <div id="sendError" class="alert alert-error hidden" style="margin-top:1rem"></div>
+    </section>
+  </main>
+  <script src="/send/assets/send_view.js"></script>
+</body>
+</html>
