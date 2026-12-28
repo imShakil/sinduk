@@ -24,6 +24,18 @@ class ImportedEntry:
     label: str
     secret: str
     secret_type: str = "token"
+    folder: str = ""
+    tags: tuple[str, ...] = ()
+    notes: str = ""
+    uris: tuple[str, ...] = ()
+    totp: str = ""
+
+
+def _format_note_payload(note_text: str, folder: str = "") -> tuple[str, str]:
+    clean_note = note_text.strip()
+    if folder:
+        return json.dumps({"note": clean_note, "folder": folder}), "note"
+    return clean_note, "note"
 
 
 def _strip_env_quotes(raw_val: str) -> str:
@@ -55,10 +67,27 @@ def parse_env(content: str) -> list[ImportedEntry]:
     return entries
 
 
-def _format_login_payload(username: str, password: str, domain: str = "") -> tuple[str, str]:
-    if username or domain:
-        payload = json.dumps({"username": username, "password": password, "domain": domain})
-        return payload, "password"
+def _format_login_payload(
+    username: str,
+    password: str,
+    domain: str = "",
+    *,
+    notes: str = "",
+    folder: str = "",
+    uris: tuple[str, ...] | list[str] = (),
+    totp: str = "",
+) -> tuple[str, str]:
+    if username or domain or notes or folder or uris or totp:
+        payload: dict[str, Any] = {"username": username, "password": password, "domain": domain}
+        if notes:
+            payload["notes"] = notes
+        if folder:
+            payload["folder"] = folder
+        if uris:
+            payload["uris"] = list(uris)
+        if totp:
+            payload["totp"] = totp
+        return json.dumps(payload), "password"
     return password, "password"
 
 
@@ -81,50 +110,118 @@ def parse_1password_csv(content: str) -> list[ImportedEntry]:
     return entries
 
 
+def _build_bw_csv_note(name: str, notes: str, folder: str) -> ImportedEntry | None:
+    if not notes:
+        return None
+    val, stype = _format_note_payload(notes, folder=folder)
+    return ImportedEntry(label=name, secret=val, secret_type=stype, folder=folder, notes=notes)
+
+
+def _parse_bitwarden_csv_row(row: dict[str, Any]) -> ImportedEntry | None:
+    lower = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+    name = lower.get("name", "")
+    if not name:
+        return None
+    bw_type = lower.get("type", "").lower()
+    folder = lower.get("folder", "")
+    notes = lower.get("notes", "")
+    totp = lower.get("login_totp", "")
+    uris = tuple(u.strip() for u in lower.get("login_uri", "").split(",") if u.strip())
+    password = lower.get("login_password", "")
+    username = lower.get("login_username", "")
+    has_login = bool(password or username or totp)
+
+    if bw_type == "note" or not has_login:
+        return _build_bw_csv_note(name, notes, folder) if (bw_type == "note" or notes) else None
+
+    val, stype = _format_login_payload(
+        username,
+        password,
+        uris[0] if uris else "",
+        notes=notes,
+        folder=folder,
+        uris=uris,
+        totp=totp,
+    )
+    return ImportedEntry(
+        label=name,
+        secret=val,
+        secret_type=stype,
+        folder=folder,
+        notes=notes,
+        uris=uris,
+        totp=totp,
+    )
+
+
 def parse_bitwarden_csv(content: str) -> list[ImportedEntry]:
-    """Parse Bitwarden CSV export."""
+    """Parse Bitwarden CSV export preserving folders, secure notes, multiple URIs, and TOTP seeds."""
     reader = csv.DictReader(io.StringIO(content))
-    entries: list[ImportedEntry] = []
-    for row in reader:
-        lower = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
-        name = lower.get("name")
-        if not name:
-            continue
-        password = lower.get("login_password") or lower.get("notes") or ""
-        username = lower.get("login_username") or ""
-        uri = lower.get("login_uri") or ""
-        if not password and not username:
-            continue
-        val, stype = _format_login_payload(username, password, uri)
-        entries.append(ImportedEntry(label=name, secret=val, secret_type=stype))
-    return entries
+    entries = [_parse_bitwarden_csv_row(row) for row in reader]
+    return [entry for entry in entries if entry is not None]
 
 
-def _parse_bitwarden_item(item: Any) -> ImportedEntry | None:
+def _extract_bitwarden_uris(login: dict[str, Any]) -> tuple[str, ...]:
+    uris_raw = login.get("uris") or []
+    result: list[str] = []
+    for u in uris_raw:
+        if isinstance(u, dict):
+            uri = str(u.get("uri") or "").strip()
+            if uri and uri not in result:
+                result.append(uri)
+    return tuple(result)
+
+
+def _parse_bitwarden_item(item: Any, folder_map: dict[str, str] | None = None) -> ImportedEntry | None:
     if not isinstance(item, dict):
         return None
     name = (item.get("name") or "").strip()
     if not name:
         return None
+    folder = (folder_map or {}).get(str(item.get("folderId") or ""), "")
+    notes = str(item.get("notes") or "").strip()
     login = item.get("login")
-    if isinstance(login, dict) and (login.get("password") or login.get("username")):
+    if isinstance(login, dict) and (login.get("password") or login.get("username") or login.get("totp")):
         username = (login.get("username") or "").strip()
         password = login.get("password") or ""
-        uris = login.get("uris") or []
-        first_uri = uris[0] if uris and isinstance(uris[0], dict) else {}
-        domain = (first_uri.get("uri") or "").strip()
-        val, stype = _format_login_payload(username, password, domain)
-        return ImportedEntry(label=name, secret=val, secret_type=stype)
-    if item.get("notes"):
-        return ImportedEntry(name, str(item["notes"]))
+        totp = str(login.get("totp") or "").strip()
+        uris = _extract_bitwarden_uris(login)
+        domain = uris[0] if uris else ""
+        val, stype = _format_login_payload(
+            username,
+            password,
+            domain,
+            notes=notes,
+            folder=folder,
+            uris=uris,
+            totp=totp,
+        )
+        return ImportedEntry(
+            label=name,
+            secret=val,
+            secret_type=stype,
+            folder=folder,
+            notes=notes,
+            uris=uris,
+            totp=totp,
+        )
+    if notes:
+        val, stype = _format_note_payload(notes, folder=folder)
+        return ImportedEntry(label=name, secret=val, secret_type=stype, folder=folder, notes=notes)
     return None
 
 
 def parse_bitwarden_json(content: str) -> list[ImportedEntry]:
     """Parse Bitwarden unencrypted JSON export."""
     data = json.loads(content)
-    items = data.get("items", []) if isinstance(data, dict) else []
-    parsed = [_parse_bitwarden_item(item) for item in items]
+    if not isinstance(data, dict):
+        return []
+    raw_folders = data.get("folders") or []
+    folder_map = {
+        str(f["id"]): str(f.get("name") or "").strip() for f in raw_folders if isinstance(f, dict) and f.get("id")
+    }
+    items = data.get("items", [])
+    parsed = [_parse_bitwarden_item(item, folder_map=folder_map) for item in items]
     return [entry for entry in parsed if entry is not None]
 
 

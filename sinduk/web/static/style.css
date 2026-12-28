@@ -2217,3 +2217,187 @@
         opacity: 1;
     }
 }
+
+/* ============================================================
+   Phase 8: Notes, Metadata, TOTP, Health, History, Trash
+   ============================================================ */
+.badge-note {
+    background: var(--surface2);
+    color: var(--text);
+    border: 1px solid var(--border2);
+}
+
+.badge-meta,
+.badge-totp {
+    font-size: .72rem;
+    padding: .12rem .45rem;
+    border-radius: 999px;
+    background: var(--surface2);
+    color: var(--text);
+    border: 1px solid var(--border2);
+}
+
+.meta-pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .35rem;
+    margin-top: .35rem;
+}
+
+.tag-filter-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .35rem;
+}
+
+.tag-chip {
+    font-size: .75rem;
+    padding: .2rem .55rem;
+    border-radius: 999px;
+    background: var(--surface2);
+    color: var(--text);
+    border: 1px solid var(--border2);
+    cursor: pointer;
+}
+
+.tag-chip.active {
+    border-color: var(--accent);
+    background: var(--accent-subtle);
+}
+
+.meta-details {
+    margin-top: .9rem;
+    border: 1px solid var(--border2);
+    border-radius: 10px;
+    padding: .6rem .85rem;
+    background: var(--surface2);
+}
+
+.meta-details summary {
+    cursor: pointer;
+    font-size: .85rem;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.meta-details-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: .65rem;
+    margin-top: .75rem;
+}
+
+.totp-box {
+    margin-top: .85rem;
+    padding: .8rem .95rem;
+    border-radius: 10px;
+    border: 1px solid var(--border2);
+    background: var(--surface2);
+}
+
+.totp-box-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    flex-wrap: wrap;
+}
+
+.totp-code {
+    font-family: var(--font-mono);
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: .16em;
+    color: var(--text);
+}
+
+.totp-box-actions {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+}
+
+.totp-timer {
+    font-family: var(--font-mono);
+    font-size: .82rem;
+    color: var(--muted2);
+}
+
+.totp-progress-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border2);
+    margin-top: .55rem;
+    overflow: hidden;
+}
+
+.totp-progress-bar {
+    height: 100%;
+    background: var(--accent);
+    transition: width .25s linear;
+}
+
+.health-score-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    padding: .9rem 1rem;
+    border-radius: 12px;
+    border: 1px solid var(--border2);
+    background: var(--surface2);
+    margin-bottom: 1rem;
+}
+
+.health-score-value {
+    font-size: 1.5rem;
+    font-weight: 800;
+    color: var(--text);
+}
+
+.health-section {
+    margin-bottom: 1rem;
+}
+
+.health-section h4 {
+    font-size: .92rem;
+    margin-bottom: .45rem;
+    color: var(--text);
+}
+
+.health-item-row,
+.history-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .65rem;
+    flex-wrap: wrap;
+    padding: .55rem .75rem;
+    border: 1px solid var(--border2);
+    border-radius: 8px;
+    background: var(--surface);
+    margin-bottom: .45rem;
+    overflow-wrap: anywhere;
+}
+
+.trash-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+    padding: .75rem 1rem;
+    border-radius: 10px;
+    border: 1px solid var(--border2);
+    background: var(--surface2);
+}
+
+.reveal-note-pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: inherit;
+    margin: 0;
+}

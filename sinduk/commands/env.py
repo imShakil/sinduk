@@ -362,10 +362,23 @@ def identity_create(machine_name, vault_name, project, env_name, role, as_json):
 @click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output revision history as JSON.")
 def history(label, vault_name, project, env_name, as_json):
-    """Show revision history for a secret LABEL in a vault."""
+    """Show revision history for a secret LABEL in Personal Store or a team vault."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
     if not target_vault:
-        raise click.ClickException(_SPECIFY_VAULT_ERR)
+        store = SecretStore()
+        store.require_fernet()
+        revs = store.get_secret_history(label)
+        if not revs:
+            raise click.ClickException(f"No revision history found for '{label}'.")
+        if as_json:
+            click.echo(json.dumps(revs, indent=2))
+            return
+        click.echo(f"🕘 Revision history for '{label}' (Personal Store):")
+        for r in revs:
+            ts = datetime.datetime.fromtimestamp(r["created_at"]).strftime("%Y-%m-%d %H:%M:%S")
+            click.echo(f"   rev {r['version']:<4} {ts}  actor={r['actor'] or 'local'}")
+        return
+
     if not get_user_identity():
         raise click.ClickException(_NO_IDENTITY_ERR)
 
@@ -388,7 +401,7 @@ def history(label, vault_name, project, env_name, as_json):
 
 @click.command()
 @click.argument("label")
-@click.option("--rev", type=int, required=True, help="Revision number to roll back to.")
+@click.option("--rev", "--version", "rev", type=int, default=None, help="Revision number to roll back to.")
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault name.")
 @click.option("--project", default=None, help="Project name (use with --env).")
 @click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
@@ -396,11 +409,23 @@ def history(label, vault_name, project, env_name, as_json):
 def rollback(label, rev, vault_name, project, env_name):
     """Roll back a secret LABEL to revision --rev N (creates a new revision)."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
-    if not target_vault:
-        raise click.ClickException(_SPECIFY_VAULT_ERR)
-
     store = SecretStore()
     fernet = store.require_fernet()
+
+    if not target_vault:
+        try:
+            res = store.rollback_secret(label, version=rev)
+        except (ValueError, RuntimeError) as e:
+            raise click.ClickException(str(e))
+        click.echo(
+            f"✅ Rolled back '{res['label']}' (Personal Store) to rev {res['rolled_back_to']} "
+            f"(created rev {res['version']})."
+        )
+        return
+
+    if rev is None:
+        raise click.ClickException("Specify --rev N when rolling back a team vault secret.")
+
     vm = VaultManager()
     try:
         res = vm.rollback_secret(target_vault, label, rev, fernet)

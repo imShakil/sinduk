@@ -269,6 +269,9 @@ sinduk web
 Features in the Local Web UI:
 - **Vault Folder Explorer:** Main view displays `Personal Store` and all team vaults as folders.
 - **Grid & Multi-Column List View:** Inside any vault, toggle between **Grid** cards and **List** rows (Name, Type, Last Updated, Added, Actions: View / Copy / Edit / Delete / SSH).
+- **Rich Items, 2FA & Organization:** Store **Note** items alongside Password/Token/SSH, attach folders, tags, multiple URIs, expiration dates, and TOTP seeds (live 30s countdown & copy in View modal; CLI: `sinduk get <label> --totp`, `sinduk list --folder ... --tag ...`).
+- **Vault Health & Passphrase Generator:** Run `sinduk generate --passphrase`, `sinduk doctor [--hibp]`, or click **Health** in the Local Web UI (HIBP breach checks are opt-in and transmit only the 5-character SHA-1 prefix).
+- **Revision History & Soft-Delete Trash:** Roll back Personal Store or team vault secrets (`sinduk history` / `sinduk rollback` or **History** in the View modal), and restore or purge soft-deleted Personal Store items (`sinduk trash list|restore|purge` or **Trash** in the sidebar).
 - **📥 Request Inbox:** Inside a team vault, open the Team modal to review pending `add_member` / `remove_member` requests, verify safety codes, and click **Approve & Sign** (which wraps keys or removes members + rotates the vault key).
 
 ---

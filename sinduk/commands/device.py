@@ -342,6 +342,34 @@ def _add_recovery_to_vaults(
     return added, failed
 
 
+def _render_recovery_create_output(
+    rec: dict, added: list[str], failed: list[tuple[str, str]], single_target: bool, as_json: bool
+) -> None:
+    """Format CLI output for recovery key creation in JSON or human-readable form."""
+    if as_json:
+        payload: dict = {
+            "user_id": rec["user_id"],
+            "user_name": "recovery",
+            "role": "admin",
+            "SINDUK_RECOVERY_KEY": rec["token"],
+        }
+        if single_target:
+            payload["vault"] = added[0]
+        else:
+            payload["vaults"] = added
+            if failed:
+                payload["skipped"] = [{"vault": n, "reason": r} for n, r in failed]
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    targets_label = f"'{added[0]}'" if len(added) == 1 else f"{len(added)} vault(s): {', '.join(added)}"
+    click.echo(f"🛟 Offline recovery admin 'recovery' ({rec['user_id']}) added to {targets_label}.")
+    for skipped_vault, reason in failed:
+        click.echo(f"   ⏭️  Skipped {skipped_vault}: {reason}")
+    click.echo("⚠️  Store this recovery key offline — it is printed ONCE and grants admin access:")
+    click.echo(f"\nSINDUK_RECOVERY_KEY={rec['token']}\n")
+
+
 @recovery.command("create")
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault to add the recovery admin to.")
 @click.option("--project", default=None, help="Project name (use with --env).")
@@ -375,28 +403,7 @@ def recovery_create(vault_name, project, env_name, all_vaults, as_json):
         summary = "; ".join(f"{name}: {err}" for name, err in failed)
         raise click.ClickException(f"Could not add recovery key to any vault ({summary}).")
 
-    if as_json:
-        payload: dict = {
-            "user_id": rec["user_id"],
-            "user_name": "recovery",
-            "role": "admin",
-            "SINDUK_RECOVERY_KEY": rec["token"],
-        }
-        if target_vault:
-            payload["vault"] = added[0]
-        else:
-            payload["vaults"] = added
-            if failed:
-                payload["skipped"] = [{"vault": n, "reason": r} for n, r in failed]
-        click.echo(json.dumps(payload, indent=2))
-        return
-
-    targets_label = f"'{added[0]}'" if len(added) == 1 else f"{len(added)} vault(s): {', '.join(added)}"
-    click.echo(f"🛟 Offline recovery admin 'recovery' ({rec['user_id']}) added to {targets_label}.")
-    for skipped_vault, reason in failed:
-        click.echo(f"   ⏭️  Skipped {skipped_vault}: {reason}")
-    click.echo("⚠️  Store this recovery key offline — it is printed ONCE and grants admin access:")
-    click.echo(f"\nSINDUK_RECOVERY_KEY={rec['token']}\n")
+    _render_recovery_create_output(rec, added, failed, single_target=bool(target_vault), as_json=as_json)
 
 
 def _ensure_vault_available_for_restore(

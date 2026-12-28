@@ -78,7 +78,8 @@ _DEFAULT_SALT_PATH = SALT_PATH
 PASSWORD_HASH_PATH = os.path.join(CONFIG_DIR, "password_hash.bin")
 _DEFAULT_MASTER_CHECK_PATH = os.path.join(CONFIG_DIR, "master_check.bin")
 MASTER_CHECK_PATH = _DEFAULT_MASTER_CHECK_PATH
-_DEFAULT_RECOVERY_WRAP_PATH = os.path.join(CONFIG_DIR, "recovery_wrap.bin")
+_RECOVERY_WRAP_FILENAME = "recovery_wrap.bin"
+_DEFAULT_RECOVERY_WRAP_PATH = os.path.join(CONFIG_DIR, _RECOVERY_WRAP_FILENAME)
 RECOVERY_WRAP_PATH = _DEFAULT_RECOVERY_WRAP_PATH
 MASTER_CHECK_PLAINTEXT = b"sinduk-master-key-check-v1"
 PERSONAL_RECOVERY_PREFIX = "sinduk_prec_"
@@ -98,8 +99,8 @@ def _get_recovery_wrap_path() -> str:
     if RECOVERY_WRAP_PATH != _DEFAULT_RECOVERY_WRAP_PATH:
         return RECOVERY_WRAP_PATH
     if SALT_PATH != _DEFAULT_SALT_PATH:
-        return os.path.join(os.path.dirname(SALT_PATH), "recovery_wrap.bin")
-    return os.path.join(CONFIG_DIR, "recovery_wrap.bin")
+        return os.path.join(os.path.dirname(SALT_PATH), _RECOVERY_WRAP_FILENAME)
+    return os.path.join(CONFIG_DIR, _RECOVERY_WRAP_FILENAME)
 
 
 def _b64u_encode(raw: bytes) -> str:
@@ -252,17 +253,37 @@ class SecretStore:
         self.fernet: Optional[Fernet] = None
         self._raw_key: Optional[bytes] = None
         self._last_activity: Optional[float] = None
-        self._get_conn().execute("""
+        conn = self._get_conn()
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS secrets (
                 id TEXT PRIMARY KEY,
                 label TEXT,
                 value_encrypted TEXT,
                 type TEXT,
                 creation_time INTEGER,
-                update_time INTEGER
+                update_time INTEGER,
+                deleted_at INTEGER DEFAULT NULL
             )
             """)
-        self._get_conn().commit()
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(secrets)").fetchall()}
+        if "deleted_at" not in existing_cols:
+            conn.execute("ALTER TABLE secrets ADD COLUMN deleted_at INTEGER DEFAULT NULL")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS secret_revisions (
+                revision_id TEXT PRIMARY KEY,
+                secret_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                label TEXT,
+                value_encrypted TEXT NOT NULL,
+                type TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                actor TEXT DEFAULT 'local'
+            )
+            """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_secret_revisions_secret_id ON secret_revisions(secret_id, version)"
+        )
+        conn.commit()
 
     def _get_conn(self):
         if not hasattr(self._local, "conn") or self._local.conn is None:
@@ -559,23 +580,47 @@ class SecretStore:
                 raise MasterKeyError(INCORRECT_PASSWORD_MSG)
         store_cached_key(raw_key, ttl_seconds)
 
+    def _record_revision(
+        self,
+        secret_id: str,
+        label: str,
+        encrypted: str,
+        secret_type: str,
+        created_at: int,
+        actor: str = "local",
+    ) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM secret_revisions WHERE secret_id = ?",
+            (secret_id,),
+        ).fetchone()
+        version = int(row[0]) + 1
+        self.conn.execute(
+            "INSERT INTO secret_revisions "
+            "(revision_id, secret_id, version, label, value_encrypted, type, created_at, actor) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uuid.uuid4().hex[:12], secret_id, version, label, encrypted, secret_type, created_at, actor),
+        )
+        return version
+
     def save_secret(self, label, secret, secret_type):
         fernet = self.require_fernet()
         encrypted = fernet.encrypt(secret.encode()).decode()
         now = int(time.time())
         new_id = uuid.uuid4().hex[:8]
         self.conn.execute(
-            "INSERT INTO secrets (id, label, value_encrypted, type, creation_time, update_time) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO secrets (id, label, value_encrypted, type, creation_time, update_time, deleted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, NULL)",
             (new_id, label, encrypted, secret_type, now, now),
         )
+        self._record_revision(new_id, label, encrypted, secret_type, now)
         self.conn.commit()
 
     def get_secret(self, label):
         fernet = self.require_fernet()
         try:
             cursor = self.conn.execute(
-                "SELECT value_encrypted, type FROM secrets WHERE label = ? ORDER BY rowid DESC LIMIT 1",
+                "SELECT value_encrypted, type FROM secrets "
+                "WHERE label = ? AND deleted_at IS NULL ORDER BY rowid DESC LIMIT 1",
                 (label,),
             )
             row = cursor.fetchone()
@@ -594,25 +639,80 @@ class SecretStore:
     def list_secrets(self):
         return [
             (row[0], row[1], row[2], row[3], row[4])
-            for row in self.conn.execute("SELECT id, label, type, creation_time, update_time FROM secrets")
+            for row in self.conn.execute(
+                "SELECT id, label, type, creation_time, update_time FROM secrets WHERE deleted_at IS NULL"
+            )
         ]
+
+    def list_secrets_decrypted(self):
+        fernet = self.require_fernet()
+        items = []
+        for row in self.conn.execute(
+            "SELECT id, label, value_encrypted, type, creation_time, update_time "
+            "FROM secrets WHERE deleted_at IS NULL"
+        ):
+            try:
+                plain = fernet.decrypt(row[2].encode()).decode()
+            except Exception as e:
+                logger.error(f"Decryption failed for id {row[0]}: {e}")
+                continue
+            items.append(
+                {
+                    "id": row[0],
+                    "label": row[1],
+                    "secret": plain,
+                    "type": row[3],
+                    "creation_time": row[4],
+                    "update_time": row[5],
+                }
+            )
+        return items
 
     def update_secret(self, id, secret):
         fernet = self.require_fernet()
+        existing = self.conn.execute(
+            "SELECT label, value_encrypted, type, creation_time, update_time "
+            "FROM secrets WHERE id = ? AND deleted_at IS NULL",
+            (id,),
+        ).fetchone()
         encrypted = fernet.encrypt(secret.encode()).decode()
         now = int(time.time())
-        self.conn.execute("UPDATE secrets SET value_encrypted = ?, update_time = ? WHERE id = ?", (encrypted, now, id))
+        if existing is not None:
+            has_rev = self.conn.execute(
+                "SELECT 1 FROM secret_revisions WHERE secret_id = ? LIMIT 1",
+                (id,),
+            ).fetchone()
+            if has_rev is None:
+                self._record_revision(
+                    id,
+                    existing[0],
+                    existing[1],
+                    existing[2],
+                    int(existing[4] or existing[3] or now),
+                    actor="pre-history",
+                )
+        self.conn.execute(
+            "UPDATE secrets SET value_encrypted = ?, update_time = ? WHERE id = ? AND deleted_at IS NULL",
+            (encrypted, now, id),
+        )
+        if existing is not None:
+            self._record_revision(id, existing[0], encrypted, existing[2], now)
         self.conn.commit()
 
     def delete_secret(self, id):
         self.require_fernet()
-        self.conn.execute("DELETE FROM secrets WHERE id = ?", (id,))
+        now = int(time.time())
+        self.conn.execute(
+            "UPDATE secrets SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+            (now, id),
+        )
         self.conn.commit()
 
     def get_secret_by_id(self, id):
         fernet = self.require_fernet()
         cursor = self.conn.execute(
-            "SELECT label, value_encrypted, type, creation_time, update_time FROM secrets WHERE id = ?",
+            "SELECT label, value_encrypted, type, creation_time, update_time "
+            "FROM secrets WHERE id = ? AND deleted_at IS NULL",
             (id,),
         )
         row = cursor.fetchone()
@@ -638,7 +738,7 @@ class SecretStore:
         results = []
         for row in self.conn.execute(
             "SELECT id, value_encrypted, type, creation_time, update_time FROM secrets "
-            "WHERE label = ? ORDER BY creation_time DESC",
+            "WHERE label = ? AND deleted_at IS NULL ORDER BY creation_time DESC",
             (label,),
         ):
             try:
@@ -806,6 +906,159 @@ class SecretStore:
             return {"rotated": True, "token": new_rec["token"], "key_id": new_rec["key_id"]}
         return {"rotated": False, "key_id": envelope.get("key_id", "")}
 
+    def list_trash(self):
+        return [
+            (row[0], row[1], row[2], row[3], row[4], row[5])
+            for row in self.conn.execute(
+                "SELECT id, label, type, creation_time, update_time, deleted_at "
+                "FROM secrets WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+            )
+        ]
+
+    def restore_secret(self, id: str) -> bool:
+        self.require_fernet()
+        row = self.conn.execute(
+            "SELECT id FROM secrets WHERE id = ? AND deleted_at IS NOT NULL",
+            (id,),
+        ).fetchone()
+        if not row:
+            return False
+        now = int(time.time())
+        self.conn.execute(
+            "UPDATE secrets SET deleted_at = NULL, update_time = ? WHERE id = ?",
+            (now, id),
+        )
+        self.conn.commit()
+        return True
+
+    def purge_secret(self, id: str | None = None) -> int:
+        self.require_fernet()
+        if id is not None:
+            row = self.conn.execute(
+                "SELECT id FROM secrets WHERE id = ? AND deleted_at IS NOT NULL",
+                (id,),
+            ).fetchone()
+            if not row:
+                return 0
+            self.conn.execute("DELETE FROM secret_revisions WHERE secret_id = ?", (id,))
+            cur = self.conn.execute("DELETE FROM secrets WHERE id = ? AND deleted_at IS NOT NULL", (id,))
+            self.conn.commit()
+            return cur.rowcount
+
+        trashed_ids = [
+            row[0] for row in self.conn.execute("SELECT id FROM secrets WHERE deleted_at IS NOT NULL").fetchall()
+        ]
+        for tid in trashed_ids:
+            self.conn.execute("DELETE FROM secret_revisions WHERE secret_id = ?", (tid,))
+        cur = self.conn.execute("DELETE FROM secrets WHERE deleted_at IS NOT NULL")
+        self.conn.commit()
+        return cur.rowcount
+
+    def _resolve_history_secret_id(self, target: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT id FROM secrets WHERE id = ? AND deleted_at IS NULL",
+            (target,),
+        ).fetchone()
+        if row:
+            return row[0]
+        row = self.conn.execute(
+            "SELECT id FROM secrets WHERE label = ? AND deleted_at IS NULL ORDER BY update_time DESC LIMIT 1",
+            (target,),
+        ).fetchone()
+        if row:
+            return row[0]
+        row = self.conn.execute(
+            "SELECT secret_id FROM secret_revisions WHERE secret_id = ? LIMIT 1",
+            (target,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def get_secret_history(self, target: str) -> list[dict]:
+        fernet = self.require_fernet()
+        sid = self._resolve_history_secret_id(target)
+        if not sid:
+            return []
+        revs = []
+        rows = self.conn.execute(
+            "SELECT revision_id, secret_id, version, label, value_encrypted, type, created_at, actor "
+            "FROM secret_revisions WHERE secret_id = ? ORDER BY version DESC",
+            (sid,),
+        ).fetchall()
+        for rev_id, secret_id, version, label, enc, stype, created_at, actor in rows:
+            try:
+                plain = fernet.decrypt(enc.encode()).decode()
+            except Exception as e:
+                logger.error(f"Failed to decrypt revision v{version} for {secret_id}: {e}")
+                plain = None
+            revs.append(
+                {
+                    "revision_id": rev_id,
+                    "secret_id": secret_id,
+                    "version": version,
+                    "label": label,
+                    "type": stype,
+                    "secret": plain,
+                    "created_at": created_at,
+                    "actor": actor or "local",
+                }
+            )
+        return revs
+
+    def rollback_secret(self, target: str, version: int | None = None) -> dict:
+        fernet = self.require_fernet()
+        sid = self._resolve_history_secret_id(target)
+        if not sid:
+            raise ValueError(f"Secret '{target}' not found.")
+        active = self.conn.execute(
+            "SELECT label, type FROM secrets WHERE id = ? AND deleted_at IS NULL",
+            (sid,),
+        ).fetchone()
+        if not active:
+            raise ValueError(f"Secret '{target}' not found.")
+
+        if version is None:
+            row = self.conn.execute(
+                "SELECT version, label, value_encrypted, type FROM secret_revisions "
+                "WHERE secret_id = ? ORDER BY version DESC LIMIT 1 OFFSET 1",
+                (sid,),
+            ).fetchone()
+            if not row:
+                raise ValueError("No previous revision available to roll back to.")
+        else:
+            row = self.conn.execute(
+                "SELECT version, label, value_encrypted, type FROM secret_revisions "
+                "WHERE secret_id = ? AND version = ?",
+                (sid, int(version)),
+            ).fetchone()
+            if not row:
+                raise ValueError(f"Revision v{version} not found for '{target}'.")
+
+        target_ver, rev_label, enc_val, rev_type = row
+        plain = fernet.decrypt(enc_val.encode()).decode()
+        new_enc = fernet.encrypt(plain.encode()).decode()
+        now = int(time.time())
+        final_label = rev_label or active[0]
+        final_type = rev_type or active[1]
+        self.conn.execute(
+            "UPDATE secrets SET value_encrypted = ?, type = ?, update_time = ? WHERE id = ?",
+            (new_enc, final_type, now, sid),
+        )
+        new_ver = self._record_revision(
+            sid,
+            final_label,
+            new_enc,
+            final_type,
+            now,
+            actor=f"rollback:v{target_ver}",
+        )
+        self.conn.commit()
+        return {
+            "secret_id": sid,
+            "label": final_label,
+            "version": new_ver,
+            "rolled_back_to": target_ver,
+        }
+
     # ------------------------------------------------------------------
     # Encrypted Cloud Backup / Restore
     # ------------------------------------------------------------------
@@ -822,7 +1075,7 @@ class SecretStore:
 
         records = []
         for row in self.conn.execute(
-            "SELECT id, label, value_encrypted, type, creation_time, update_time FROM secrets"
+            "SELECT id, label, value_encrypted, type, creation_time, update_time FROM secrets WHERE deleted_at IS NULL"
         ):
             try:
                 plain = fernet.decrypt(row[2].encode()).decode()
@@ -862,6 +1115,7 @@ class SecretStore:
 
         records = json.loads(payload.decode())
         stats = {"imported": 0, "skipped": 0, "errors": 0}
+        now = int(time.time())
 
         for rec in records:
             try:
@@ -874,15 +1128,24 @@ class SecretStore:
                         continue
                     self.conn.execute(
                         "UPDATE secrets SET label=?, value_encrypted=?, type=?, "
-                        "creation_time=?, update_time=? WHERE id=?",
+                        "creation_time=?, update_time=?, deleted_at=NULL WHERE id=?",
                         (rec["label"], encrypted, rec["type"], rec["creation_time"], rec["update_time"], rec["id"]),
                     )
                 else:
                     self.conn.execute(
-                        "INSERT INTO secrets (id, label, value_encrypted, type, creation_time, update_time) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO secrets "
+                        "(id, label, value_encrypted, type, creation_time, update_time, deleted_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, NULL)",
                         (rec["id"], rec["label"], encrypted, rec["type"], rec["creation_time"], rec["update_time"]),
                     )
+                self._record_revision(
+                    rec["id"],
+                    rec["label"],
+                    encrypted,
+                    rec["type"],
+                    int(rec.get("update_time") or rec.get("creation_time") or now),
+                    actor="backup-import",
+                )
                 stats["imported"] += 1
             except Exception as e:
                 logger.error(f"Error importing {rec.get('id')}: {e}")
