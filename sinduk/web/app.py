@@ -17,13 +17,20 @@ from ..core.identity import _b64u_encode, create_recovery_identity, decode_sindu
 from ..master_rekey import RekeyError
 from ..store import MasterKeyError, SecretStore
 from ..vault import VaultManager, get_user_identity, set_user_identity
-from ..helpers import parse_secret_payload, generate_secure_password
+from ..health import analyze_vault_health, generate_passphrase
+from ..helpers import extract_secret_metadata, parse_secret_payload, generate_secure_password
+from ..totp import generate_totp, parse_totp_input
 from ..log import get_logger
 from .csp import CONTENT_SECURITY_POLICY
 from .ssh_handler import SSHConnectionManager
 
 logger = get_logger("sinduk.web")
 ERR_SECRET_NOT_FOUND = "Secret not found"
+_ERR_TRASH_UNSUPPORTED = "Trash not supported"
+_DT_FMT = "%Y-%m-%d %H:%M"
+_K_EXPIRES_AT = "expires_at"
+_K_NEEDS_ROTATION = "needs_rotation"
+_K_HAS_TOTP = "has_totp"
 
 
 DEFAULT_WEB_PORT = 58371
@@ -183,29 +190,65 @@ def _build_require_auth(store, app=None):
     return require_auth
 
 
-def _serialize_secret_row(secret_row):
+_ALLOWED_SECRET_TYPES = ("password", "token", "ssh", "note")
+
+
+def _safe_secret_metadata(raw_secret: str | None, item_type: str | None = None) -> dict:
+    if not raw_secret:
+        return {
+            "folder": "",
+            "tags": [],
+            "uris": [],
+            _K_EXPIRES_AT: None,
+            _K_HAS_TOTP: False,
+            _K_NEEDS_ROTATION: False,
+        }
+    meta = extract_secret_metadata(raw_secret, item_type or "")
     return {
+        "folder": meta["folder"],
+        "tags": meta["tags"],
+        "uris": meta["uris"],
+        _K_EXPIRES_AT: meta[_K_EXPIRES_AT],
+        _K_HAS_TOTP: meta[_K_HAS_TOTP],
+        _K_NEEDS_ROTATION: meta[_K_NEEDS_ROTATION],
+    }
+
+
+def _validate_secret_payload_totp(secret_raw: str, secret_type: str) -> None:
+    meta = extract_secret_metadata(secret_raw, secret_type)
+    if meta["totp"]:
+        parse_totp_input(meta["totp"])
+
+
+def _serialize_secret_row(secret_row, meta: dict | None = None):
+    payload = {
         "id": secret_row[0],
         "label": secret_row[1],
         "type": secret_row[2],
         "creation_time": secret_row[3],
         "update_time": secret_row[4],
-        "creation_date": datetime.fromtimestamp(secret_row[3]).strftime("%Y-%m-%d %H:%M"),
-        "update_date": datetime.fromtimestamp(secret_row[4]).strftime("%Y-%m-%d %H:%M"),
+        "creation_date": datetime.fromtimestamp(secret_row[3]).strftime(_DT_FMT),
+        "update_date": datetime.fromtimestamp(secret_row[4]).strftime(_DT_FMT),
     }
+    if meta:
+        payload.update(meta)
+    return payload
 
 
-def _serialize_vault_secret_row(s):
-    return {
+def _serialize_vault_secret_row(s, meta: dict | None = None):
+    payload = {
         "id": s[0],
         "label": s[1],
         "type": s[2],
         "created_by": s[3],
         "creation_time": s[4],
         "update_time": s[5],
-        "creation_date": (datetime.fromtimestamp(s[4]).strftime("%Y-%m-%d %H:%M") if s[4] else ""),
-        "update_date": (datetime.fromtimestamp(s[5]).strftime("%Y-%m-%d %H:%M") if s[5] else ""),
+        "creation_date": (datetime.fromtimestamp(s[4]).strftime(_DT_FMT) if s[4] else ""),
+        "update_date": (datetime.fromtimestamp(s[5]).strftime(_DT_FMT) if s[5] else ""),
     }
+    if meta:
+        payload.update(meta)
+    return payload
 
 
 def _register_security_headers(app):
@@ -440,6 +483,10 @@ def _register_secret_routes(app, store, require_auth):
     _register_delete_secret_route(app, store, require_auth)
     _register_search_secrets_route(app, store, require_auth)
     _register_generate_password_route(app, require_auth)
+    _register_personal_totp_route(app, store, require_auth)
+    _register_personal_history_routes(app, store, require_auth)
+    _register_personal_trash_routes(app, store, require_auth)
+    _register_health_route(app, store, require_auth)
 
 
 def _register_generate_password_route(app, require_auth):
@@ -447,13 +494,49 @@ def _register_generate_password_route(app, require_auth):
     @require_auth
     def generate_pwd():
         try:
+            mode = (request.args.get("mode", "password") or "password").strip().lower()
+            if mode == "passphrase":
+                words = max(3, min(request.args.get("words", 5, type=int), 20))
+                separator = request.args.get("separator", "-")
+                capitalize = request.args.get("capitalize") in ("1", "true", "yes")
+                include_number = request.args.get("number") in ("1", "true", "yes")
+                phrase = generate_passphrase(
+                    words=words,
+                    separator=separator,
+                    capitalize=capitalize,
+                    include_number=include_number,
+                )
+                return jsonify({"password": phrase, "mode": "passphrase"})
             length = request.args.get("length", 20, type=int)
             length = max(8, min(length, 128))
             pwd = generate_secure_password(length)
-            return jsonify({"password": pwd})
+            return jsonify({"password": pwd, "mode": "password"})
         except Exception as e:
             logger.error(f"Error generating password: {e}")
             return jsonify({"error": str(e)}), 500
+
+
+def _collect_store_decrypted_map(store) -> dict[str, dict]:
+    if not hasattr(store, "list_secrets_decrypted") or getattr(store, "fernet", None) is None:
+        return {}
+    try:
+        return {row["id"]: row for row in store.list_secrets_decrypted()}
+    except Exception:
+        return {}
+
+
+def _matches_web_tag_folder(meta: dict | None, tag_filter: str, folder_filter: str) -> bool:
+    if not tag_filter and not folder_filter:
+        return True
+    if not meta:
+        return False
+    if tag_filter and not any(t.lower() == tag_filter for t in meta.get("tags", [])):
+        return False
+    if folder_filter:
+        item_folder = (meta.get("folder") or "").strip().lower().strip("/")
+        if item_folder != folder_filter and not item_folder.startswith(folder_filter + "/"):
+            return False
+    return True
 
 
 def _register_get_secrets_route(app, store, require_auth):
@@ -462,7 +545,17 @@ def _register_get_secrets_route(app, store, require_auth):
     def get_secrets():
         try:
             secrets = store.list_secrets()
-            return jsonify({"secrets": [_serialize_secret_row(s) for s in secrets]})
+            dec_map = _collect_store_decrypted_map(store)
+            tag_filter = (request.args.get("tag") or "").strip().lower()
+            folder_filter = (request.args.get("folder") or "").strip().lower().strip("/")
+            serialized = []
+            for s in secrets:
+                dec = dec_map.get(s[0])
+                meta = _safe_secret_metadata(dec["secret"], dec["type"]) if dec else None
+                if not _matches_web_tag_folder(meta, tag_filter, folder_filter):
+                    continue
+                serialized.append(_serialize_secret_row(s, meta=meta))
+            return jsonify({"secrets": serialized})
         except Exception as e:
             logger.error(f"Error getting secrets: {e}")
             return jsonify({"error": str(e)}), 500
@@ -482,11 +575,12 @@ def _register_get_secret_route(app, store, require_auth):
                         "type": secret.get("type"),
                         "creation_time": secret.get("creation_time"),
                         "update_time": secret.get("update_time"),
+                        "metadata": _safe_secret_metadata(secret.get("secret"), secret.get("type", "")),
                     }
                 )
             return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
         except Exception as e:
-            logger.error(f"Error getting secret {secret_id}: {e}")
+            logger.error("Error getting secret: %s", e)
             return jsonify({"error": str(e)}), 500
 
 
@@ -502,11 +596,12 @@ def _register_reveal_secret_route(app, store, require_auth):
                         "secret": secret.get("secret"),
                         "type": secret.get("type"),
                         "label": secret.get("label"),
+                        "metadata": _safe_secret_metadata(secret.get("secret"), secret.get("type", "")),
                     }
                 )
             return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
         except Exception as e:
-            logger.error(f"Error revealing secret {secret_id}: {e}")
+            logger.error("Error revealing secret: %s", e)
             return jsonify({"error": str(e)}), 500
 
 
@@ -521,8 +616,12 @@ def _register_create_secret_route(app, store, require_auth):
             secret_type = data.get("type", "password")
             if not label or not secret:
                 return jsonify({"error": "Label and secret are required"}), 400
-            if secret_type not in ("password", "token", "ssh"):
+            if secret_type not in _ALLOWED_SECRET_TYPES:
                 return jsonify({"error": "Invalid secret type"}), 400
+            try:
+                _validate_secret_payload_totp(secret, secret_type)
+            except ValueError as ve:
+                return jsonify({"error": str(ve)}), 400
             store.save_secret(label, secret, secret_type)
             return jsonify({"success": True, "message": "Secret created"}), 201
         except Exception as e:
@@ -539,10 +638,14 @@ def _register_update_secret_route(app, store, require_auth):
             secret = data.get("secret", "").strip()
             if not secret:
                 return jsonify({"error": "Secret value is required"}), 400
+            try:
+                _validate_secret_payload_totp(secret, "")
+            except ValueError as ve:
+                return jsonify({"error": str(ve)}), 400
             store.update_secret(secret_id, secret)
             return jsonify({"success": True, "message": "Secret updated"})
         except Exception as e:
-            logger.error(f"Error updating secret {secret_id}: {e}")
+            logger.error("Error updating secret: %s", e)
             return jsonify({"error": str(e)}), 500
 
 
@@ -554,7 +657,213 @@ def _register_delete_secret_route(app, store, require_auth):
             store.delete_secret(secret_id)
             return jsonify({"success": True, "message": "Secret deleted"})
         except Exception as e:
-            logger.error(f"Error deleting secret {secret_id}: {e}")
+            logger.error("Error deleting secret: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_personal_totp_route(app, store, require_auth):
+    @app.route("/api/secrets/<secret_id>/totp", methods=["GET"])
+    @require_auth
+    def get_secret_totp(secret_id):
+        try:
+            secret = store.get_secret_by_id(secret_id)
+            if not secret:
+                return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
+            meta = extract_secret_metadata(secret.get("secret", ""), secret.get("type", ""))
+            if not meta["totp"]:
+                return jsonify({"error": "No TOTP seed configured"}), 404
+            return jsonify(generate_totp(meta["totp"]))
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except Exception as e:
+            logger.error("Error generating TOTP: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_personal_history_get_route(app, store, require_auth):
+    @app.route("/api/secrets/<secret_id>/history", methods=["GET"])
+    @require_auth
+    def get_secret_history_api(secret_id):
+        try:
+            if not hasattr(store, "get_secret_history"):
+                return jsonify({"revisions": []})
+            revs = store.get_secret_history(secret_id)
+            for rev in revs:
+                rev["created_date"] = (
+                    datetime.fromtimestamp(rev["created_at"]).strftime(_DT_FMT) if rev.get("created_at") else ""
+                )
+            return jsonify({"revisions": revs})
+        except Exception as e:
+            logger.error("Error fetching secret history: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_personal_rollback_route(app, store, require_auth):
+    @app.route("/api/secrets/<secret_id>/rollback", methods=["POST"])
+    @require_auth
+    def rollback_secret_api(secret_id):
+        try:
+            if not hasattr(store, "rollback_secret"):
+                return jsonify({"error": "History rollback not supported"}), 501
+            data = request.get_json(silent=True) or {}
+            version = data.get("version") or data.get("rev")
+            res = store.rollback_secret(secret_id, version=int(version) if version is not None else None)
+            return jsonify({"success": True, "result": res})
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except Exception as e:
+            logger.error("Error rolling back secret: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_personal_history_routes(app, store, require_auth):
+    _register_personal_history_get_route(app, store, require_auth)
+    _register_personal_rollback_route(app, store, require_auth)
+
+
+def _register_trash_list_route(app, store, require_auth):
+    @app.route("/api/trash", methods=["GET"])
+    @require_auth
+    def list_trash_api():
+        try:
+            if not hasattr(store, "list_trash"):
+                return jsonify({"items": []})
+            items = [
+                {
+                    "id": sid,
+                    "label": label,
+                    "type": stype,
+                    "creation_time": ctime,
+                    "update_time": utime,
+                    "deleted_at": deleted_at,
+                    "deleted_date": (datetime.fromtimestamp(deleted_at).strftime(_DT_FMT) if deleted_at else ""),
+                }
+                for sid, label, stype, ctime, utime, deleted_at in store.list_trash()
+            ]
+            return jsonify({"items": items})
+        except Exception as e:
+            logger.error(f"Error listing trash: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_trash_restore_route(app, store, require_auth):
+    @app.route("/api/trash/<secret_id>/restore", methods=["POST"])
+    @require_auth
+    def restore_trash_api(secret_id):
+        try:
+            if not hasattr(store, "restore_secret"):
+                return jsonify({"error": _ERR_TRASH_UNSUPPORTED}), 501
+            if store.restore_secret(secret_id):
+                return jsonify({"success": True, "message": "Secret restored"})
+            return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
+        except Exception as e:
+            logger.error("Error restoring trashed secret: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_trash_purge_routes(app, store, require_auth):
+    @app.route("/api/trash/<secret_id>", methods=["DELETE"])
+    @require_auth
+    def purge_trash_item_api(secret_id):
+        try:
+            if not hasattr(store, "purge_secret"):
+                return jsonify({"error": _ERR_TRASH_UNSUPPORTED}), 501
+            count = store.purge_secret(secret_id)
+            if count:
+                return jsonify({"success": True, "purged": count})
+            return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
+        except Exception as e:
+            logger.error("Error purging trashed secret: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/trash", methods=["DELETE"])
+    @require_auth
+    def empty_trash_api():
+        try:
+            if not hasattr(store, "purge_secret"):
+                return jsonify({"error": _ERR_TRASH_UNSUPPORTED}), 501
+            count = store.purge_secret(None)
+            return jsonify({"success": True, "purged": count})
+        except Exception as e:
+            logger.error(f"Error emptying trash: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_personal_trash_routes(app, store, require_auth):
+    _register_trash_list_route(app, store, require_auth)
+    _register_trash_restore_route(app, store, require_auth)
+    _register_trash_purge_routes(app, store, require_auth)
+
+
+def _make_health_item(
+    sid: str, label: str, stype: str, raw_secret: str, source: str, force_rotation: bool = False
+) -> dict:
+    meta = extract_secret_metadata(raw_secret, stype)
+    return {
+        "id": sid,
+        "label": label,
+        "secret_type": stype,
+        "secret": meta["primary"],
+        _K_EXPIRES_AT: meta[_K_EXPIRES_AT],
+        _K_NEEDS_ROTATION: force_rotation or meta[_K_NEEDS_ROTATION],
+        "folder": meta["folder"],
+        "source": source,
+    }
+
+
+def _collect_vault_health_items(store, vault_manager, vault_name: str) -> list[dict]:
+    items: list[dict] = []
+    fernet = getattr(store, "fernet", None)
+    for sid, label, stype, _by, _c, _u in vault_manager.list_secrets(vault_name):
+        rec = vault_manager.get_secret_by_id(vault_name, sid, fernet)
+        if rec:
+            items.append(
+                _make_health_item(
+                    sid,
+                    label,
+                    rec.get("type", stype),
+                    rec.get("secret", ""),
+                    vault_name,
+                    force_rotation=bool(rec.get(_K_NEEDS_ROTATION)),
+                )
+            )
+    return items
+
+
+def _collect_personal_health_items(store) -> list[dict]:
+    if hasattr(store, "list_secrets_decrypted") and getattr(store, "fernet", None) is not None:
+        return [
+            _make_health_item(row["id"], row["label"], row["type"], row["secret"], "personal")
+            for row in store.list_secrets_decrypted()
+        ]
+    items: list[dict] = []
+    for sid, label, stype, _c, _u in store.list_secrets():
+        rec = store.get_secret_by_id(sid)
+        if rec:
+            items.append(_make_health_item(sid, label, rec.get("type", stype), rec.get("secret", ""), "personal"))
+    return items
+
+
+def _build_health_items_for_web(store, vault_manager, vault_name: str) -> list[dict]:
+    if vault_name and vault_manager is not None:
+        return _collect_vault_health_items(store, vault_manager, vault_name)
+    return _collect_personal_health_items(store)
+
+
+def _register_health_route(app, store, require_auth):
+    @app.route("/api/tools/health", methods=["GET"])
+    @require_auth
+    def vault_health_api():
+        try:
+            vault_name = (request.args.get("vault") or "").strip()
+            check_hibp = request.args.get("hibp") in ("1", "true", "yes")
+            vm = app.config.get("SINDUK_VAULT_MANAGER")
+            items = _build_health_items_for_web(store, vm, vault_name)
+            return jsonify(analyze_vault_health(items, check_hibp=check_hibp))
+        except (PermissionError, ValueError) as e:
+            return jsonify({"error": str(e)}), 403
+        except Exception as e:
+            logger.error(f"Error running vault health audit: {e}")
             return jsonify({"error": str(e)}), 500
 
 
@@ -1048,20 +1357,39 @@ def _register_vault_crud_routes(app, store, vault_manager, require_auth):
 
 def _register_vault_secrets_routes(app, store, vault_manager, require_auth):
     """Register vault secrets endpoints."""
-    _register_list_vault_secrets_route(app, vault_manager, require_auth)
+    app.config["SINDUK_VAULT_MANAGER"] = vault_manager
+    _register_list_vault_secrets_route(app, store, vault_manager, require_auth)
     _register_create_vault_secret_route(app, store, vault_manager, require_auth)
     _register_reveal_vault_secret_route(app, store, vault_manager, require_auth)
     _register_update_vault_secret_route(app, store, vault_manager, require_auth)
     _register_delete_vault_secret_route(app, store, vault_manager, require_auth)
+    _register_vault_totp_route(app, store, vault_manager, require_auth)
+    _register_vault_history_routes(app, store, vault_manager, require_auth)
 
 
-def _register_list_vault_secrets_route(app, vault_manager, require_auth):
+def _register_list_vault_secrets_route(app, store, vault_manager, require_auth):
     @app.route("/api/vaults/<path:vault_name>/secrets", methods=["GET"])
     @require_auth
     def list_vault_secrets(vault_name):
         try:
             secrets = vault_manager.list_secrets(vault_name)
-            return jsonify({"secrets": [_serialize_vault_secret_row(s) for s in secrets]})
+            fernet = getattr(store, "fernet", None)
+            tag_filter = (request.args.get("tag") or "").strip().lower()
+            folder_filter = (request.args.get("folder") or "").strip().lower().strip("/")
+            serialized = []
+            for s in secrets:
+                meta = None
+                if fernet is not None:
+                    try:
+                        rec = vault_manager.get_secret_by_id(vault_name, s[0], fernet)
+                        if rec:
+                            meta = _safe_secret_metadata(rec.get("secret"), rec.get("type", s[2]))
+                    except Exception:
+                        meta = None
+                if not _matches_web_tag_folder(meta, tag_filter, folder_filter):
+                    continue
+                serialized.append(_serialize_vault_secret_row(s, meta=meta))
+            return jsonify({"secrets": serialized})
         except (PermissionError, ValueError) as e:
             return jsonify({"error": str(e)}), 403
         except Exception as e:
@@ -1080,8 +1408,12 @@ def _register_create_vault_secret_route(app, store, vault_manager, require_auth)
             secret_type = data.get("type", "password")
             if not label or not secret:
                 return jsonify({"error": "Label and secret are required"}), 400
-            if secret_type not in ("password", "token", "ssh"):
+            if secret_type not in _ALLOWED_SECRET_TYPES:
                 return jsonify({"error": "Invalid secret type"}), 400
+            try:
+                _validate_secret_payload_totp(secret, secret_type)
+            except ValueError as ve:
+                return jsonify({"error": str(ve)}), 400
             vault_manager.save_secret(vault_name, label, secret, secret_type, store.fernet)
             from ..sync_client import auto_push_vault
 
@@ -1106,6 +1438,7 @@ def _register_reveal_vault_secret_route(app, store, vault_manager, require_auth)
                         "secret": secret.get("secret"),
                         "type": secret.get("type"),
                         "label": secret.get("label"),
+                        "metadata": _safe_secret_metadata(secret.get("secret"), secret.get("type", "")),
                     }
                 )
             return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
@@ -1126,6 +1459,10 @@ def _register_update_vault_secret_route(app, store, vault_manager, require_auth)
             secret = data.get("secret", "").strip()
             if not secret:
                 return jsonify({"error": "Secret value is required"}), 400
+            try:
+                _validate_secret_payload_totp(secret, "")
+            except ValueError as ve:
+                return jsonify({"error": str(ve)}), 400
             vault_manager.update_secret(vault_name, secret_id, secret, store.fernet)
             from ..sync_client import auto_push_vault
 
@@ -1136,6 +1473,87 @@ def _register_update_vault_secret_route(app, store, vault_manager, require_auth)
         except Exception as e:
             logger.error(f"Error updating vault secret: {e}")
             return jsonify({"error": str(e)}), 500
+
+
+def _register_vault_totp_route(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/secrets/<secret_id>/totp", methods=["GET"])
+    @require_auth
+    def get_vault_secret_totp(vault_name, secret_id):
+        try:
+            secret = vault_manager.get_secret_by_id(vault_name, secret_id, store.fernet)
+            if not secret:
+                return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
+            meta = extract_secret_metadata(secret.get("secret", ""), secret.get("type", ""))
+            if not meta["totp"]:
+                return jsonify({"error": "No TOTP seed configured"}), 404
+            return jsonify(generate_totp(meta["totp"]))
+        except (PermissionError, ValueError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error(f"Error generating vault TOTP: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_vault_history_get_route(app, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/secrets/<secret_id>/history", methods=["GET"])
+    @require_auth
+    def get_vault_secret_history_api(vault_name, secret_id):
+        try:
+            secrets = vault_manager.list_secrets(vault_name)
+            label = next((row[1] for row in secrets if row[0] == secret_id), None)
+            if not label:
+                return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
+            revs = vault_manager.get_secret_history(vault_name, label)
+            formatted = [
+                {
+                    "version": r.get("rev"),
+                    "rev": r.get("rev"),
+                    "label": label,
+                    "actor": r.get("author") or "-",
+                    "deleted": r.get("deleted", False),
+                    "created_at": r.get("updated_at"),
+                    "created_date": (
+                        datetime.fromtimestamp(r["updated_at"]).strftime(_DT_FMT) if r.get("updated_at") else ""
+                    ),
+                }
+                for r in revs
+            ]
+            return jsonify({"revisions": formatted})
+        except (PermissionError, ValueError) as e:
+            return jsonify({"error": str(e)}), 403
+        except Exception as e:
+            logger.error(f"Error fetching vault history: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_vault_rollback_route(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/secrets/<secret_id>/rollback", methods=["POST"])
+    @require_auth
+    def rollback_vault_secret_api(vault_name, secret_id):
+        try:
+            data = request.get_json(silent=True) or {}
+            rev = data.get("version") or data.get("rev")
+            if rev is None:
+                return jsonify({"error": "Revision number is required"}), 400
+            secrets = vault_manager.list_secrets(vault_name)
+            label = next((row[1] for row in secrets if row[0] == secret_id), None)
+            if not label:
+                return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
+            res = vault_manager.rollback_secret(vault_name, label, int(rev), store.fernet)
+            from ..sync_client import auto_push_vault
+
+            auto_push_vault(vault_name, store.fernet)
+            return jsonify({"success": True, "result": res})
+        except (PermissionError, ValueError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error(f"Error rolling back vault secret: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_vault_history_routes(app, store, vault_manager, require_auth):
+    _register_vault_history_get_route(app, vault_manager, require_auth)
+    _register_vault_rollback_route(app, store, vault_manager, require_auth)
 
 
 def _register_delete_vault_secret_route(app, store, vault_manager, require_auth):

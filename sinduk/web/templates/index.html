@@ -86,6 +86,7 @@
         <span class="topbar-count" id="total-count"></span>
         <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
 
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openHealthModal()" title="Vault Health Audit"><i data-icon="shield-check"></i> Health</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openEnvModal()" title="Import .env file"><i data-icon="upload"></i> .env</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openBackupModal()"><i data-icon="archive"></i> Backup</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSyncModal()" title="Configure sync server"><i data-icon="refresh-cw"></i> Sync</button>
@@ -131,7 +132,19 @@
                 id="cnt-token">0</span></button>
             <button class="filter-item" data-click="setFilter('ssh',this)"><i data-icon="server"></i> SSH <span class="filter-count"
                 id="cnt-ssh">0</span></button>
+            <button class="filter-item" data-click="setFilter('note',this)"><i data-icon="file-text"></i> Note <span class="filter-count"
+                id="cnt-note">0</span></button>
+            <button class="filter-item" id="filter-trash-btn" data-click="setFilter('trash',this)"><i data-icon="trash-2"></i> Trash <span class="filter-count"
+                id="cnt-trash">0</span></button>
           </div>
+        </div>
+        <div id="sidebar-folders-wrap" class="hidden">
+          <div class="sidebar-section-title">Folders</div>
+          <div id="sidebar-folders-list" class="filter-list"></div>
+        </div>
+        <div id="sidebar-tags-wrap" class="hidden">
+          <div class="sidebar-section-title">Tags</div>
+          <div id="sidebar-tags-list" class="tag-filter-list"></div>
         </div>
         <div>
           <label for="search-input" class="sidebar-section-title">Search <kbd class="kbd">⌘K</kbd></label>
@@ -212,17 +225,53 @@
               <span class="type-name">SSH</span>
               <span class="type-desc">server connection</span>
             </button>
+            <button type="button" class="type-btn" data-type="note" data-click="selectType('note', this)">
+              <span class="type-icon"><i data-icon="file-text"></i></span>
+              <span class="type-name">Note</span>
+              <span class="type-desc">secure private note</span>
+            </button>
           </div>
           <!-- Hidden select kept for backward compat with saveSecret() -->
           <select id="edit-type" class="hidden" data-change="onEditTypeChange()">
             <option value="password">Password</option>
             <option value="token">Token</option>
             <option value="ssh">SSH</option>
+            <option value="note">Note</option>
           </select>
         </div>
 
         <!-- Dynamic fields rendered by JS -->
         <div id="edit-fields-container"></div>
+
+        <details class="meta-details" id="edit-metadata-details">
+          <summary>Organization, 2FA TOTP &amp; Expiration</summary>
+          <div class="meta-details-grid">
+            <div class="field">
+              <label for="edit-folder">Folder</label>
+              <input type="text" id="edit-folder" placeholder="e.g. Work/Cloud" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="edit-tags">Tags <span class="optional-tag">comma-separated</span></label>
+              <input type="text" id="edit-tags" placeholder="e.g. prod, billing" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="edit-expires">Expires on</label>
+              <input type="date" id="edit-expires" />
+            </div>
+            <div class="field" id="edit-totp-field">
+              <label for="edit-totp">2FA TOTP Seed / URI</label>
+              <input type="text" id="edit-totp" placeholder="Base32 seed or otpauth://totp/..." autocomplete="off" />
+            </div>
+          </div>
+          <div class="field" id="edit-uris-field">
+            <label for="edit-uris">Additional URIs <span class="optional-tag">comma-separated</span></label>
+            <input type="text" id="edit-uris" placeholder="https://app.example.com, https://admin.example.com" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="edit-notes">Encrypted Notes</label>
+            <textarea id="edit-notes" rows="2" placeholder="Optional private notes"></textarea>
+          </div>
+        </details>
 
         <div id="edit-error" class="alert alert-error hidden"></div>
       </div>
@@ -263,6 +312,41 @@
           <button class="btn btn-ghost btn-sm" data-click="copyFullSecret()" id="copy-full-btn" title="Copy full value"><i data-icon="file-text"></i> Full</button>
         </div>
 
+        <div id="view-totp-box" class="totp-box hidden">
+          <div class="totp-box-header">
+            <div>
+              <div class="view-row-label">2FA Authenticator Code</div>
+              <code id="view-totp-code" class="totp-code">------</code>
+            </div>
+            <div class="totp-box-actions">
+              <span id="view-totp-timer" class="totp-timer">30s</span>
+              <button type="button" class="btn btn-ghost btn-xs" data-click="copyTotpCode()"><i data-icon="copy"></i> Copy 2FA</button>
+            </div>
+          </div>
+          <div class="totp-progress-track"><div id="view-totp-bar" class="totp-progress-bar"></div></div>
+        </div>
+
+        <div class="view-row hidden" id="view-folder-row" style="margin-top:.75rem">
+          <div class="view-row-label">Folder</div>
+          <div class="view-row-value" id="view-folder-val"></div>
+        </div>
+        <div class="view-row hidden" id="view-tags-row">
+          <div class="view-row-label">Tags</div>
+          <div class="view-row-value" id="view-tags-val"></div>
+        </div>
+        <div class="view-row hidden" id="view-uris-row">
+          <div class="view-row-label">URIs</div>
+          <div class="view-row-value" id="view-uris-val"></div>
+        </div>
+        <div class="view-row hidden" id="view-expires-row">
+          <div class="view-row-label">Expires</div>
+          <div class="view-row-value" id="view-expires-val"></div>
+        </div>
+        <div class="view-row hidden" id="view-notes-row">
+          <div class="view-row-label">Notes</div>
+          <div class="view-row-value" id="view-notes-val"></div>
+        </div>
+
         <div class="view-row" id="view-created-by-row" style="margin-top:.75rem">
           <div class="view-row-label">Created by</div>
           <div class="view-row-value" id="view-created-by-val">—</div>
@@ -281,6 +365,7 @@
         <button class="btn btn-danger btn-sm" data-click="deleteSecret()"><i data-icon="trash-2"></i> Delete</button>
         <button id="view-ssh-btn" class="btn btn-ghost btn-sm" data-click="openSSHFromView()" style="display:none"><i data-icon="terminal"></i>
           Connect</button>
+        <button type="button" id="view-history-btn" class="btn btn-ghost btn-sm" data-click="openHistoryModal()"><i data-icon="scroll-text"></i> History</button>
         <button class="btn btn-ghost" data-click="closeViewModal()">Close</button>
         <button class="btn btn-primary" data-click="openEditFromView()"><i data-icon="pencil"></i> Edit</button>
       </div>
@@ -705,6 +790,44 @@
     </div>
   </div>
 
+  <!-- Vault Health Audit modal -->
+  <div id="health-backdrop" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="health-modal-title"><i data-icon="shield-check"></i> Vault Health Audit</h3>
+        <button type="button" class="modal-close" aria-label="Close" data-click="closeHealthModal()"><i data-icon="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <div id="health-report-container" class="health-report-container">
+          <div class="empty-state"><p>Running local audit…</p></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="health-hibp-btn" class="btn btn-ghost btn-sm" data-click="runHealthHibpCheck()"><i data-icon="shield-check"></i> Check Breaches (HIBP k-Anonymity)</button>
+        <button class="btn btn-ghost" data-click="closeHealthModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Revision History modal -->
+  <div id="history-backdrop" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 id="history-modal-title"><i data-icon="scroll-text"></i> Revision History</h3>
+        <button type="button" class="modal-close" aria-label="Close" data-click="closeHistoryModal()"><i data-icon="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <div id="history-log-container" class="history-list">
+          <div class="empty-state"><p>Loading revisions…</p></div>
+        </div>
+        <div id="history-msg" class="alert hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-click="closeHistoryModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Mobile menu drawer -->
   <button id="mobile-drawer-overlay" class="mobile-drawer-overlay hidden" data-click="closeMobileMenu()" aria-label="Close menu" tabindex="0"></button>
   <div id="mobile-drawer" class="mobile-drawer hidden">
@@ -713,6 +836,7 @@
       <button type="button" class="modal-close" aria-label="Close" data-click="closeMobileMenu()"><i data-icon="x"></i></button>
     </div>
     <div class="mobile-drawer-body">
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openHealthModal()"><i data-icon="shield-check"></i> Health Audit</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openEnvModal()"><i data-icon="upload"></i> Import .env</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openBackupModal()"><i data-icon="archive"></i> Backup</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSyncModal()"><i data-icon="refresh-cw"></i> Sync Server</button>

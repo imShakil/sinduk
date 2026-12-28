@@ -8,6 +8,7 @@ import secrets
 import string
 import subprocess  # nosec B404
 import sys
+from typing import Any
 import pyperclip
 from .log import get_logger
 
@@ -56,7 +57,7 @@ def _schedule_clipboard_clear(secret: str, delay_seconds: int) -> None:
     expected_hash = hashlib.sha256(secret.encode()).hexdigest()
     env = os.environ.copy()
     env["SINDUK_CLIP_HASH"] = expected_hash
-    env["SINDUK_CLIP_DELAY"] = str(int(delay_seconds))
+    env["SINDUK_CLIP_DELAY"] = str(delay_seconds)
     script = (
         "import os, time; "
         "from sinduk.helpers import clear_clipboard_if_unchanged; "
@@ -196,14 +197,220 @@ def parse_secret_payload(raw: str, secret_type: str = "password") -> dict:  # no
     return {"token": raw_str}
 
 
-def serialize_password_secret(username: str, password: str, domain: str = "") -> str:
-    """Serialize password credentials into a structured JSON string."""
-    return json.dumps(
-        {
-            "username": username.strip() if username else "",
-            "password": password,
-            "domain": domain.strip() if domain else "",
+def _normalize_str_list(values) -> list[str]:
+    """Normalize comma-separated strings or iterables into a deduplicated list."""
+    if not values:
+        return []
+    raw_items = values.split(",") if isinstance(values, str) else list(values)
+    result: list[str] = []
+    for item in raw_items:
+        cleaned = item.strip()
+        if cleaned and cleaned not in result:
+            result.append(cleaned)
+    return result
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    stripped = raw.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _coerce_payload_dict(base_payload: Any, secret_type: str, has_meta: bool) -> dict[str, Any] | None:
+    if isinstance(base_payload, dict):
+        return dict(base_payload)
+    if isinstance(base_payload, str):
+        parsed = _parse_json_object(base_payload)
+        if parsed is not None:
+            return parsed
+    if not has_meta:
+        return None
+    key_map = {"password": "password", "token": "token", "ssh": "ssh", "note": "note"}
+    return {key_map.get(secret_type, "value"): str(base_payload)}
+
+
+def _apply_optional_meta(
+    obj: dict[str, Any],
+    secret_type: str,
+    *,
+    notes: str,
+    folder: str,
+    totp: str,
+    tags: list[str],
+    uris: list[str],
+    expires_at: int | None,
+) -> None:
+    scalar_fields = {"notes": notes, "folder": folder, "totp": totp}
+    for key, val in scalar_fields.items():
+        if val:
+            obj[key] = val
+    if tags:
+        obj["tags"] = tags
+    if uris:
+        obj["uris"] = uris
+        if secret_type == "password" and not obj.get("domain"):
+            obj["domain"] = uris[0]
+    if expires_at:
+        obj["expires_at"] = expires_at
+
+
+def merge_secret_metadata(
+    base_payload,
+    item_type: str | None = None,
+    *,
+    notes: str = "",
+    tags=None,
+    folder: str = "",
+    uris=None,
+    expires_at=None,
+    totp: str = "",
+) -> str:
+    """Attach optional rich metadata fields to an encrypted secret JSON payload."""
+    secret_type = item_type or "password"
+    clean_tags = _normalize_str_list(tags)
+    clean_uris = _normalize_str_list(uris)
+    clean_notes = notes.strip() if notes else ""
+    clean_folder = folder.strip() if folder else ""
+    clean_totp = totp.strip() if totp else ""
+    clean_exp = int(expires_at) if expires_at else None
+
+    has_meta = any((clean_tags, clean_uris, clean_notes, clean_folder, clean_totp, clean_exp))
+    obj = _coerce_payload_dict(base_payload, secret_type, has_meta)
+    if obj is None:
+        return str(base_payload)
+
+    _apply_optional_meta(
+        obj,
+        secret_type,
+        notes=clean_notes,
+        folder=clean_folder,
+        totp=clean_totp,
+        tags=clean_tags,
+        uris=clean_uris,
+        expires_at=clean_exp,
+    )
+    return json.dumps(obj)
+
+
+_PRIMARY_FIELD_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "password": ("password", "pass"),
+    "token": ("token", "token_secret", "secret"),
+    "ssh": ("password",),
+}
+
+
+def _extract_primary_value(obj: dict[str, Any], secret_type: str) -> str:
+    if secret_type == "note":
+        return ""
+    candidates = _PRIMARY_FIELD_CANDIDATES.get(secret_type, ("password", "token", "secret"))
+    for key in candidates:
+        if obj.get(key):
+            return str(obj[key])
+    return ""
+
+
+def _parse_optional_int(raw_val: Any) -> int | None:
+    if not raw_val:
+        return None
+    try:
+        return int(raw_val)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_secret_metadata(raw: str, item_type: str | None = None) -> dict[str, Any]:
+    """Extract primary value and safe non-secret/rich metadata from a decrypted payload."""
+    secret_type = item_type or ""
+    text = raw or ""
+    obj = _parse_json_object(text)
+
+    if obj is None:
+        primary = "" if secret_type == "note" else text
+        note_fallback = text if secret_type == "note" else ""
+        return {
+            "primary": primary,
+            "note": note_fallback,
+            "notes": note_fallback,
+            "folder": "",
+            "tags": [],
+            "uris": [],
+            "expires_at": None,
+            "totp": "",
+            "has_totp": False,
+            "needs_rotation": False,
+            "raw_dict": None,
         }
+
+    uris = _normalize_str_list(obj.get("uris"))
+    domain = str(obj.get("domain") or obj.get("url") or "").strip()
+    if domain and domain not in uris:
+        uris.insert(0, domain)
+
+    totp = str(obj.get("totp") or "").strip()
+    return {
+        "primary": _extract_primary_value(obj, secret_type),
+        "note": str(obj.get("note") or obj.get("notes") or ""),
+        "notes": str(obj.get("notes") or ""),
+        "folder": str(obj.get("folder") or ""),
+        "tags": _normalize_str_list(obj.get("tags")),
+        "uris": uris,
+        "expires_at": _parse_optional_int(obj.get("expires_at")),
+        "totp": totp,
+        "has_totp": bool(totp),
+        "needs_rotation": bool(obj.get("needs_rotation")),
+        "raw_dict": obj,
+    }
+
+
+def serialize_note_secret(
+    note: str,
+    *,
+    tags=None,
+    folder: str = "",
+    expires_at=None,
+) -> str:
+    """Serialize a secure note with optional folder, tags, and expiration."""
+    return merge_secret_metadata(
+        note.strip(),
+        "note",
+        tags=tags,
+        folder=folder,
+        expires_at=expires_at,
+    )
+
+
+def serialize_password_secret(
+    username: str,
+    password: str,
+    domain: str = "",
+    *,
+    notes: str = "",
+    tags=None,
+    folder: str = "",
+    uris=None,
+    expires_at=None,
+    totp: str = "",
+) -> str:
+    """Serialize password credentials into a structured JSON string."""
+    payload = {
+        "username": username.strip() if username else "",
+        "password": password,
+        "domain": domain.strip() if domain else "",
+    }
+    return merge_secret_metadata(
+        payload,
+        "password",
+        notes=notes,
+        tags=tags,
+        folder=folder,
+        uris=uris,
+        expires_at=expires_at,
+        totp=totp,
     )
 
 

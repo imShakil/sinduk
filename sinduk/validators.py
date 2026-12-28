@@ -71,9 +71,9 @@ _USERNAME_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_.@-]+$")
 _HOSTNAME_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
 
 #: Recognised secret types.
-SecretType = Literal["password", "token", "ssh"]
+SecretType = Literal["password", "token", "ssh", "note"]
 
-_VALID_SECRET_TYPES: frozenset[str] = frozenset({"password", "token", "ssh"})
+_VALID_SECRET_TYPES: frozenset[str] = frozenset({"password", "token", "ssh", "note"})
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +186,7 @@ def validate_secret(raw: str, secret_type: SecretType = "password") -> str:  # n
     if secret_type == "token":
         return _validate_token_secret(raw)
 
-    # SSH secrets are validated via validate_ssh_parts; pass through stripped.
+    # SSH secrets and secure notes pass through stripped.
     return raw.strip()
 
 

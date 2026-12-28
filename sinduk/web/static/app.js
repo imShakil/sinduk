@@ -13,11 +13,16 @@ const S = {
   myVaultRole: null,
   myIdentity: null,
   filter: 'all',
+  folderFilter: '',
+  tagFilter: '',
   query: '',
   currentId: null,
   currentSecret: null,
   editingId: null,
   members: [],
+  trashItems: [],
+  totpTimer: null,
+  currentTotpCode: '',
   sshConnectionId: null,
   socket: null,
   backupFile: null,
@@ -60,6 +65,8 @@ function bindBackdrops() {
     'backup-backdrop': closeBackupModal,
     'sync-backdrop': closeSyncModal,
     'identity-backdrop': closeIdentityModal,
+    'health-backdrop': closeHealthModal,
+    'history-backdrop': closeHistoryModal,
   };
   for (const [id, close] of Object.entries(closers)) {
     const backdrop = document.getElementById(id);
@@ -459,6 +466,14 @@ function renderVaultSelect() {
 
 async function onVaultChange(vaultName) {
   S.currentVault = vaultName;
+  S.folderFilter = '';
+  S.tagFilter = '';
+  if (vaultName && S.filter === 'trash') {
+    S.filter = 'all';
+    document.querySelectorAll('.filter-item').forEach(b => b.classList.remove('active'));
+    document.querySelector('.filter-item[data-click*="setFilter(\'all\'"]')?.classList.add('active');
+  }
+  document.getElementById('filter-trash-btn')?.classList.toggle('hidden', Boolean(vaultName));
   S.view = 'secrets';
   renderVaultSelect();
   updateExplorerVisibility();
@@ -479,6 +494,75 @@ async function refreshInboxBadge() {
   }
 }
 
+async function refreshTrashCount() {
+  const el = document.getElementById('cnt-trash');
+  if (S.currentVault) {
+    S.trashItems = [];
+    if (el) el.textContent = '0';
+    return;
+  }
+  const res = await api('GET', '/api/trash');
+  S.trashItems = res?.items || [];
+  if (el) el.textContent = String(S.trashItems.length);
+}
+
+function renderFolderTagFilters() {
+  const fWrap = document.getElementById('sidebar-folders-wrap');
+  const fList = document.getElementById('sidebar-folders-list');
+  const tWrap = document.getElementById('sidebar-tags-wrap');
+  const tList = document.getElementById('sidebar-tags-list');
+  if (!fWrap || !fList || !tWrap || !tList) return;
+
+  if (S.filter === 'trash') {
+    fWrap.classList.add('hidden');
+    tWrap.classList.add('hidden');
+    return;
+  }
+
+  const folderCounts = new Map();
+  const tagCounts = new Map();
+  for (const s of S.secrets) {
+    if (s.folder) folderCounts.set(s.folder, (folderCounts.get(s.folder) || 0) + 1);
+    for (const tag of (s.tags || [])) {
+      tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+    }
+  }
+
+  if (folderCounts.size === 0) {
+    fWrap.classList.add('hidden');
+    fList.replaceChildren();
+  } else {
+    fWrap.classList.remove('hidden');
+    fList.innerHTML = Array.from(folderCounts.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([folder, count]) => `<button type="button" class="filter-item ${S.folderFilter === folder ? 'active' : ''}" data-click="toggleFolderFilter($id)" data-id="${esc(folder)}">${icon('folder')} ${esc(folder)} <span class="filter-count">${count}</span></button>`)
+      .join('');
+  }
+
+  if (tagCounts.size === 0) {
+    tWrap.classList.add('hidden');
+    tList.replaceChildren();
+  } else {
+    tWrap.classList.remove('hidden');
+    tList.innerHTML = Array.from(tagCounts.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([tag, count]) => `<button type="button" class="tag-chip ${S.tagFilter === tag ? 'active' : ''}" data-click="toggleTagFilter($id)" data-id="${esc(tag)}">#${esc(tag)} (${count})</button>`)
+      .join('');
+  }
+}
+
+function toggleFolderFilter(folder) {
+  S.folderFilter = S.folderFilter === folder ? '' : folder;
+  renderFolderTagFilters();
+  renderGrid();
+}
+
+function toggleTagFilter(tag) {
+  S.tagFilter = S.tagFilter === tag ? '' : tag;
+  renderFolderTagFilters();
+  renderGrid();
+}
+
 // ------------------------------------------------------------------
 // Secrets
 // ------------------------------------------------------------------
@@ -486,20 +570,75 @@ async function loadSecrets() {
   const endpoint = S.currentVault ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets` : '/api/secrets';
   const res = await api('GET', endpoint);
   S.secrets = res?.secrets || [];
+  await refreshTrashCount();
+  renderFolderTagFilters();
   renderGrid();
   populateSSHDropdowns();
 }
 
-const TYPE_ICONS = new Map([['password', 'key-round'], ['token', 'key'], ['ssh', 'server']]);
-
 function typeIconFor(type) {
-  return icon(TYPE_ICONS.get(type) || 'lock');
+  switch (type) {
+    case 'password':
+      return icon('key-round');
+    case 'token':
+      return icon('key');
+    case 'ssh':
+      return icon('server');
+    case 'note':
+      return icon('file-text');
+    default:
+      return icon('lock');
+  }
+}
+
+function renderTrashView(grid) {
+  const items = S.trashItems.filter(s => !S.query || s.label.toLowerCase().includes(S.query));
+  if (!items.length) {
+    grid.innerHTML = `<div class="empty-state"><div class="es-icon">${icon('trash-2')}</div><h3>Trash is empty</h3><p>Deleted secrets from your Personal Store appear here until restored or purged.</p></div>`;
+    return;
+  }
+  grid.innerHTML = `
+    <div class="trash-banner">
+      <div><strong>Personal Store Trash</strong> <span class="muted">(${items.length} item${items.length === 1 ? '' : 's'})</span></div>
+      <button type="button" class="btn btn-danger btn-sm" data-click="purgeAllTrash()">${icon('trash-2')} Empty Trash</button>
+    </div>
+    <div class="secrets-table-wrap">
+      <table class="secrets-table">
+        <caption>Trashed secrets</caption>
+        <thead>
+          <tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Deleted</th><th scope="col">Actions</th></tr>
+        </thead>
+        <tbody>
+          ${items.map(item => `
+            <tr class="secrets-table-row">
+              <td class="secrets-table-name">${esc(item.label)}</td>
+              <td><span class="badge badge-${esc(item.type)}">${typeIconFor(item.type)} ${esc(item.type)}</span></td>
+              <td class="secrets-table-date">${esc(item.deleted_date || '—')}</td>
+              <td class="secrets-table-actions">
+                <button type="button" class="btn btn-ghost btn-xs" data-click="restoreTrashItem($id)" data-id="${esc(item.id)}">${icon('refresh-cw')} Restore</button>
+                <button type="button" class="btn btn-danger btn-xs" data-click="purgeTrashItem($id)" data-id="${esc(item.id)}">${icon('trash-2')} Purge</button>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderCardMetaPills(s) {
+  const pills = [];
+  if (s.folder) pills.push(`<span class="badge-meta">${icon('folder')} ${esc(s.folder)}</span>`);
+  if (s.has_totp) pills.push('<span class="badge-totp">2FA</span>');
+  for (const tag of (s.tags || []).slice(0, 3)) {
+    pills.push(`<span class="badge-meta">#${esc(tag)}</span>`);
+  }
+  return pills.length ? `<div class="meta-pill-row">${pills.join('')}</div>` : '';
 }
 
 function renderGrid() {
   const grid = document.getElementById('secrets-grid');
 
-  const counts = { all: S.secrets.length, password: 0, token: 0, ssh: 0 };
+  const counts = { all: S.secrets.length, password: 0, token: 0, ssh: 0, note: 0 };
   S.secrets.forEach(s => { if (counts[s.type] !== undefined) counts[s.type]++; });
   Object.entries(counts).forEach(([k, v]) => {
     const el = document.getElementById('cnt-' + k);
@@ -507,10 +646,17 @@ function renderGrid() {
   });
   document.getElementById('total-count').textContent = `${counts.all} secret${counts.all === 1 ? '' : 's'}`;
 
+  if (S.filter === 'trash' && !S.currentVault) {
+    renderTrashView(grid);
+    return;
+  }
+
   const visible = S.secrets.filter(s => {
     const matchFilter = S.filter === 'all' || s.type === S.filter;
+    const matchFolder = !S.folderFilter || s.folder === S.folderFilter;
+    const matchTag = !S.tagFilter || (s.tags || []).includes(S.tagFilter);
     const matchQuery = !S.query || s.label.toLowerCase().includes(S.query);
-    return matchFilter && matchQuery;
+    return matchFilter && matchFolder && matchTag && matchQuery;
   });
 
   if (!visible.length) {
@@ -564,6 +710,7 @@ function renderGrid() {
         <div class="secret-card-label">${esc(s.label)}</div>
         <span class="badge badge-${esc(s.type)}">${typeIcon} ${esc(s.type)}</span>
       </div>
+      ${renderCardMetaPills(s)}
       <div class="secret-card-meta">Updated ${esc(s.update_date)}</div>
       <div class="secret-card-actions" data-click="">
         <button class="card-action-btn" title="Quick copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">${icon('copy')}</button>
@@ -593,10 +740,42 @@ function confirmDeleteSecret(label) {
     title: `Delete “${label}”?`,
     message: S.currentVault
       ? 'It is removed for everyone in this vault at their next sync.'
-      : 'This cannot be undone.',
+      : 'Moves to Personal Store Trash (you can restore or permanently purge it later).',
     confirmLabel: 'Delete',
     danger: true,
   });
+}
+
+async function restoreTrashItem(id) {
+  const res = await api('POST', `/api/trash/${encodeURIComponent(id)}/restore`);
+  if (res?.success) { showToast('Secret restored'); await loadSecrets(); }
+  else await UI.notify('Restore failed', res?.error || 'Could not restore secret.');
+}
+
+async function purgeTrashItem(id) {
+  const confirmed = await UI.confirm({
+    title: 'Permanently purge secret?',
+    message: 'This permanently destroys the secret and its revision history.',
+    confirmLabel: 'Purge Forever',
+    danger: true,
+  });
+  if (!confirmed) return;
+  const res = await api('DELETE', `/api/trash/${encodeURIComponent(id)}`);
+  if (res?.success) { showToast('Secret permanently purged'); await loadSecrets(); }
+  else await UI.notify('Purge failed', res?.error || 'Could not purge secret.');
+}
+
+async function purgeAllTrash() {
+  const confirmed = await UI.confirm({
+    title: 'Empty Personal Store Trash?',
+    message: 'Every trashed secret and its revision history will be permanently deleted.',
+    confirmLabel: 'Empty Trash',
+    danger: true,
+  });
+  if (!confirmed) return;
+  const res = await api('DELETE', '/api/trash');
+  if (res?.success) { showToast('Trash emptied'); await loadSecrets(); }
+  else await UI.notify('Purge failed', res?.error || 'Could not empty Trash.');
 }
 
 async function quickDelete(id) {
@@ -634,6 +813,8 @@ async function quickCopy(id) {
   } else if (type === 'password') {
     const { pass } = parsePasswordSecret(text);
     text = pass || text;
+  } else if (type === 'note') {
+    text = parseNoteSecret(text).note || text;
   } else {
     const { token } = parseTokenSecret(text);
     text = token || text;
@@ -687,6 +868,60 @@ function handleGeneratePassword() {
   }
 }
 
+async function handleGeneratePassphrase() {
+  const res = await api('GET', '/api/tools/generate-password?mode=passphrase&words=5');
+  const phrase = res?.password;
+  if (!phrase) return showToast('Could not generate passphrase', 'error');
+  const input = document.getElementById('edit-password');
+  if (input) {
+    input.value = phrase;
+    input.type = 'text';
+    const toggleBtn = input.parentElement?.querySelector('.pw-toggle');
+    if (toggleBtn) toggleBtn.innerHTML = icon('eye-off');
+    updateStrength(phrase);
+    showToast('Passphrase generated!');
+  }
+}
+
+function resetEditMetadataForm() {
+  for (const id of ['edit-folder', 'edit-tags', 'edit-expires', 'edit-totp', 'edit-uris', 'edit-notes']) {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  }
+  const details = document.getElementById('edit-metadata-details');
+  if (details) details.open = false;
+}
+
+function populateEditMetadataForm(existingValue) {
+  resetEditMetadataForm();
+  if (!existingValue || typeof existingValue !== 'string') return;
+  const trimmed = existingValue.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return;
+  try {
+    const obj = JSON.parse(trimmed);
+    if (!obj || typeof obj !== 'object') return;
+    const setVal = (id, v) => {
+      const el = document.getElementById(id);
+      if (el && v) el.value = v;
+    };
+    setVal('edit-folder', obj.folder || '');
+    setVal('edit-tags', Array.isArray(obj.tags) ? obj.tags.join(', ') : '');
+    setVal('edit-totp', obj.totp || '');
+    setVal('edit-notes', obj.notes || '');
+    setVal('edit-uris', Array.isArray(obj.uris) ? obj.uris.join(', ') : '');
+    if (obj.expires_at) {
+      const dt = new Date(Number(obj.expires_at) * 1000);
+      if (!Number.isNaN(dt.getTime())) {
+        setVal('edit-expires', dt.toISOString().slice(0, 10));
+      }
+    }
+    if (obj.folder || obj.tags?.length || obj.totp || obj.notes || obj.uris?.length || obj.expires_at) {
+      const details = document.getElementById('edit-metadata-details');
+      if (details) details.open = true;
+    }
+  } catch { }
+}
+
 // ------------------------------------------------------------------
 // Add / Edit modal — TYPE-AWARE FORM
 // ------------------------------------------------------------------
@@ -701,6 +936,7 @@ function openAddModal() {
     btn.disabled = false;
     btn.classList.toggle('active', btn.dataset.type === 'password');
   });
+  resetEditMetadataForm();
   clearStrengthMeter();
   hide('edit-error');
   renderSecretTypeForm('password');
@@ -727,6 +963,7 @@ async function openEditFromView() {
   hide('edit-error');
   document.querySelectorAll('.type-btn').forEach(btn => { btn.disabled = true; });
   renderSecretTypeForm(s.type, stored);
+  populateEditMetadataForm(stored);
   show('edit-backdrop');
 }
 
@@ -877,7 +1114,10 @@ function renderPasswordTypeForm(container, existingValue) {
       <div class="field">
         <div class="field-label-row">
           <label for="edit-password">Password <span class="required-tag">*</span></label>
-          <button type="button" class="btn btn-ghost btn-xs btn-gen-pw" data-click="handleGeneratePassword()" title="Generate strong random password">${icon('wand-sparkles')} Generate Strong</button>
+          <div style="display:flex;gap:.35rem">
+            <button type="button" class="btn btn-ghost btn-xs btn-gen-pw" data-click="handleGeneratePassword()" title="Generate strong random password">${icon('wand-sparkles')} Generate Strong</button>
+            <button type="button" class="btn btn-ghost btn-xs btn-gen-pw" data-click="handleGeneratePassphrase()" title="Generate Diceware passphrase">${icon('wand-sparkles')} Passphrase</button>
+          </div>
         </div>
         <div class="pw-input-wrap">
           <input type="password" id="edit-password" placeholder="password" value="${esc(pass)}"
@@ -959,10 +1199,38 @@ function renderSSHTypeForm(container, existingValue) {
   bindSSHPreviewListeners();
 }
 
+function parseNoteSecret(existingValue) {
+  if (!existingValue) return { note: '' };
+  if (typeof existingValue === 'string' && existingValue.trim().startsWith('{') && existingValue.trim().endsWith('}')) {
+    try {
+      const obj = JSON.parse(existingValue);
+      if (obj && typeof obj === 'object') {
+        return { note: String(obj.note || obj.notes || existingValue) };
+      }
+    } catch { }
+  }
+  return { note: String(existingValue) };
+}
+
+function renderNoteTypeForm(container, existingValue) {
+  const { note } = parseNoteSecret(existingValue);
+  container.innerHTML = `
+      <div class="field">
+        <label for="edit-note-text">Secure Note <span class="required-tag">*</span></label>
+        <textarea id="edit-note-text" rows="5" placeholder="Write recovery codes, license keys, or private notes…">${esc(note)}</textarea>
+      </div>
+    `;
+}
+
 // Render the right input fields based on secret type
 function renderSecretTypeForm(type, existingValue = '') {
   const container = document.getElementById('edit-fields-container');
   if (!container) return;
+
+  const totpField = document.getElementById('edit-totp-field');
+  const urisField = document.getElementById('edit-uris-field');
+  if (totpField) totpField.classList.toggle('hidden', type === 'note' || type === 'ssh');
+  if (urisField) urisField.classList.toggle('hidden', type === 'note');
 
   switch (type) {
     case 'password':
@@ -973,6 +1241,9 @@ function renderSecretTypeForm(type, existingValue = '') {
       return;
     case 'ssh':
       renderSSHTypeForm(container, existingValue);
+      return;
+    case 'note':
+      renderNoteTypeForm(container, existingValue);
       return;
     default:
       container.innerHTML = '';
@@ -1055,33 +1326,79 @@ function clearStrengthMeter() {
   if (label) label.textContent = '';
 }
 
+function readEditRichMetadata() {
+  const folder = document.getElementById('edit-folder')?.value.trim() || '';
+  const tagsRaw = document.getElementById('edit-tags')?.value || '';
+  const tags = tagsRaw.split(',').map(x => x.trim()).filter(Boolean);
+  const urisRaw = document.getElementById('edit-uris')?.value || '';
+  const uris = urisRaw.split(',').map(x => x.trim()).filter(Boolean);
+  const totp = document.getElementById('edit-totp')?.value.trim() || '';
+  const notes = document.getElementById('edit-notes')?.value.trim() || '';
+  const expStr = document.getElementById('edit-expires')?.value || '';
+  let expires_at = null;
+  if (expStr) {
+    const dt = new Date(`${expStr}T23:59:59Z`);
+    if (!Number.isNaN(dt.getTime())) expires_at = Math.floor(dt.getTime() / 1000);
+  }
+  const hasMeta = Boolean(folder || tags.length || uris.length || totp || notes || expires_at);
+  return { hasMeta, folder, tags, uris, totp, notes, expires_at };
+}
+
+function attachMetaToObj(obj, rich) {
+  if (rich.folder) obj.folder = rich.folder;
+  if (rich.tags.length) obj.tags = rich.tags;
+  if (rich.uris.length) obj.uris = rich.uris;
+  if (rich.totp) obj.totp = rich.totp;
+  if (rich.notes) obj.notes = rich.notes;
+  if (rich.expires_at) obj.expires_at = rich.expires_at;
+  return JSON.stringify(obj);
+}
+
+function collectPasswordValue(rich) {
+  const user = document.getElementById('edit-username')?.value.trim() || '';
+  const pass = document.getElementById('edit-password')?.value || '';
+  const domain = document.getElementById('edit-domain')?.value.trim() || '';
+  if (!pass) return null;
+  return attachMetaToObj({ username: user, password: pass, domain }, rich);
+}
+
+function collectTokenValue(rich) {
+  const tokenId = document.getElementById('edit-token-id')?.value.trim() || '';
+  const token = document.getElementById('edit-token')?.value || '';
+  if (!token.trim()) return null;
+  if (tokenId || rich.hasMeta) {
+    return attachMetaToObj({ token_id: tokenId, token: token.trim(), token_secret: token.trim() }, rich);
+  }
+  return token.trim();
+}
+
+function collectSSHValue(rich) {
+  const user = document.getElementById('ssh-edit-user')?.value.trim() || '';
+  const host = document.getElementById('ssh-edit-host')?.value.trim() || '';
+  const port = Number.parseInt(document.getElementById('ssh-edit-port')?.value || '22', 10) || 22;
+  const key = document.getElementById('ssh-edit-key')?.value.trim() || '';
+  const opts = document.getElementById('ssh-edit-opts')?.value.trim() || '';
+  const password = document.getElementById('ssh-edit-password')?.value || '';
+  if (!user || !host) return null;
+  return attachMetaToObj({ user, host, port, key_path: key, opts, password }, rich);
+}
+
+function collectNoteValue(rich) {
+  const noteText = document.getElementById('edit-note-text')?.value.trim() || '';
+  if (!noteText) return null;
+  return rich.hasMeta ? attachMetaToObj({ note: noteText }, rich) : noteText;
+}
+
 // Collect secret value from the type-specific form
 function collectSecretValue(type) {
-  if (type === 'password') {
-    const user = document.getElementById('edit-username')?.value.trim() || '';
-    const pass = document.getElementById('edit-password')?.value || '';
-    const domain = document.getElementById('edit-domain')?.value.trim() || '';
-    if (!pass) return null;
-    return JSON.stringify({ username: user, password: pass, domain });
-  } else if (type === 'token') {
-    const tokenId = document.getElementById('edit-token-id')?.value.trim() || '';
-    const token = document.getElementById('edit-token')?.value || '';
-    if (!token.trim()) return null;
-    if (tokenId) {
-      return JSON.stringify({ token_id: tokenId, token: token.trim(), token_secret: token.trim() });
-    }
-    return token.trim();
-  } else if (type === 'ssh') {
-    const user = document.getElementById('ssh-edit-user')?.value.trim() || '';
-    const host = document.getElementById('ssh-edit-host')?.value.trim() || '';
-    const port = Number.parseInt(document.getElementById('ssh-edit-port')?.value || '22', 10) || 22;
-    const key = document.getElementById('ssh-edit-key')?.value.trim() || '';
-    const opts = document.getElementById('ssh-edit-opts')?.value.trim() || '';
-    const password = document.getElementById('ssh-edit-password')?.value || '';
-    if (!user || !host) return null;
-    return JSON.stringify({ user, host, port, key_path: key, opts, password });
-  }
-  return null;
+  const rich = readEditRichMetadata();
+  const collectors = {
+    password: collectPasswordValue,
+    token: collectTokenValue,
+    ssh: collectSSHValue,
+    note: collectNoteValue,
+  };
+  return collectors[type] ? collectors[type](rich) : null;
 }
 
 async function saveSecret() {
@@ -1091,7 +1408,12 @@ async function saveSecret() {
 
   if (!label) return showMsg('edit-error', 'error', 'Label is required.');
   if (!secret) {
-    const fieldHints = { password: 'a password value', token: 'token value', ssh: 'username and hostname' };
+    const fieldHints = {
+      password: 'a password value',
+      token: 'token value',
+      ssh: 'username and hostname',
+      note: 'note contents',
+    };
     return showMsg('edit-error', 'error', `Please fill in ${fieldHints[type] || 'all required fields'}.`);
   }
   hide('edit-error');
@@ -1113,6 +1435,83 @@ async function saveSecret() {
   else showMsg('edit-error', 'error', res?.error || 'Save failed.');
 }
 
+function populateViewMetadataRows(meta) {
+  const toggleRow = (rowId, valId, value) => {
+    const row = document.getElementById(rowId);
+    const valEl = document.getElementById(valId);
+    if (!row || !valEl) return;
+    if (value) {
+      valEl.textContent = value;
+      row.classList.remove('hidden');
+    } else {
+      row.classList.add('hidden');
+    }
+  };
+  toggleRow('view-folder-row', 'view-folder-val', meta?.folder || '');
+  toggleRow('view-tags-row', 'view-tags-val', (meta?.tags || []).map(t => `#${t}`).join('  '));
+  toggleRow('view-uris-row', 'view-uris-val', (meta?.uris || []).join(', '));
+  toggleRow('view-notes-row', 'view-notes-val', meta?.notes || '');
+  const expText = meta?.expires_at ? new Date(meta.expires_at * 1000).toLocaleDateString() : '';
+  toggleRow('view-expires-row', 'view-expires-val', expText);
+}
+
+function stopLiveTotp() {
+  if (S.totpTimer) {
+    clearInterval(S.totpTimer);
+    S.totpTimer = null;
+  }
+  S.currentTotpCode = '';
+  hide('view-totp-box');
+}
+
+async function refreshLiveTotp() {
+  if (!S.currentId) return;
+  const endpoint = S.currentVault
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(S.currentId)}/totp`
+    : `/api/secrets/${encodeURIComponent(S.currentId)}/totp`;
+  const res = await api('GET', endpoint);
+  if (!res?.code) {
+    stopLiveTotp();
+    return;
+  }
+  S.currentTotpCode = res.code;
+  let remaining = Number(res.remaining) || 30;
+  const period = Number(res.period) || 30;
+  const codeEl = document.getElementById('view-totp-code');
+  const timerEl = document.getElementById('view-totp-timer');
+  const barEl = document.getElementById('view-totp-bar');
+  const updateDisplay = () => {
+    if (codeEl) codeEl.textContent = res.code;
+    if (timerEl) timerEl.textContent = `${remaining}s`;
+    if (barEl) barEl.style.width = `${Math.max(0, Math.min(100, (remaining / period) * 100))}%`;
+  };
+  updateDisplay();
+  show('view-totp-box');
+
+  if (S.totpTimer) clearInterval(S.totpTimer);
+  S.totpTimer = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      clearInterval(S.totpTimer);
+      S.totpTimer = null;
+      void refreshLiveTotp();
+      return;
+    }
+    updateDisplay();
+  }, 1000);
+}
+
+async function copyTotpCode() {
+  if (!S.currentTotpCode) return;
+  try {
+    await navigator.clipboard.writeText(S.currentTotpCode);
+    showMsg('view-msg', 'success', 'TOTP code copied!');
+    setTimeout(() => hide('view-msg'), 2500);
+  } catch {
+    showMsg('view-msg', 'error', 'Clipboard access denied.');
+  }
+}
+
 // ------------------------------------------------------------------
 // View modal
 // ------------------------------------------------------------------
@@ -1121,12 +1520,14 @@ async function openViewModal(id) {
   if (!s) return;
   S.currentId = id;
   S.currentSecret = null;
+  stopLiveTotp();
 
   document.getElementById('view-title-text').textContent = s.label;
   document.getElementById('view-label-val').textContent = s.label;
   document.getElementById('view-type-val').innerHTML = `<span class="badge badge-${esc(s.type)}">${esc(s.type)}</span>`;
   document.getElementById('view-created-val').textContent = new Date(s.creation_time * 1000).toLocaleString();
   document.getElementById('view-updated-val').textContent = new Date(s.update_time * 1000).toLocaleString();
+  populateViewMetadataRows(s);
 
   // Created by row
   const createdByRow = document.getElementById('view-created-by-row');
@@ -1151,6 +1552,9 @@ async function openViewModal(id) {
   setRevealMasked();
   hide('view-msg');
   show('view-backdrop');
+  if (s.has_totp) {
+    await refreshLiveTotp();
+  }
 }
 
 function setRevealMasked() {
@@ -1198,24 +1602,35 @@ function formatTokenDisplay(text, buttons = {}) {
   `;
 }
 
+function hideOptionalRevealButtons(buttons) {
+  for (const btn of buttons) {
+    if (btn) btn.style.display = 'none';
+  }
+}
+
 function setRevealVisible(text, type) {
   const el = document.getElementById('reveal-text');
   const domainBtn = document.getElementById('copy-domain-btn');
   const userBtn = document.getElementById('copy-username-btn');
   const tokenIdBtn = document.getElementById('copy-token-id-btn');
 
+  hideOptionalRevealButtons([domainBtn, userBtn, tokenIdBtn]);
   if (type === 'ssh') {
     el.innerHTML = formatSSHDisplay(text);
-    if (userBtn) userBtn.style.display = 'none';
-    if (domainBtn) domainBtn.style.display = 'none';
-    if (tokenIdBtn) tokenIdBtn.style.display = 'none';
   } else if (type === 'password') {
     el.innerHTML = formatPasswordDisplay(text, { domainBtn, userBtn });
-    if (tokenIdBtn) tokenIdBtn.style.display = 'none';
+  } else if (type === 'note') {
+    const { note } = parseNoteSecret(text);
+    el.innerHTML = `<pre class="reveal-note-pre">${esc(note)}</pre>`;
   } else {
     el.innerHTML = formatTokenDisplay(text, { tokenIdBtn });
-    if (userBtn) userBtn.style.display = 'none';
-    if (domainBtn) domainBtn.style.display = 'none';
+  }
+
+  if (S.currentSecret?.metadata) {
+    populateViewMetadataRows(S.currentSecret.metadata);
+    if (S.currentSecret.metadata.has_totp && !S.totpTimer) {
+      void refreshLiveTotp();
+    }
   }
 
   el.classList.remove('masked');
@@ -1280,6 +1695,8 @@ async function copySecret() {
   } else if (s?.type === 'password') {
     const { pass } = parsePasswordSecret(text);
     copyText = pass || text;
+  } else if (s?.type === 'note') {
+    copyText = parseNoteSecret(text).note || text;
   } else {
     const { token } = parseTokenSecret(text);
     copyText = token || text;
@@ -1355,7 +1772,190 @@ async function copyTokenId() {
 function closeViewModal() {
   hide('view-backdrop');
   setRevealMasked();
+  stopLiveTotp();
   S.currentSecret = null;
+}
+
+// ------------------------------------------------------------------
+// Vault Health Audit & History Modals (Phase 8)
+// ------------------------------------------------------------------
+function closeHealthModal() { hide('health-backdrop'); }
+
+async function loadHealthReport(checkHibp) {
+  const container = document.getElementById('health-report-container');
+  const title = document.getElementById('health-modal-title');
+  if (title) {
+    title.innerHTML = `${icon('shield-check')} Vault Health — ${esc(S.currentVault || 'Personal Store')}`;
+  }
+  if (container) {
+    container.innerHTML = `<div class="empty-state"><p>${checkHibp ? 'Checking breached prefixes via HIBP k-anonymity…' : 'Auditing vault secrets…'}</p></div>`;
+  }
+  const params = new URLSearchParams();
+  if (S.currentVault) params.set('vault', S.currentVault);
+  if (checkHibp) params.set('hibp', '1');
+  const qs = params.toString();
+  const querySuffix = qs ? `?${qs}` : '';
+  const res = await api('GET', `/api/tools/health${querySuffix}`);
+  if (!res || res.error) {
+    if (container) container.innerHTML = `<div class="alert alert-error">${esc(res?.error || 'Health check failed.')}</div>`;
+    return;
+  }
+  renderHealthReport(res);
+}
+
+async function openHealthModal() {
+  show('health-backdrop');
+  await loadHealthReport(false);
+}
+
+async function runHealthHibpCheck() {
+  await loadHealthReport(true);
+}
+
+function renderHealthSection(title, items, renderRight) {
+  if (!items?.length) return '';
+  return `
+    <div class="health-section">
+      <h4>${esc(title)} (${items.length})</h4>
+      ${items.map(item => `
+        <div class="health-item-row">
+          <div>
+            <strong>${esc(item.label)}</strong>
+            <span class="badge badge-${esc(item.secret_type || 'password')}">${esc(item.secret_type || 'password')}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:.5rem">
+            <span class="muted">${renderRight(item)}</span>
+            ${item.id ? `<button type="button" class="btn btn-ghost btn-xs" data-click="jumpFromHealthToSecret($id)" data-id="${esc(item.id)}">Open</button>` : ''}
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function renderHealthReusedSection(reused) {
+  if (!reused?.length) return '';
+  const rows = reused.map(grp => {
+    const names = (grp.items || []).map(x => esc(x.label)).join(', ');
+    return `<div class="health-item-row"><span>${names}</span><span class="muted">Used ${grp.count} times</span></div>`;
+  }).join('');
+  return `<div class="health-section"><h4>Reused Passwords (${reused.length} group(s))</h4>${rows}</div>`;
+}
+
+function renderHealthHibpSummary(report) {
+  if (!report.hibp_checked) return '';
+  let html = '';
+  if (report.pwned?.length) {
+    html += renderHealthSection('Breached in HIBP', report.pwned, i => `Seen ${i.count} times in breaches`);
+  } else if (!report.hibp_errors?.length) {
+    html += '<div class="alert alert-success">HIBP k-anonymity check clean: 0 breached secrets found.</div>';
+  }
+  if (report.hibp_errors?.length) {
+    html += `<div class="alert alert-error">HIBP warnings: ${esc(report.hibp_errors.join('; '))}</div>`;
+  }
+  return html;
+}
+
+function hasAnyHealthFindings(report) {
+  return Boolean(
+    report.weak?.length ||
+    report.reused?.length ||
+    report.expired?.length ||
+    report.expiring_soon?.length ||
+    report.needs_rotation?.length ||
+    report.pwned?.length
+  );
+}
+
+function renderHealthReport(report) {
+  const container = document.getElementById('health-report-container');
+  if (!container) return;
+  let html = `
+    <div class="health-score-banner">
+      <div>
+        <div class="view-row-label">Health Score</div>
+        <div class="health-score-value">${esc(String(report.score))}/100</div>
+      </div>
+      <div class="muted">${esc(String(report.checked_secrets))} credential(s) audited across ${esc(String(report.total_items))} item(s)</div>
+    </div>
+  `;
+  html += renderHealthSection('Weak Passwords / Tokens', report.weak, i => `${esc(i.strength_label || 'Weak')} (${i.score}/100)`);
+  html += renderHealthReusedSection(report.reused);
+  html += renderHealthSection('Expired Secrets', report.expired, i => `Expired ${new Date(i.expires_at * 1000).toLocaleDateString()}`);
+  html += renderHealthSection('Expiring Within 30 Days', report.expiring_soon, i => `${i.days_left}d remaining`);
+  html += renderHealthSection('Needs Rotation', report.needs_rotation, () => 'Flagged for rotation');
+  html += renderHealthHibpSummary(report);
+  if (!hasAnyHealthFindings(report)) {
+    html += '<div class="alert alert-success">No local vault health issues detected.</div>';
+  }
+  container.innerHTML = html;
+}
+
+async function jumpFromHealthToSecret(id) {
+  closeHealthModal();
+  await openViewModal(id);
+}
+
+function closeHistoryModal() {
+  hide('history-backdrop');
+  hide('history-msg');
+}
+
+async function openHistoryModal() {
+  if (!S.currentId) return;
+  const s = S.secrets.find(x => x.id === S.currentId);
+  const title = document.getElementById('history-modal-title');
+  if (title) title.innerHTML = `${icon('scroll-text')} History — ${esc(s?.label || S.currentId)}`;
+  hide('history-msg');
+  show('history-backdrop');
+  const container = document.getElementById('history-log-container');
+  if (container) container.innerHTML = '<div class="empty-state"><p>Loading revisions…</p></div>';
+
+  const endpoint = S.currentVault
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(S.currentId)}/history`
+    : `/api/secrets/${encodeURIComponent(S.currentId)}/history`;
+  const res = await api('GET', endpoint);
+  const revs = res?.revisions || [];
+  if (!revs.length) {
+    if (container) container.innerHTML = '<div class="empty-state"><p>No revision history recorded yet.</p></div>';
+    return;
+  }
+  if (container) {
+    container.innerHTML = revs.map((r, idx) => `
+      <div class="history-row">
+        <div>
+          <strong>v${esc(String(r.version))}</strong>
+          <span class="muted"> · ${esc(r.created_date || '—')} · ${esc(r.actor || 'local')}</span>
+          ${r.deleted ? '<span class="badge badge-ssh">deleted</span>' : ''}
+        </div>
+        ${idx > 0 && !r.deleted ? `<button type="button" class="btn btn-ghost btn-xs" data-click="rollbackToVersion($id)" data-id="${esc(String(r.version))}">Restore v${esc(String(r.version))}</button>` : '<span class="badge badge-note">Current</span>'}
+      </div>
+    `).join('');
+  }
+}
+
+async function rollbackToVersion(verStr) {
+  if (!S.currentId) return;
+  const version = Number.parseInt(verStr, 10);
+  if (!version) return;
+  const confirmed = await UI.confirm({
+    title: `Roll back to v${version}?`,
+    message: 'Creates a new latest revision matching that version.',
+    confirmLabel: 'Restore Revision',
+  });
+  if (!confirmed) return;
+  const endpoint = S.currentVault
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(S.currentId)}/rollback`
+    : `/api/secrets/${encodeURIComponent(S.currentId)}/rollback`;
+  const res = await api('POST', endpoint, { version });
+  if (res?.success) {
+    showMsg('history-msg', 'success', `Rolled back to v${version}`);
+    S.currentSecret = null;
+    await loadSecrets();
+    await openHistoryModal();
+  } else {
+    showMsg('history-msg', 'error', res?.error || 'Rollback failed.');
+  }
 }
 
 async function deleteSecret() {

@@ -16,6 +16,7 @@ from .commands.org import org
 from .commands.env import project, env, run, identity, history, rollback, compact
 from .commands.device import device, recovery
 from .commands.login import login, logout
+from .commands.vault_tools import doctor, generate, trash
 
 
 from . import __version__
@@ -119,3 +120,8 @@ cli.add_command(recovery)
 # Relay Authentication (Phase 6)
 cli.add_command(login)
 cli.add_command(logout)
+
+# Vault UX & Tools (Phase 8)
+cli.add_command(generate)
+cli.add_command(doctor)
+cli.add_command(trash)

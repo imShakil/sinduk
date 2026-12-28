@@ -2,6 +2,23 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 3.2.0 (unreleased)
+
+### Added
+
+- **Vault UX & Bitwarden/Infisical Parity (`#178`–`#181`):**
+  - Built-in RFC 6238 TOTP 2FA authenticator (`#178`, zero new runtime dependencies): base32 & `otpauth://` support,
+    Bitwarden JSON/CSV TOTP import, `sinduk get <label> --totp [--clip]`, and live 30s countdown + copy button in the
+    Local Web UI.
+  - Password/passphrase generator & Vault Health audit (`#179`): `sinduk generate [--passphrase]`, `sinduk add --generate` /
+    `--passphrase`, `sinduk doctor` CLI + Web UI Health Audit (weak, reused, expiring, rotation flags) with opt-in HIBP
+    k-anonymity breach check (sending only the 5-char SHA-1 prefix).
+  - Rich items & organization (`#180`): `note` secret type, encrypted JSON metadata (`folder`, `tags`, `uris`, `notes`,
+    `expires_at`), lossless Bitwarden JSON/CSV import, `--tag`/`--folder` filtering in `sinduk list` & Web UI sidebar.
+  - Personal Store revision history & soft-delete trash (`#181`): local `secret_revisions` + `deleted_at` with atomic
+    master re-key support (`master_rekey.py`), `sinduk history`/`sinduk rollback` Personal Store support, `sinduk trash`
+    (`list`, `restore`, `purge`), and Web UI History + Trash views.
+
 ## 3.1.0 (unreleased)
 
 ### Added

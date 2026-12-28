@@ -98,19 +98,44 @@ def _is_plain_legacy_key(value: str) -> bool:
 # ----------------------------------------------------------------------
 
 
-def _rekey_store_secrets(conn: sqlite3.Connection, old: Fernet, new: Fernet, dry_run: bool) -> None:
+def _collect_store_updates(
+    conn: sqlite3.Connection,
+    query: str,
+    old: Fernet,
+    new: Fernet,
+    kind: str,
+) -> list[tuple]:
     updates = []
-    for sid, token in conn.execute("SELECT id, value_encrypted FROM secrets").fetchall():
+    for sid, token in conn.execute(query).fetchall():
         status, new_token = _rekey_token(_to_bytes(token), old, new)
         if status == _FOREIGN:
-            raise RekeyError(f"Secret {sid} cannot be decrypted with the current master key.")
+            raise RekeyError(f"{kind} {sid} cannot be decrypted with the current master key.")
         if status == _REKEYED:
             updates.append((_like(token, new_token), sid))
-    if dry_run or not updates:
+    return updates
+
+
+def _rekey_store_secrets(conn: sqlite3.Connection, old: Fernet, new: Fernet, dry_run: bool) -> None:
+    secret_updates = _collect_store_updates(conn, "SELECT id, value_encrypted FROM secrets", old, new, "Secret")
+    rev_updates = (
+        _collect_store_updates(
+            conn,
+            "SELECT revision_id, value_encrypted FROM secret_revisions",
+            old,
+            new,
+            "Secret revision",
+        )
+        if _table_exists(conn, "secret_revisions")
+        else []
+    )
+    if dry_run or (not secret_updates and not rev_updates):
         return
     try:
         conn.execute("BEGIN IMMEDIATE")
-        conn.executemany("UPDATE secrets SET value_encrypted = ? WHERE id = ?", updates)
+        if secret_updates:
+            conn.executemany("UPDATE secrets SET value_encrypted = ? WHERE id = ?", secret_updates)
+        if rev_updates:
+            conn.executemany("UPDATE secret_revisions SET value_encrypted = ? WHERE revision_id = ?", rev_updates)
         conn.commit()
     except Exception:
         conn.rollback()
