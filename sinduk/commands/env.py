@@ -1,9 +1,12 @@
 """CLI commands for project/environment grouping, `sinduk env diff`, and `sinduk run`."""
 
 import datetime
+import hashlib
 import json
 import os
 import subprocess  # nosec B404
+import time
+from collections.abc import Callable
 from pathlib import Path
 import click
 from ..core.bundle import decode_and_verify_bundle_v2
@@ -517,6 +520,85 @@ def _collect_layered_secrets(
     return layered
 
 
+def _secret_snapshot_hash(resolved: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _terminate_child(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def watch_and_run(
+    command: list[str],
+    resolve_env_fn: Callable[[], dict[str, str]],
+    *,
+    poll_interval: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_cycles: int | None = None,
+) -> int:
+    """Run command with decrypted env and restart cleanly whenever resolved secrets change."""
+    current_env = resolve_env_fn()
+    current_hash = _secret_snapshot_hash(current_env)
+    proc = subprocess.Popen(command, env=current_env)  # nosec B603
+    cycles = 0
+    try:
+        while max_cycles is None or cycles < max_cycles:
+            sleep_fn(poll_interval)
+            cycles += 1
+            next_env = resolve_env_fn()
+            next_hash = _secret_snapshot_hash(next_env)
+            if next_hash != current_hash:
+                logger.info("Secrets changed; restarting watched process")
+                _terminate_child(proc)
+                current_hash = next_hash
+                proc = subprocess.Popen(command, env=next_env)  # nosec B603
+            elif proc.poll() is not None:
+                return int(proc.returncode or 0)
+    except KeyboardInterrupt:
+        _terminate_child(proc)
+        return 0
+    _terminate_child(proc)
+    return 0
+
+
+def _build_run_child_env(
+    *,
+    target_vault: str | None,
+    project: str | None,
+    base_vaults: tuple[str, ...],
+    fallback_env: str | None,
+    server_url: str | None,
+    api_token: str | None,
+    clean_env: bool,
+    interpolate: bool,
+    strict_interpolate: bool,
+) -> tuple[dict[str, str], dict[str, str]] | None:
+    layered = _collect_layered_secrets(
+        target_vault=target_vault,
+        project=project,
+        base_vaults=base_vaults,
+        fallback_env=fallback_env,
+        server_url=server_url,
+        api_token=api_token,
+    )
+    if layered is None:
+        return None
+    parent_env = ({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}) if clean_env else os.environ.copy()
+    resolved = (
+        resolve_env_interpolation(layered, fallback=parent_env, strict=strict_interpolate) if interpolate else layered
+    )
+    child_env = dict(parent_env)
+    child_env.update(resolved)
+    return child_env, resolved
+
+
 @click.command(context_settings={"ignore_unknown_options": True})
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault to inject secrets from.")
 @click.option("--project", default=None, help="Project name (use with --env).")
@@ -552,46 +634,59 @@ def _collect_layered_secrets(
     default=False,
     help="Fail if a ${VAR} reference cannot be resolved.",
 )
+@click.option(
+    "--watch",
+    "watch_mode",
+    is_flag=True,
+    default=False,
+    help="Poll for secret updates and restart the child process automatically.",
+)
+@click.option(
+    "--watch-interval",
+    type=float,
+    default=5.0,
+    show_default=True,
+    help="Polling interval in seconds when --watch is enabled.",
+)
 @click.argument("command", nargs=-1, type=click.UNPROCESSED, required=True)
 @click.pass_context
-def run(
-    ctx,
-    vault_name,
-    project,
-    env_name,
-    base_vaults,
-    fallback_env,
-    server_url,
-    api_token,
-    clean_env,
-    interpolate,
-    strict_interpolate,
-    command,
-):
+def run(ctx, command, **opts):
     """Decrypt secrets in memory and inject them into a child process environment."""
-    target_vault = resolve_vault_target(vault_name, project, env_name)
-    try:
-        layered = _collect_layered_secrets(
+    target_vault = resolve_vault_target(opts["vault_name"], opts["project"], opts["env_name"])
+
+    def _resolve_once() -> tuple[dict[str, str], dict[str, str]] | None:
+        return _build_run_child_env(
             target_vault=target_vault,
-            project=project,
-            base_vaults=base_vaults,
-            fallback_env=fallback_env,
-            server_url=server_url,
-            api_token=api_token,
+            project=opts["project"],
+            base_vaults=opts["base_vaults"],
+            fallback_env=opts["fallback_env"],
+            server_url=opts["server_url"],
+            api_token=opts["api_token"],
+            clean_env=opts["clean_env"],
+            interpolate=opts["interpolate"],
+            strict_interpolate=opts["strict_interpolate"],
         )
-        if layered is None:
-            return
-        parent_env = ({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}) if clean_env else os.environ.copy()
-        resolved = (
-            resolve_env_interpolation(layered, fallback=parent_env, strict=strict_interpolate)
-            if interpolate
-            else layered
-        )
+
+    try:
+        built = _resolve_once()
     except Exception as e:
         raise click.ClickException(str(e))
+    if built is None:
+        return
 
-    child_env = dict(parent_env)
-    child_env.update(resolved)
+    child_env, resolved = built
+    if opts["watch_mode"]:
+        interval = max(0.5, float(opts["watch_interval"]))
+
+        def _watch_resolver() -> dict[str, str]:
+            res = _resolve_once()
+            if res is None:
+                raise RuntimeError("Vault became unavailable while watching secrets")
+            return res[0]
+
+        code = watch_and_run(list(command), _watch_resolver, poll_interval=interval)
+        ctx.exit(code)
+        return
 
     logger.info("Executing command with %d injected secret(s) (vault=%s)", len(resolved), target_vault or "personal")
     proc = subprocess.run(list(command), env=child_env, check=False)  # nosec B603

@@ -9,7 +9,7 @@ import os
 import re
 import shlex
 
-EXPORT_FORMATS = ("json", "csv", "env", "k8s-yaml")
+EXPORT_FORMATS = ("json", "csv", "env", "k8s-yaml", "tfvars")
 
 
 def _safe_env_key(label: str) -> str:
@@ -54,6 +54,14 @@ def format_export_payload(export_data: list[dict], fmt: str, k8s_name: str = "si
             b64_val = base64.b64encode(str(item["secret"]).encode("utf-8")).decode("ascii")
             lines.append(f"  {key}: {b64_val}")
         return "\n".join(lines) + "\n"
+
+    if fmt == "tfvars":
+        lines = []
+        for item in export_data:
+            key = _safe_env_key(item["label"]).lower()
+            escaped = str(item["secret"]).replace("${", "$${").replace("%{", "%%{")
+            lines.append(f"{key} = {json.dumps(escaped)}")
+        return ("\n".join(lines) + "\n") if lines else ""
 
     raise ValueError(f"Unsupported export format: {fmt}")
 

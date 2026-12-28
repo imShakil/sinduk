@@ -125,6 +125,8 @@ def _unpack_bundle_v2(blob: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
 def _verify_bundle_header_and_records(
     header: dict[str, Any], records: list[dict[str, Any]], state: MembershipState
 ) -> None:
+    if header.get("vault_id") != state.vault_id:
+        raise BundleError("Bundle header vault_id does not match membership_log.")
     if header.get("membership_head") != state.head_hash:
         raise BundleError("Bundle membership_head does not match membership_log.")
     if int(header.get("key_epoch", 0)) != state.key_epoch:

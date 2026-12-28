@@ -351,6 +351,25 @@ class MetaStore(Protocol):
         """Delete a registered webhook by ID."""
         ...
 
+    def create_ephemeral_send(
+        self,
+        ciphertext: str,
+        nonce: str,
+        ttl_seconds: int = 86400,
+        max_views: int = 1,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        """Store an opaque encrypted ephemeral Send (server never sees key)."""
+        ...
+
+    def consume_ephemeral_send(self, send_id: str) -> dict[str, Any] | None:
+        """Atomically fetch and burn/decrement an active ephemeral Send."""
+        ...
+
+    def delete_ephemeral_send(self, send_id: str, actor: str | None = None, is_admin: bool = False) -> bool:
+        """Revoke an active ephemeral Send early."""
+        ...
+
     def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict[str, Any]:
         """Register or reactivate a device for a principal."""
         ...
@@ -613,6 +632,18 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                     events TEXT NOT NULL,
                     signing_secret TEXT NOT NULL DEFAULT '',
                     active INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    created_by TEXT NOT NULL DEFAULT ''
+                )
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS ephemeral_sends (
+                    id TEXT PRIMARY KEY,
+                    ciphertext TEXT NOT NULL,
+                    nonce TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    max_views INTEGER NOT NULL DEFAULT 1,
+                    view_count INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL,
                     created_by TEXT NOT NULL DEFAULT ''
                 )
@@ -1039,6 +1070,101 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     def delete_webhook(self, webhook_id: str) -> bool:
         with self._conn() as conn:
             cur = conn.execute("DELETE FROM webhooks WHERE id = ?", (webhook_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def create_ephemeral_send(
+        self,
+        ciphertext: str,
+        nonce: str,
+        ttl_seconds: int = 86400,
+        max_views: int = 1,
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        ct = (ciphertext or "").strip()
+        n_b64 = (nonce or "").strip()
+        if not ct or not n_b64:
+            raise ValueError("ciphertext and nonce are required")
+        ttl = int(ttl_seconds)
+        views = int(max_views)
+        if ttl < 60 or ttl > 2592000:
+            raise ValueError("ttl_seconds must be between 60 and 2592000 (30 days)")
+        if views < 1 or views > 100:
+            raise ValueError("max_views must be between 1 and 100")
+
+        now = int(time.time())
+        expires_at = now + ttl
+        send_id = f"snd_{secrets.token_urlsafe(12)}"
+        with self._conn() as conn:
+            conn.execute(
+                "DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views",
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO ephemeral_sends
+                    (id, ciphertext, nonce, expires_at, max_views, view_count, created_at, created_by)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (send_id, ct, n_b64, expires_at, views, now, created_by),
+            )
+            conn.commit()
+        return {
+            "id": send_id,
+            "expires_at": expires_at,
+            "max_views": views,
+            "view_count": 0,
+            "created_at": now,
+        }
+
+    def consume_ephemeral_send(self, send_id: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        clean_id = (send_id or "").strip()
+        if not clean_id:
+            return None
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views", (now,))
+            row = conn.execute(
+                """
+                SELECT id, ciphertext, nonce, expires_at, max_views, view_count
+                FROM ephemeral_sends
+                WHERE id = ? AND expires_at > ? AND view_count < max_views
+                """,
+                (clean_id, now),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+
+            next_views = int(row["view_count"]) + 1
+            max_views = int(row["max_views"])
+            burned = next_views >= max_views
+            if burned:
+                conn.execute("DELETE FROM ephemeral_sends WHERE id = ?", (clean_id,))
+            else:
+                conn.execute("UPDATE ephemeral_sends SET view_count = ? WHERE id = ?", (next_views, clean_id))
+            conn.commit()
+            return {
+                "id": row["id"],
+                "ciphertext": row["ciphertext"],
+                "nonce": row["nonce"],
+                "expires_at": row["expires_at"],
+                "max_views": max_views,
+                "view_count": next_views,
+                "burned": burned,
+            }
+
+    def delete_ephemeral_send(self, send_id: str, actor: str | None = None, is_admin: bool = False) -> bool:
+        clean_id = (send_id or "").strip()
+        with self._conn() as conn:
+            if is_admin:
+                cur = conn.execute("DELETE FROM ephemeral_sends WHERE id = ?", (clean_id,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM ephemeral_sends WHERE id = ? AND created_by = ?",
+                    (clean_id, actor or ""),
+                )
             conn.commit()
             return cur.rowcount > 0
 

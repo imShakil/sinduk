@@ -18,6 +18,14 @@ Versions follow [Semantic Versioning](https://semver.org).
   - Added manual `password`/`token`/`ssh`/`note` item creation, lightweight vault CRUD (search, copy, edit, trash),
     login submit & opt-in token detection prompts, opt-in auto-save mode with Undo toast, live TOTP copy, and built-in
     password/passphrase generator (`#188`).
+- **Ephemeral Secret Sharing (`#189`), Runtime Watcher & Infra Bridges (`#190`), WebAuthn & Cleanup (`#191`):**
+  - Zero-knowledge `sinduk send` (`create`, `receive`, `delete`), Relay `/api/v2/sends` burn-after-read endpoints,
+    `/send/<id>` browser WebCrypto decryptor, and Web UI **Share** button (decryption key stored only in URL `#fragment`).
+  - Runtime secret watcher (`sinduk run --watch`), in-memory Kubernetes secret sync (`sinduk k8s sync`), Terraform
+    `sinduk export --format tfvars`, and Flask-free Python SDK (`sinduk.sdk.load_env()` / `SindukClient`).
+  - Optional FIDO2/WebAuthn ES256 passkey quick-unlock for local `sinduk web` (`sinduk/webauthn.py`,
+    `Backup → Passkey` + lock screen button), removed deprecated `short` (`linklyhq.py`) & `ai` commands, added header
+    `vault_id` check in `sinduk/core/bundle.py`, and documented crypto readiness in `docs/CRYPTO_REVIEW.md`.
 
 ## 3.2.0 (unreleased)
 
