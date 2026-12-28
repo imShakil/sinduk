@@ -30,6 +30,12 @@
         <button type="button" class="nav-btn" data-tab="acls">
           <i data-icon="shield-check"></i><span>Vault access</span><span id="cntAcls" class="nav-count">0</span>
         </button>
+        <button type="button" class="nav-btn" data-tab="tokens">
+          <i data-icon="key-round"></i><span>Tokens</span><span id="cntTokens" class="nav-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="webhooks">
+          <i data-icon="globe"></i><span>Webhooks</span><span id="cntWebhooks" class="nav-count">0</span>
+        </button>
         <button type="button" class="nav-btn" data-tab="audit">
           <i data-icon="scroll-text"></i><span>Audit log</span><span id="cntAudit" class="nav-count">0</span>
         </button>
@@ -138,10 +144,56 @@
           </div>
         </section>
 
+        <section id="panel-tokens" class="card panel">
+          <div class="card-head"><div><h2>Tokens</h2><p>Bearer tokens, expiration, and optional IP CIDR allowlists.</p></div></div>
+          <div class="form-row">
+            <select id="tPrincipal" aria-label="Person" data-people></select>
+            <input id="tLabel" aria-label="Token label" placeholder="Token label, e.g. ci-deploy" />
+            <select id="tTtl" aria-label="Token expiry">
+              <option value="">Never expires</option>
+              <option value="3600">1 hour</option>
+              <option value="86400">24 hours</option>
+              <option value="604800">7 days</option>
+              <option value="2592000">30 days</option>
+              <option value="7776000">90 days</option>
+            </select>
+            <input id="tCidrs" aria-label="Allowed CIDRs" placeholder="Allowed CIDRs (optional, e.g. 10.0.0.0/8)" />
+            <button id="issueTokenBtn" type="button" class="btn btn-primary btn-sm" disabled>Issue token</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <caption>Issued relay bearer tokens and status</caption>
+              <thead><tr><th scope="col">Label</th><th scope="col">Principal</th><th scope="col">Auth</th><th scope="col">Allowed CIDRs</th><th scope="col">Expires</th><th scope="col">Status</th><th scope="col">ID</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <tbody id="tokensBody"><tr><td colspan="8" class="empty">No tokens loaded.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="panel-webhooks" class="card panel">
+          <div class="card-head"><div><h2>Webhooks</h2><p>Metadata-only HTTP notifications (never includes secret values).</p></div></div>
+          <div class="form-row">
+            <input id="wUrl" aria-label="Webhook URL" placeholder="Webhook URL (https://…)" />
+            <input id="wEvents" aria-label="Webhook events" value="bundle.pushed,request.created,principal.offboarded" placeholder="Events (comma-separated)" />
+            <input id="wSecret" type="password" aria-label="Signing secret" placeholder="HMAC signing secret (optional)" autocomplete="off" />
+            <button id="addWebhookBtn" type="button" class="btn btn-primary btn-sm" disabled>Add webhook</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <caption>Configured metadata-only relay webhooks</caption>
+              <thead><tr><th scope="col">URL</th><th scope="col">Events</th><th scope="col">Signing</th><th scope="col">ID</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <tbody id="webhooksBody"><tr><td colspan="5" class="empty">No webhooks configured.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
         <section id="panel-audit" class="card panel">
           <div class="card-head">
             <h2>Audit log</h2>
-            <input id="auditFilter" aria-label="Filter audit log" placeholder="Filter by action, vault or person" />
+            <div class="audit-actions">
+              <input id="auditFilter" aria-label="Filter audit log" placeholder="Filter by action, vault or person" />
+              <button id="exportAuditCsvBtn" type="button" class="btn btn-ghost btn-sm" disabled>Export CSV</button>
+              <button id="exportAuditJsonBtn" type="button" class="btn btn-ghost btn-sm" disabled>Export JSON</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>

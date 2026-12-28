@@ -4,12 +4,19 @@ import datetime
 import json
 import os
 import subprocess  # nosec B404
+from pathlib import Path
 import click
 from ..core.bundle import decode_and_verify_bundle_v2
 from ..trust_store import check_pinned_genesis, load_trust, save_trust
 from ..core.crypto import decrypt_record_aead, unwrap_vault_key_with_private_key
 from ..core.identity import _b64u_decode, create_machine_identity, get_machine_identity_from_env
 from ..decorators import master_password_required
+from ..envops import (
+    extract_injectable_value,
+    format_env_template,
+    parse_env_file,
+    resolve_env_interpolation,
+)
 from ..exporters import _safe_env_key, collect_personal_export_rows, collect_vault_export_rows
 from ..helpers import resolve_vault_target
 from ..log import get_logger
@@ -83,7 +90,7 @@ def project_list(include_all: bool):
 
 @click.group()
 def env():
-    """🌿 Environment workflows (diff labels across environments)."""
+    """🌿 Environment workflows (diff, template, clone across environments)."""
 
 
 @env.command("list")
@@ -109,64 +116,263 @@ def env_list(project_name, include_all: bool):
         click.echo(f"   • {v['env']:12} ({v['name']}, role={v['role']}, secrets={v.get('secret_count', 0)})")
 
 
+def _resolve_diff_vault(
+    project_name: str | None,
+    env_pos: str | None,
+    vault_name: str | None,
+    project_opt: str | None,
+    env_opt: str | None,
+) -> str:
+    if vault_name or project_opt or env_opt:
+        resolved = resolve_vault_target(vault_name, project_opt, env_opt)
+        if not resolved:
+            raise click.ClickException(_SPECIFY_VAULT_ERR)
+        return resolved
+    if project_name and env_pos:
+        return VaultManager().format_project_vault(project_name, env_pos)
+    raise click.ClickException("Specify PROJECT ENV_A [ENV_B] or --vault / --project --env.")
+
+
+def _emit_diff_output(
+    *,
+    label_a: str,
+    label_b: str,
+    keys_a: set[str],
+    keys_b: set[str],
+    as_json: bool,
+    json_meta: dict[str, str] | None = None,
+) -> None:
+    missing_in_b = sorted(keys_a - keys_b)
+    missing_in_a = sorted(keys_b - keys_a)
+    common = sorted(keys_a & keys_b)
+
+    if as_json:
+        payload: dict[str, object] = {
+            **(json_meta or {}),
+            "missing_in_b": missing_in_b,
+            "missing_in_a": missing_in_a,
+            "common": common,
+        }
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    if not missing_in_b and not missing_in_a:
+        click.echo(f"✅ No missing keys between '{label_a}' and '{label_b}' ({len(common)} common).")
+        return
+
+    click.echo(f"🔍 Label diff: {label_a} vs {label_b} (values never shown)")
+    if missing_in_b:
+        click.echo(f"\nMissing in {label_b} (present in {label_a}):")
+        for label in missing_in_b:
+            click.echo(f"  - {label}")
+    if missing_in_a:
+        click.echo(f"\nMissing in {label_a} (present in {label_b}):")
+        for label in missing_in_a:
+            click.echo(f"  + {label}")
+    click.echo(
+        f"\nSummary: {len(common)} common, {len(missing_in_b)} only in {label_a}, {len(missing_in_a)} only in {label_b}"
+    )
+
+
 @env.command("diff")
-@click.argument("project_name")
-@click.argument("env_a")
-@click.argument("env_b")
+@click.argument("project_name", required=False, default=None)
+@click.argument("env_a", required=False, default=None)
+@click.argument("env_b", required=False, default=None)
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault name (with --file).")
+@click.option("--project", "project_opt", default=None, help="Project name (with --env and --file).")
+@click.option("--env", "env_opt", default=None, help="Environment name (with --project and --file).")
+@click.option(
+    "--file", "-f", "env_file", default=None, help="Compare vault keys against a local .env/.env.example file."
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output labels-only diff as JSON.")
-def env_diff(project_name, env_a, env_b, as_json):
-    """Compare secret labels between two environments without ever printing values."""
+def env_diff(project_name, env_a, env_b, vault_name, project_opt, env_opt, env_file, as_json):
+    """Compare secret labels between environments or against a .env file without ever printing values."""
     if not get_user_identity():
         raise click.ClickException(_NO_IDENTITY_ERR)
 
     vm = VaultManager()
+    if env_file is not None:
+        vault_a = _resolve_diff_vault(project_name, env_a, vault_name, project_opt, env_opt)
+        try:
+            secrets_a = vm.list_secrets(vault_a)
+            entries_b = parse_env_file(env_file)
+        except (ValueError, PermissionError, RuntimeError) as e:
+            raise click.ClickException(str(e))
+        keys_a = {_safe_env_key(row[1]) for row in secrets_a}
+        keys_b = {_safe_env_key(entry.label) for entry in entries_b}
+        _emit_diff_output(
+            label_a=vault_a,
+            label_b=env_file,
+            keys_a=keys_a,
+            keys_b=keys_b,
+            as_json=as_json,
+            json_meta={"vault": vault_a, "file": env_file},
+        )
+        return
+
+    if not (project_name and env_a and env_b):
+        raise click.ClickException("Provide PROJECT_NAME ENV_A ENV_B, or pass --file with a source vault.")
+
     vault_a = vm.format_project_vault(project_name, env_a)
     vault_b = vm.format_project_vault(project_name, env_b)
-
     try:
         secrets_a = vm.list_secrets(vault_a)
         secrets_b = vm.list_secrets(vault_b)
     except (ValueError, PermissionError, RuntimeError) as e:
         raise click.ClickException(str(e))
 
-    labels_a = {row[1] for row in secrets_a}
-    labels_b = {row[1] for row in secrets_b}
+    _emit_diff_output(
+        label_a=env_a,
+        label_b=env_b,
+        keys_a={row[1] for row in secrets_a},
+        keys_b={row[1] for row in secrets_b},
+        as_json=as_json,
+        json_meta={
+            "project": project_name.strip().lower(),
+            "env_a": env_a.strip().lower(),
+            "env_b": env_b.strip().lower(),
+        },
+    )
 
-    missing_in_b = sorted(labels_a - labels_b)
-    missing_in_a = sorted(labels_b - labels_a)
-    common = sorted(labels_a & labels_b)
 
-    if as_json:
-        click.echo(
-            json.dumps(
-                {
-                    "project": project_name.strip().lower(),
-                    "env_a": env_a.strip().lower(),
-                    "env_b": env_b.strip().lower(),
-                    "missing_in_b": missing_in_b,
-                    "missing_in_a": missing_in_a,
-                    "common": common,
-                },
-                indent=2,
-            )
+@env.command("template")
+@click.argument("project_name", required=False, default=None)
+@click.argument("env_pos", required=False, default=None)
+@click.option("--vault", "-v", "vault_name", default=None, help="Vault name.")
+@click.option("--project", "project_opt", default=None, help="Project name (use with --env).")
+@click.option("--env", "env_opt", default=None, help="Environment name (use with --project).")
+@click.option("--personal", is_flag=True, default=False, help="Use Personal Store labels instead of a vault.")
+@click.option("--output", "-o", "output_path", default=None, help="Output file path (e.g. .env.example).")
+@click.option("--placeholder", default="", show_default=True, help="Optional placeholder value after '='.")
+def env_template(project_name, env_pos, vault_name, project_opt, env_opt, personal, output_path, placeholder):
+    """Export a keys-only .env.example template (no secret values are ever read or written)."""
+    labels: list[str] = []
+    if personal:
+        store = SecretStore()
+        labels = [row[1] for row in store.list_secrets()]
+    else:
+        if not get_user_identity():
+            raise click.ClickException(_NO_IDENTITY_ERR)
+        target = _resolve_diff_vault(project_name, env_pos, vault_name, project_opt, env_opt)
+        try:
+            labels = [row[1] for row in VaultManager().list_secrets(target)]
+        except (ValueError, PermissionError, RuntimeError) as e:
+            raise click.ClickException(str(e))
+
+    content = format_env_template(labels, placeholder=placeholder)
+    if output_path:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        click.echo(f"✅ Wrote keys-only template ({len(set(labels))} key(s)) to {output_path}")
+        return
+    click.echo(content, nl=False)
+
+
+def _resolve_clone_vaults(
+    project_name: str | None,
+    from_env: str | None,
+    to_env: str | None,
+    from_vault: str | None,
+    to_vault: str | None,
+) -> tuple[str, str]:
+    vm = VaultManager()
+    if from_vault and to_vault:
+        return from_vault.strip(), to_vault.strip()
+    if project_name and from_env and to_env and not from_vault and not to_vault:
+        return vm.format_project_vault(project_name, from_env), vm.format_project_vault(project_name, to_env)
+    raise click.ClickException("Specify PROJECT FROM_ENV TO_ENV or both --from and --to vaults.")
+
+
+def _parse_csv_filter(raw: str) -> set[str]:
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _clone_single_secret(
+    vm: VaultManager,
+    src_vault: str,
+    dst_vault: str,
+    row: tuple,
+    existing_ids: dict[str, str],
+    fernet,
+    *,
+    only_set: set[str],
+    exclude_set: set[str],
+    overwrite: bool,
+    dry_run: bool,
+    counts: dict[str, int],
+) -> None:
+    sid, label, stype, _by, _c, _u = row
+    if (only_set and label not in only_set) or label in exclude_set:
+        return
+    data = vm.get_secret_by_id(src_vault, sid, fernet)
+    if not data:
+        return
+    if label in existing_ids:
+        if not overwrite:
+            counts["skipped"] += 1
+            return
+        counts["updated"] += 1
+        if not dry_run:
+            vm.update_secret(dst_vault, existing_ids[label], data["secret"], fernet)
+        return
+    counts["created"] += 1
+    if not dry_run:
+        vm.save_secret(dst_vault, label, data["secret"], stype, fernet)
+
+
+@env.command("clone")
+@click.argument("project_name", required=False, default=None)
+@click.argument("from_env", required=False, default=None)
+@click.argument("to_env", required=False, default=None)
+@click.option("--from", "--from-vault", "from_vault", default=None, help="Source vault name.")
+@click.option("--to", "--to-vault", "to_vault", default=None, help="Target vault name.")
+@click.option("--only", default="", help="Comma-separated list of labels to clone.")
+@click.option("--exclude", default="", help="Comma-separated list of labels to skip.")
+@click.option("--overwrite", is_flag=True, default=False, help="Overwrite labels that already exist in target.")
+@click.option("--dry-run", is_flag=True, default=False, help="Show planned changes without modifying target.")
+@master_password_required
+def env_clone(project_name, from_env, to_env, from_vault, to_vault, only, exclude, overwrite, dry_run):
+    """Clone secrets from one environment or vault into another cleanly."""
+    if not get_user_identity():
+        raise click.ClickException(_NO_IDENTITY_ERR)
+
+    src_vault, dst_vault = _resolve_clone_vaults(project_name, from_env, to_env, from_vault, to_vault)
+    if src_vault == dst_vault:
+        raise click.ClickException("Source and target vaults must be different.")
+
+    fernet = SecretStore().require_fernet()
+    vm = VaultManager()
+    only_set = _parse_csv_filter(only)
+    exclude_set = _parse_csv_filter(exclude)
+
+    try:
+        src_rows = vm.list_secrets(src_vault)
+        dst_rows = vm.list_secrets(dst_vault)
+    except (ValueError, PermissionError, RuntimeError) as e:
+        raise click.ClickException(str(e))
+
+    existing_ids = {row[1]: row[0] for row in dst_rows}
+    counts = {"created": 0, "updated": 0, "skipped": 0}
+    for row in src_rows:
+        _clone_single_secret(
+            vm,
+            src_vault,
+            dst_vault,
+            row,
+            existing_ids,
+            fernet,
+            only_set=only_set,
+            exclude_set=exclude_set,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            counts=counts,
         )
-        return
 
-    if not missing_in_b and not missing_in_a:
-        click.echo(f"✅ No missing keys between '{vault_a}' and '{vault_b}' ({len(common)} common).")
-        return
-
-    click.echo(f"🔍 Label diff: {vault_a} vs {vault_b} (values never shown)")
-    if missing_in_b:
-        click.echo(f"\nMissing in {env_b} (present in {env_a}):")
-        for label in missing_in_b:
-            click.echo(f"  - {label}")
-    if missing_in_a:
-        click.echo(f"\nMissing in {env_a} (present in {env_b}):")
-        for label in missing_in_a:
-            click.echo(f"  + {label}")
+    prefix = "🔍 Dry run" if dry_run else "✅ Cloned"
     click.echo(
-        f"\nSummary: {len(common)} common, {len(missing_in_b)} only in {env_a}, {len(missing_in_a)} only in {env_b}"
+        f"{prefix} {src_vault} -> {dst_vault}: "
+        f"{counts['created']} created, {counts['updated']} updated, {counts['skipped']} skipped."
     )
 
 
@@ -248,10 +454,84 @@ def _collect_run_rows(target_vault: str | None, server_url: str | None, api_toke
     return collect_vault_export_rows(VaultManager(), target_vault, fernet)
 
 
+def _rows_to_env_map(rows: list[dict]) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for row in rows:
+        merged[_safe_env_key(row["label"])] = extract_injectable_value(row["secret"], row.get("type"))
+    return merged
+
+
+def _collect_fallback_layer(
+    fallback_env: str | None,
+    project: str | None,
+    server_url: str | None,
+    api_token: str | None,
+) -> dict[str, str]:
+    if not fallback_env:
+        return {}
+    candidate = fallback_env.strip()
+    if Path(candidate).is_file():
+        return {_safe_env_key(e.label): e.secret for e in parse_env_file(candidate)}
+    if "/" in candidate:
+        fallback_vault = candidate
+    elif project:
+        fallback_vault = VaultManager().format_project_vault(project, candidate)
+    else:
+        fallback_vault = candidate
+    rows = _collect_run_rows(fallback_vault, server_url, api_token)
+    if rows is None:
+        return {}
+    return _rows_to_env_map(rows)
+
+
+def _expand_base_vaults(base_vaults: tuple[str, ...]) -> list[str]:
+    expanded: list[str] = []
+    for item in base_vaults:
+        for part in item.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                expanded.append(cleaned)
+    return expanded
+
+
+def _collect_layered_secrets(
+    *,
+    target_vault: str | None,
+    project: str | None,
+    base_vaults: tuple[str, ...],
+    fallback_env: str | None,
+    server_url: str | None,
+    api_token: str | None,
+) -> dict[str, str] | None:
+    layered = _collect_fallback_layer(fallback_env, project, server_url, api_token)
+    for base_vault in _expand_base_vaults(base_vaults):
+        base_rows = _collect_run_rows(base_vault, server_url, api_token)
+        if base_rows is None:
+            return None
+        layered.update(_rows_to_env_map(base_rows))
+
+    rows = _collect_run_rows(target_vault, server_url, api_token)
+    if rows is None:
+        return None
+    layered.update(_rows_to_env_map(rows))
+    return layered
+
+
 @click.command(context_settings={"ignore_unknown_options": True})
 @click.option("--vault", "-v", "vault_name", default=None, help="Vault to inject secrets from.")
 @click.option("--project", default=None, help="Project name (use with --env).")
 @click.option("--env", "env_name", default=None, help="Environment name (use with --project).")
+@click.option(
+    "--base-vault",
+    "base_vaults",
+    multiple=True,
+    help="Base vault(s) loaded before the target vault (target overrides base).",
+)
+@click.option(
+    "--fallback-env",
+    default=None,
+    help="Lowest-priority fallback .env file path or environment name in --project.",
+)
 @click.option("--server", "server_url", default=None, help="Sinduk Relay API URL (or SINDUK_SYNC_SERVER).")
 @click.option("--token", "api_token", default=None, help="Sinduk Relay API bearer token (or SINDUK_SYNC_TOKEN).")
 @click.option(
@@ -260,26 +540,60 @@ def _collect_run_rows(target_vault: str | None, server_url: str | None, api_toke
     default=False,
     help="Do not inherit the parent environment (keeps only PATH).",
 )
+@click.option(
+    "--interpolate/--no-interpolate",
+    default=True,
+    show_default=True,
+    help="Resolve ${VAR} secret references client-side in memory.",
+)
+@click.option(
+    "--strict-interpolate",
+    is_flag=True,
+    default=False,
+    help="Fail if a ${VAR} reference cannot be resolved.",
+)
 @click.argument("command", nargs=-1, type=click.UNPROCESSED, required=True)
 @click.pass_context
-def run(ctx, vault_name, project, env_name, server_url, api_token, clean_env, command):
+def run(
+    ctx,
+    vault_name,
+    project,
+    env_name,
+    base_vaults,
+    fallback_env,
+    server_url,
+    api_token,
+    clean_env,
+    interpolate,
+    strict_interpolate,
+    command,
+):
     """Decrypt secrets in memory and inject them into a child process environment."""
     target_vault = resolve_vault_target(vault_name, project, env_name)
     try:
-        rows = _collect_run_rows(target_vault, server_url, api_token)
+        layered = _collect_layered_secrets(
+            target_vault=target_vault,
+            project=project,
+            base_vaults=base_vaults,
+            fallback_env=fallback_env,
+            server_url=server_url,
+            api_token=api_token,
+        )
+        if layered is None:
+            return
+        parent_env = ({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}) if clean_env else os.environ.copy()
+        resolved = (
+            resolve_env_interpolation(layered, fallback=parent_env, strict=strict_interpolate)
+            if interpolate
+            else layered
+        )
     except Exception as e:
         raise click.ClickException(str(e))
-    if rows is None:
-        return
 
-    if clean_env:
-        child_env = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
-    else:
-        child_env = os.environ.copy()
-    for row in rows:
-        child_env[_safe_env_key(row["label"])] = str(row["secret"])
+    child_env = dict(parent_env)
+    child_env.update(resolved)
 
-    logger.info("Executing command with %d injected secret(s) (vault=%s)", len(rows), target_vault or "personal")
+    logger.info("Executing command with %d injected secret(s) (vault=%s)", len(resolved), target_vault or "personal")
     proc = subprocess.run(list(command), env=child_env, check=False)  # nosec B603
     ctx.exit(proc.returncode)
 

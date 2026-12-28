@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import urllib.parse
+from pathlib import Path
 import requests  # type: ignore
 import click
 
+from ..keychain import parse_duration
 from ..server_auth import hash_password
-from ..server_storage import ACL_PERMS, ORG_ROLES, PRINCIPAL_KINDS
+from ..server_storage import ACL_PERMS, ORG_ROLES, PRINCIPAL_KINDS, WEBHOOK_EVENTS
 from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
 
 _CONFIG_DIR = os.path.expanduser((os.environ.get("SINDUK_CONFIG_DIR") or "~/.config/sinduk").strip())
@@ -18,6 +20,8 @@ _MIN_PASSWORD_LENGTH = 8
 _ERR_PASSWORD_TOO_SHORT = f"Password must be at least {_MIN_PASSWORD_LENGTH} characters."
 _ORG_AUDIT_VAULT = "_org"
 _AUDIT_PRINCIPAL_PW = "org.principal.password"
+_OPT_SERVER_HELP = "Relay server URL."
+_OPT_TOKEN_HELP = "Bearer token."
 
 
 def _validate_relay_password(password: str | None) -> str | None:
@@ -360,11 +364,39 @@ def org_revoke_acl(vault_id: str, principal_id: str, server_url: str | None, tok
 
 @org.command("audit")
 @click.option("--limit", default=50, show_default=True, help="Maximum audit entries to show.")
-@click.option("--server", "server_url", default=None, help="Relay server URL.")
-@click.option("--token", default=None, help="Bearer token.")
-def org_audit(limit: int, server_url: str | None, token: str | None):
-    """Show Relay v2 ciphertext access and admin audit entries."""
+@click.option(
+    "--export",
+    "export_format",
+    type=click.Choice(["csv", "json"]),
+    default=None,
+    help="Export audit log in CSV or JSON format.",
+)
+@click.option("--output", "-o", "output_path", default=None, help="Write exported audit log to file.")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_audit(
+    limit: int, export_format: str | None, output_path: str | None, server_url: str | None, token: str | None
+):
+    """Show or export Relay v2 ciphertext access and admin audit entries."""
     base_url, headers = _resolve_relay_client(server_url, token)
+    if export_format:
+        resp = requests.get(
+            f"{base_url}/api/v2/org/audit/export",
+            params={"format": export_format, "limit": str(limit)},
+            headers=headers,
+            timeout=15,
+        )
+        if resp.status_code >= 400:
+            _handle_response(resp)
+        if output_path:
+            dest = Path(output_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(resp.text, encoding="utf-8")
+            click.echo(f"✅ Exported audit log ({export_format}) to {output_path}")
+            return
+        click.echo(resp.text, nl=False)
+        return
+
     resp = requests.get(
         f"{base_url}/api/v2/org/audit",
         params={"limit": limit},
@@ -377,6 +409,143 @@ def org_audit(limit: int, server_url: str | None, token: str | None):
             f"[{entry['timestamp']}] {entry['action']} vault={entry['vault_name']} "
             f"principal={entry.get('principal_id') or '-'} label={entry['token_label']} {entry.get('detail', '')}"
         )
+
+
+@org.group("token")
+def org_token():
+    """Manage Relay v2 bearer tokens, expiration, and IP CIDR allowlists."""
+
+
+@org_token.command("list")
+@click.option("--principal", "principal_id", default=None, help="Filter by principal ID.")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_token_list(principal_id: str | None, server_url: str | None, token: str | None):
+    """List Relay bearer tokens and their status, expiry, and allowed CIDRs."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    params = {"principal_id": principal_id} if principal_id else {}
+    resp = requests.get(f"{base_url}/api/v2/org/tokens", params=params, headers=headers, timeout=15)
+    data = _handle_response(resp)
+    tokens = data.get("tokens", [])
+    if not tokens:
+        click.echo("(No bearer tokens found)")
+        return
+    for tok in tokens:
+        cidrs = ",".join(tok.get("allowed_cidrs") or []) or "*"
+        exp = str(tok["expires_at"]) if tok.get("expires_at") else "never"
+        click.echo(
+            f"{tok['id']}  {tok['status']:8s}  {tok['principal_name']}  "
+            f"label={tok['name']}  exp={exp}  cidrs={cidrs}"
+        )
+
+
+@org_token.command("create")
+@click.argument("principal_id")
+@click.option("--label", default="api-token", show_default=True, help="Human label for this token.")
+@click.option("--ttl", default="", help="Optional lifetime (e.g. 1h, 7d, 30d; default never expires).")
+@click.option("--allowed-cidr", "allowed_cidrs", multiple=True, help="Restrict token to CIDR range (repeatable).")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_token_create(
+    principal_id: str,
+    label: str,
+    ttl: str,
+    allowed_cidrs: tuple[str, ...],
+    server_url: str | None,
+    token: str | None,
+):
+    """Issue a new bearer token for PRINCIPAL_ID with optional TTL and CIDR allowlists."""
+    ttl_seconds: int | None = None
+    if ttl.strip():
+        try:
+            ttl_seconds = parse_duration(ttl.strip())
+        except ValueError as e:
+            raise click.ClickException(str(e))
+    base_url, headers = _resolve_relay_client(server_url, token)
+    payload: dict = {"principal_id": principal_id, "label": label, "allowed_cidrs": list(allowed_cidrs)}
+    if ttl_seconds is not None:
+        payload["ttl_seconds"] = ttl_seconds
+    resp = requests.post(f"{base_url}/api/v2/org/tokens", json=payload, headers=headers, timeout=15)
+    data = _handle_response(resp)
+    info = data.get("token_info") or {}
+    click.echo(f"✅ Issued token {info.get('id')} for {info.get('principal_name')} (label={info.get('name')})")
+    click.echo(f"   Token (shown once): {data['token']}")
+
+
+@org_token.command("revoke")
+@click.argument("token_id")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_token_revoke(token_id: str, server_url: str | None, token: str | None):
+    """Revoke a single bearer token without offboarding its principal."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    t_q = urllib.parse.quote(token_id, safe="")
+    resp = requests.post(f"{base_url}/api/v2/org/tokens/{t_q}/revoke", headers=headers, timeout=15)
+    data = _handle_response(resp)
+    tok = data.get("token") or {}
+    click.echo(f"🚫 Revoked token {tok.get('id', token_id)} ({tok.get('name', '')}).")
+
+
+@org.group("webhook")
+def org_webhook():
+    """Manage metadata-only Relay webhooks."""
+
+
+@org_webhook.command("list")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_webhook_list(server_url: str | None, token: str | None):
+    """List configured metadata-only webhooks."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    resp = requests.get(f"{base_url}/api/v2/org/webhooks", headers=headers, timeout=15)
+    data = _handle_response(resp)
+    hooks = data.get("webhooks", [])
+    if not hooks:
+        click.echo("(No webhooks configured)")
+        return
+    for hook in hooks:
+        signed = "signed" if hook.get("has_signing_secret") else "unsigned"
+        click.echo(f"{hook['id']}  {','.join(hook.get('events', []))}  [{signed}]  {hook['url']}")
+
+
+@org_webhook.command("create")
+@click.argument("url")
+@click.option(
+    "--events",
+    default=",".join(WEBHOOK_EVENTS),
+    show_default=True,
+    help="Comma-separated metadata events to subscribe to.",
+)
+@click.option("--secret", "signing_secret", default="", help="Optional HMAC-SHA256 signing secret.")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_webhook_create(
+    url: str,
+    events: str,
+    signing_secret: str,
+    server_url: str | None,
+    token: str | None,
+):
+    """Register a metadata-only webhook endpoint."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    payload = {"url": url, "events": events, "signing_secret": signing_secret}
+    resp = requests.post(f"{base_url}/api/v2/org/webhooks", json=payload, headers=headers, timeout=15)
+    data = _handle_response(resp)
+    hook = data["webhook"]
+    click.echo(f"✅ Created webhook {hook['id']} -> {hook['url']} ({', '.join(hook['events'])})")
+
+
+@org_webhook.command("delete")
+@click.argument("webhook_id")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_webhook_delete(webhook_id: str, server_url: str | None, token: str | None):
+    """Delete a configured webhook by ID."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    w_q = urllib.parse.quote(webhook_id, safe="")
+    resp = requests.delete(f"{base_url}/api/v2/org/webhooks/{w_q}", headers=headers, timeout=15)
+    _handle_response(resp)
+    click.echo(f"🗑️ Deleted webhook {webhook_id}.")
 
 
 @org.command("offboard")

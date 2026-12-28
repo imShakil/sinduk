@@ -17,7 +17,7 @@ const overflow = () => document.documentElement.scrollWidth - innerWidth;
   for (const theme of ['dark','light']) {
     const a=await start(theme), p=a.p; await p.goto(R+'/admin'); ok(await p.evaluate(()=>document.documentElement.dataset.theme)===theme, `admin follows the system ${theme} theme`);
     await p.fill('#tokenInput',tok); await p.keyboard.press('Enter'); await p.waitForSelector('text=Bob Rahman'); await a.shot(`2-admin-${theme}`); const low=[];
-    for (const t of ['people','offboarding','devices','acls','audit']) { await p.click(`[data-tab=${t}]`); low.push(...await p.evaluate(contrast)); }
+    for (const t of ['people','offboarding','devices','acls','tokens','webhooks','audit']) { await p.click(`[data-tab=${t}]`); low.push(...await p.evaluate(contrast)); }
     await p.click('[data-tab=people]'); await p.click('#addPrincipalBtn'); await p.waitForTimeout(250); low.push(...await p.evaluate(contrast)); await a.shot(`3-add-${theme}`); await p.keyboard.press('Escape');
     await p.click('[data-tab=offboarding]'); if(theme==='dark') await a.shot('2-admin-offboarding'); ok(!low.length, `admin ${theme} contrast ${[...new Set(low)].slice(0,6).join('; ')}`);
     await p.setViewportSize({width:390,height:800}); await p.click('[data-tab=people]'); ok(await p.evaluate(overflow)<=0, `admin ${theme} fits a phone`); if(theme==='light') await a.shot('2-admin-phone');
