@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Join a Sinduk relay</title>
+  <link rel="icon" type="image/svg+xml" href="/join/assets/logo.svg" />
+  <link rel="stylesheet" href="/join/assets/ui.css" />
+  <link rel="stylesheet" href="/join/assets/join_view.css" />
+</head>
+<body>
+  <main class="join-card">
+    <img src="/join/assets/logo.svg" alt="Sinduk" width="32" height="32" />
+    <h1 id="joinTitle">Checking your invite…</h1>
+    <p id="joinIntro"></p>
+    <div id="joinError" class="alert alert-error hidden" role="alert"></div>
+    <ol id="joinSteps" class="hidden">
+      <li>
+        <h2>Install Sinduk</h2>
+        <p>Skip this if you already have it. It needs Python 3.10 or newer.</p>
+        <div class="join-command"><code id="installCommand">pipx install "sinduk[web]"</code><button type="button" class="btn btn-ghost btn-sm" data-copy="installCommand">Copy</button></div>
+      </li>
+      <li>
+        <h2>Run this in a terminal</h2>
+        <p>It sets up Sinduk on this computer and connects you. The link works once, so don't share it.</p>
+        <div class="join-command"><code id="joinCommand"></code><button type="button" class="btn btn-primary btn-sm" data-copy="joinCommand">Copy</button></div>
+      </li>
+      <li id="joinVaultStep">
+        <h2>Read out your safety code</h2>
+        <p>The command shows a safety code. A vault admin compares it with you, then you can open <strong id="joinVaults"></strong>.</p>
+      </li>
+    </ol>
+  </main>
+  <script src="/join/assets/join_view.js"></script>
+</body>
+</html>

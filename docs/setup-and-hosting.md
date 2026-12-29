@@ -232,29 +232,26 @@ Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/ad
 
 ### Onboarding a Teammate (Bob)
 
-1. **Bob** installs `sinduk`, runs `sinduk init` and `sinduk team init`, and shares his public identity:
+1. **Org Admin** creates an invite with Bob's name, role and vaults, and sends him the link. It works once and expires after 7 days unless you choose otherwise:
    ```bash
-   sinduk team id --copy
-   # Outputs: sinduk_id_...
+   curl -X POST https://relay.example.com/api/v2/org/invites \
+     -H "Authorization: Bearer $SINDUK_SYNC_TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "Bob", "email": "bob@example.com", "org_role": "member", "vaults": [{"vault_id": "app/prod", "perm": "write"}]}'
    ```
-2. **Org Admin** opens `/admin`, chooses **Add**, enters Bob's name and email (or copies the one-time connect command) and gives them access to `app/prod`. If Bob uses SSO or password login, he connects with `sinduk login --server https://relay.example.com --sso` (or runs the one-time `sinduk sync config set ...` command):
+   Bob can also sign in with SSO using that email. Set `SINDUK_PUBLIC_URL` on the relay so links use its public address.
+2. **Bob** opens the link, installs Sinduk, and runs the command it shows:
    ```bash
-   sinduk login --server https://relay.example.com --sso
-   # Or if given a static token:
-   sinduk sync config set --server https://relay.example.com --token <bob-sinduk_tok>
+   sinduk join "https://relay.example.com/join/inv_...#..."
    ```
-   (From a terminal: `sinduk org add-principal --name Bob --email bob@example.com`, then `sinduk org grant-acl app/prod <bob_principal_id> write`.)
-3. **Vault Admin** adds Bob cryptographically (verifying his safety code):
-   ```bash
-   sinduk team add-member app/prod --id <bob_sinduk_id> --role editor
-   sinduk sync push app/prod
-   ```
+   This sets up Sinduk if needed, connects him for 30 days (a relay password or SSO renews that), asks for his vaults, and shows his **safety code**.
+3. **Vault Admin** opens `sinduk web`, then the vault's **Team → Request Inbox**, compares the safety code with Bob in person or on a call, and clicks **Approve & Sign**.
 4. **Bob** pulls and uses the vault:
    ```bash
    sinduk sync pull app/prod
-   sinduk env diff app dev prod
    sinduk run --project app --env prod -- pytest
    ```
+
+Without an invite, Bob can send his ID (`sinduk team id --copy`) to the vault admin, who runs `sinduk team add-member app/prod --id <bob_sinduk_id> --role editor` and `sinduk sync push app/prod`. He then connects with a token from `/admin` or `sinduk login`.
 
 ---
 

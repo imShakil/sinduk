@@ -17,6 +17,7 @@ from .commands.env import project, env, run, identity, history, rollback, compac
 from .commands.device import device, recovery
 from .commands.browser import browser
 from .commands.k8s import k8s
+from .commands.join import join
 from .commands.login import login, logout
 from .commands.scan import scan
 from .commands.send import send
@@ -121,6 +122,7 @@ cli.add_command(device)
 cli.add_command(recovery)
 
 # Relay Authentication (Phase 6)
+cli.add_command(join)
 cli.add_command(login)
 cli.add_command(logout)
 
