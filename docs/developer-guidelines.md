@@ -105,6 +105,8 @@ python -m build && pip install dist/sinduk-*.whl  # Build & test
 git tag v3.0.0-beta.1 && git push origin v3.0.0-beta.1  # tests, then PyPI, Docker Hub and a GitHub release
 ```
 
+Tags without a suffix (`v3.4.0`) also submit the browser extension to its stores: see [Browser Extension Releases](extension-releases.md).
+
 ## Git Workflow
 
 **Branches**: `feature/`, `fix/`, `docs/`, `refactor/` | **Commits**: `type(scope): description`

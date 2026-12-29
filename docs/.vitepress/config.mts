@@ -74,6 +74,7 @@ export default defineConfig({
         items: [
           { text: 'CLI Command Reference', link: '/reference/cli' },
           { text: 'Chrome Web Store Guide', link: '/chrome-web-store' },
+          { text: 'Extension Releases', link: '/extension-releases' },
           { text: 'Developer Guidelines', link: '/developer-guidelines' },
         ],
       },

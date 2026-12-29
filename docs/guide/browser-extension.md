@@ -9,7 +9,7 @@ The Sinduk browser extension bridges **Chrome, Edge, Brave, and Firefox** direct
 3. Register the local Native Messaging manifest (`com.sinduk.host`):
 
 ```sh
-# Chrome / Edge / Brave
+# Chrome (use --edge for Edge, --brave for Brave)
 sinduk browser install-host --chrome --extension-id <EXTENSION_ID>
 
 # Firefox
