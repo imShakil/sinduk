@@ -309,7 +309,18 @@ def test_browser_cli_install_uninstall_and_extension_manifest(tmp_path):
 
 
 def test_start_web_ui_action(tmp_path, monkeypatch):
+    import socket
+
+    from sinduk.browser_host import _is_tcp_port_open
     from sinduk.commands import web as web_cmd
+
+    # 0. Real TCP loopback probe (bound socket -> True, closed ephemeral port -> False)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        open_port = srv.getsockname()[1]
+        assert _is_tcp_port_open("127.0.0.1", open_port) is True
+    assert _is_tcp_port_open("127.0.0.1", open_port) is False
 
     host = BrowserHost()
 
@@ -364,6 +375,36 @@ def test_start_web_ui_action(tmp_path, monkeypatch):
         assert started["pid"] == 4242
         assert started["url"] == f"http://127.0.0.1:{web_cmd.WEB_DEFAULT_PORT}"
         mock_popen.assert_called_once()
+
+    # 5. Exited-early child raises clear RuntimeError & clears state files
+    class _DeadProc:
+        pid = 4343
+
+        @staticmethod
+        def poll():
+            return 1
+
+    with (
+        patch("sinduk.browser_host._is_tcp_port_open", return_value=False),
+        patch("sinduk.browser_host.subprocess.Popen", return_value=_DeadProc()),
+        patch("sinduk.browser_host.time.sleep"),
+    ):
+        dead_res = host.handle_request({"action": "start_web_ui"})
+        assert dead_res["ok"] is False
+        assert "exited early" in dead_res["error"]
+
+    # 6. Slow-starting child that doesn't open port within 3s returns started=True, running=False
+    ticks = iter([100.0, 101.0, 104.0])
+    slow_host = BrowserHost(clock=lambda: next(ticks))
+    with (
+        patch("sinduk.browser_host._is_tcp_port_open", return_value=False),
+        patch("sinduk.browser_host.subprocess.Popen", return_value=_FakeProc()),
+        patch("sinduk.browser_host.time.sleep"),
+    ):
+        slow_res = slow_host.handle_request({"action": "start_web_ui"})
+        assert slow_res["ok"] is True
+        assert slow_res["started"] is True
+        assert slow_res["running"] is False
 
 
 def test_phase9_modules_import_without_flask():

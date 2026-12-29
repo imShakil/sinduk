@@ -12,7 +12,7 @@ import sys
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from cryptography.fernet import Fernet
 
@@ -39,6 +39,8 @@ HOST_NAME = "com.sinduk.host"
 DEFAULT_IDLE_LOCK_SECONDS = 900
 MAX_NATIVE_MESSAGE_BYTES = 1024 * 1024
 _WRITABLE_ROLES = frozenset({"admin", "editor"})
+_ERR_ITEM_ID_REQUIRED = "Item id is required."
+_LOCAL_WEB_SCHEME = "http"
 _TWO_PART_TLDS = frozenset(
     {
         "co.uk",
@@ -162,77 +164,81 @@ def _build_ssh_fields(raw_secret: str, raw_dict: dict[str, Any] | None) -> dict[
     }
 
 
+def _str_opt(req: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        val = req.get(key)
+        if val is not None and val != "":
+            return str(val)
+    return ""
+
+
+def _build_ssh_payload(req: dict[str, Any], meta: dict[str, Any]) -> str:
+    base_ssh = serialize_ssh_secret(
+        _str_opt(req, "ssh_user"),
+        _str_opt(req, "ssh_host"),
+        int(req.get("ssh_port") or 22),
+        _str_opt(req, "ssh_key_path"),
+        _str_opt(req, "ssh_opts"),
+        _str_opt(req, "password", "secret"),
+    )
+    return merge_secret_metadata(
+        base_ssh,
+        "ssh",
+        notes=meta["notes"],
+        tags=meta["tags"],
+        folder=meta["folder"],
+        uris=meta["uris"],
+        expires_at=meta["expires_at"],
+    )
+
+
 def _serialize_item_fields(req: dict[str, Any]) -> tuple[str, str]:
-    item_type = str(req.get("type") or "password").strip().lower()
+    item_type = _str_opt(req, "type").strip().lower() or "password"
     if item_type not in ("password", "token", "ssh", "note"):
         raise ValueError(f"Unsupported secret type: {item_type!r}")
 
-    notes = str(req.get("notes") or "")
-    tags = req.get("tags") or []
-    folder = str(req.get("folder") or "")
-    uris = req.get("uris") or ([req["domain"]] if req.get("domain") else [])
-    totp = str(req.get("totp") or "")
-    expires_at = req.get("expires_at")
+    domain = _str_opt(req, "domain")
+    meta: dict[str, Any] = {
+        "notes": _str_opt(req, "notes"),
+        "tags": req.get("tags") or [],
+        "folder": _str_opt(req, "folder"),
+        "uris": req.get("uris") or ([domain] if domain else []),
+        "totp": _str_opt(req, "totp"),
+        "expires_at": req.get("expires_at"),
+    }
 
     if item_type == "password":
         payload = serialize_password_secret(
-            str(req.get("username") or ""),
-            str(req.get("password") or req.get("secret") or ""),
-            str(req.get("domain") or ""),
-            notes=notes,
-            tags=tags,
-            folder=folder,
-            uris=uris,
-            expires_at=expires_at,
-            totp=totp,
+            _str_opt(req, "username"),
+            _str_opt(req, "password", "secret"),
+            domain,
+            **meta,
         )
         return payload, "password"
 
     if item_type == "note":
         payload = serialize_note_secret(
-            str(req.get("notes") or req.get("secret") or ""),
-            tags=tags,
-            folder=folder,
-            expires_at=expires_at,
+            _str_opt(req, "notes", "secret"),
+            tags=meta["tags"],
+            folder=meta["folder"],
+            expires_at=meta["expires_at"],
         )
         return payload, "note"
 
     if item_type == "ssh":
-        base_ssh = serialize_ssh_secret(
-            str(req.get("ssh_user") or ""),
-            str(req.get("ssh_host") or ""),
-            int(req.get("ssh_port") or 22),
-            str(req.get("ssh_key_path") or ""),
-            str(req.get("ssh_opts") or ""),
-            str(req.get("password") or req.get("secret") or ""),
-        )
-        return (
-            merge_secret_metadata(
-                base_ssh,
-                "ssh",
-                notes=notes,
-                tags=tags,
-                folder=folder,
-                uris=uris,
-                expires_at=expires_at,
-            ),
-            "ssh",
-        )
+        return _build_ssh_payload(req, meta), "ssh"
 
-    base_tok = serialize_token_secret(
-        str(req.get("secret") or req.get("token") or ""),
-        str(req.get("token_id") or ""),
-    )
+    base_tok = serialize_token_secret(_str_opt(req, "secret", "token"), _str_opt(req, "token_id"))
     return (
         merge_secret_metadata(
             base_tok,
             "token",
-            notes=notes,
-            tags=tags,
-            folder=folder,
-            uris=uris,
-            expires_at=expires_at,
-            totp=totp,
+            notes=meta["notes"],
+            tags=meta["tags"],
+            folder=meta["folder"],
+            uris=meta["uris"],
+            expires_at=meta["expires_at"],
+            totp=meta["totp"],
         ),
         "token",
     )
@@ -512,7 +518,7 @@ class BrowserHost:
         vault_name = str(req.get("vault") or "personal").strip() or "personal"
         item_id = str(req.get("id") or "").strip()
         if not item_id:
-            raise ValueError("Item id is required.")
+            raise ValueError(_ERR_ITEM_ID_REQUIRED)
         payload, item_type = _serialize_item_fields(req)
         auto_push = bool(req.get("auto_push", True))
 
@@ -530,7 +536,7 @@ class BrowserHost:
         vault_name = str(req.get("vault") or "personal").strip() or "personal"
         item_id = str(req.get("id") or "").strip()
         if not item_id:
-            raise ValueError("Item id is required.")
+            raise ValueError(_ERR_ITEM_ID_REQUIRED)
         auto_push = bool(req.get("auto_push", True))
 
         if vault_name == "personal":
@@ -547,7 +553,7 @@ class BrowserHost:
         vault_name = str(req.get("vault") or "personal").strip() or "personal"
         item_id = str(req.get("id") or "").strip()
         if not item_id:
-            raise ValueError("Item id is required.")
+            raise ValueError(_ERR_ITEM_ID_REQUIRED)
         if vault_name == "personal":
             item = store.get_secret_by_id(item_id)
         else:
@@ -571,15 +577,16 @@ class BrowserHost:
     def _cmd_start_web_ui(self, req: dict[str, Any]) -> dict[str, Any]:
         from .commands import web as web_cmd
 
-        raw_url = str(req.get("url") or "").strip() or f"http://127.0.0.1:{web_cmd.WEB_DEFAULT_PORT}"
+        default_url = urlunparse((_LOCAL_WEB_SCHEME, f"127.0.0.1:{web_cmd.WEB_DEFAULT_PORT}", "", "", "", ""))
+        raw_url = str(req.get("url") or "").strip() or default_url
         parsed = urlparse(raw_url)
         host = (parsed.hostname or "").strip()
         port = parsed.port or web_cmd.WEB_DEFAULT_PORT
-        if parsed.scheme != "http" or not host or not web_cmd._is_loopback_host(host):
+        if parsed.scheme != _LOCAL_WEB_SCHEME or not host or not web_cmd._is_loopback_host(host):
             return {"url": raw_url, "started": False, "running": False, "reason": "external_url"}
 
         host_fmt = f"[{host}]" if ":" in host else host
-        target_url = f"http://{host_fmt}:{port}"
+        target_url = urlunparse((_LOCAL_WEB_SCHEME, f"{host_fmt}:{port}", "", "", "", ""))
         if _is_tcp_port_open(host, port):
             return {"url": target_url, "started": False, "running": True}
 
@@ -660,11 +667,12 @@ def serve_stdio(host: BrowserHost | None = None, stdin: Any = None, stdout: Any 
         try:
             req = read_native_message(in_stream)
         except EOFError:
-            return 0
+            break
         if req is None:
-            return 0
+            break
         resp = active_host.handle_request(req)
         write_native_message(out_stream, resp)
+    return 0
 
 
 def main() -> int:
