@@ -1,9 +1,11 @@
 """Tests for Relay Admin Phase R2 (#230 / #231, #232): Vaults, Sends, Audit Filters & Webhook Ping."""
 
 import base64
+import hashlib
 import json
 import secrets
 import struct
+import time
 
 import pytest
 import requests as http_requests
@@ -163,3 +165,39 @@ def test_admin_console_r2_markup(relay_ctx):
     js = client.get("/admin/assets/relay_admin.js").get_data(as_text=True)
     for symbol in ("/api/v2/org/vaults", "/api/v2/org/sends", "testWebhook", "revokeSend", "refreshAuditOnly"):
         assert symbol in js
+
+
+def test_invite_and_join_request_for_vault_with_slash(relay_ctx):
+    client, _meta, owner = relay_ctx
+    owner_h = {"Authorization": f"Bearer {owner['token']}"}
+    base = "/api/v2/vaults/app%2Fprod"
+    secret_hash = hashlib.sha256(b"s3cret").hexdigest()
+
+    r_inv = client.post(
+        f"{base}/invites",
+        headers=owner_h,
+        json={"invite_id": "inv_1", "secret_hash": secret_hash, "expires_at": int(time.time()) + 600},
+    )
+    assert r_inv.status_code == 201, r_inv.get_json()
+
+    r_join = client.post(
+        f"{base}/join-requests",
+        json={
+            "invite_id": "inv_1",
+            "secret": "s3cret",
+            "user_id": "sdk_bob",
+            "name": "Bob",
+            "sinduk_id": "sinduk_id_bob",
+            "safety_code": "1234",
+        },
+    )
+    assert r_join.status_code == 201, r_join.get_json()
+    request_id = r_join.get_json()["request"]["id"]
+
+    listed = client.get(f"{base}/join-requests", headers=owner_h).get_json()
+    assert listed["vault_id"] == "app/prod"
+    assert [r["id"] for r in listed["requests"]] == [request_id]
+
+    r_res = client.post(f"{base}/join-requests/{request_id}/resolve", headers=owner_h, json={"status": "approved"})
+    assert r_res.status_code == 200
+    assert r_res.get_json()["request"]["status"] == "approved"

@@ -27,6 +27,15 @@ Versions follow [Semantic Versioning](https://semver.org).
     `Backup → Passkey` + lock screen button), removed deprecated `short` (`linklyhq.py`) & `ai` commands, added header
     `vault_id` check in `sinduk/core/bundle.py`, and documented crypto readiness in `docs/CRYPTO_REVIEW.md`.
 
+### Fixed
+
+- Relay `/admin` shows only a sign-in card while signed out, reloads only what an action changed, and keeps the session
+  and data when a reload fails (such as on the rate limit). A revoked or expired token now clears the console.
+- Relay `/admin` offers "Complete without proof" only when a signed removal is missing, not after any error.
+- Relay `/admin` no longer offers **Approve** on join requests: it added nobody and used up the invite. A vault admin
+  approves them with `sinduk team approve`. For add/remove member requests the button is now **Mark done**.
+- Vault invites and join requests work for vault names containing a slash, such as `app/prod`.
+
 ## 3.2.0 (unreleased)
 
 ### Added

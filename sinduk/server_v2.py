@@ -1111,21 +1111,21 @@ def _handle_resolve_join_request(store: SyncServerV2Store, vault_id: str, reques
 
 
 def _register_invite_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) -> None:
-    @app.route("/api/v2/vaults/<vault_id>/invites", methods=["POST"])
+    @app.route("/api/v2/vaults/<path:vault_id>/invites", methods=["POST"])
     @require_auth
     def create_invite_route(vault_id: str):
         return _handle_create_invite(store, vault_id)
 
-    @app.route("/api/v2/vaults/<vault_id>/join-requests", methods=["POST"])
+    @app.route("/api/v2/vaults/<path:vault_id>/join-requests", methods=["POST"])
     def submit_join_request_route(vault_id: str):
         return _handle_submit_join_request(store, vault_id)
 
-    @app.route("/api/v2/vaults/<vault_id>/join-requests", methods=["GET"])
+    @app.route("/api/v2/vaults/<path:vault_id>/join-requests", methods=["GET"])
     @require_auth
     def list_join_requests_route(vault_id: str):
         return _handle_list_join_requests(store, vault_id)
 
-    @app.route("/api/v2/vaults/<vault_id>/join-requests/<request_id>/resolve", methods=["POST"])
+    @app.route("/api/v2/vaults/<path:vault_id>/join-requests/<request_id>/resolve", methods=["POST"])
     @require_auth
     def resolve_join_request_route(vault_id: str, request_id: str):
         return _handle_resolve_join_request(store, vault_id, request_id)

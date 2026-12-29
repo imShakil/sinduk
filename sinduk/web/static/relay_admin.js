@@ -13,12 +13,30 @@ let cachedHealth = {};
 let auditLimit = 100;
 let canManageOrg = false;
 let me = {};
+let cachedOffboarding = [];
+let cachedRequests = {};
+let cachedWebhooks = [];
+let webhookEvents = null;
+let connected = false;
+let stale = false;
 
+const BANNER_CLASSES = { ok: "alert-success", warn: "alert-warn", err: "alert-error" };
+
+/** Messages go to the sign-in card while signed out, and to the console banner otherwise. */
 function showBanner(kind, message) {
-  const b = document.getElementById("banner");
-  const msg = document.getElementById("bannerMsg");
-  b.className = "alert banner show " + (kind === "ok" ? "alert-success" : "alert-error");
-  msg.textContent = message;
+  if (!connected) {
+    const box = document.getElementById("authMsg");
+    box.className = "alert " + BANNER_CLASSES[kind];
+    box.textContent = message;
+    return;
+  }
+  document.getElementById("banner").className = "alert banner show " + BANNER_CLASSES[kind];
+  document.getElementById("bannerMsg").textContent = message;
+}
+
+function hideBanner() {
+  document.getElementById("banner").classList.remove("show");
+  document.getElementById("authMsg").classList.add("hidden");
 }
 
 function textCell(value, mono = false) {
@@ -91,8 +109,14 @@ async function api(path, opts = {}) {
   if (adminToken && !headers.Authorization) headers.Authorization = "Bearer " + adminToken;
   const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
-  return data;
+  if (res.ok) return data;
+  let message = data.error || ("HTTP " + res.status);
+  if (data.retry_after) message += `. Try again in ${data.retry_after} s`;
+  if (res.status === 401 && connected && headers.Authorization === "Bearer " + adminToken) {
+    message = "Your session has ended. Sign in again.";
+    endSession("err", message);
+  }
+  throw Object.assign(new Error(message), { status: res.status });
 }
 
 function principalNameCell(x) {
@@ -131,22 +155,22 @@ function principalActionsCell(x, canOffboard, canManagePrincipal, canSetPassword
 }
 
 function setConnectedUI(who) {
-  const badge = document.getElementById("connBadge");
-  badge.className = "badge badge-ok";
-  badge.textContent = "Connected";
+  if (!connected) {
+    hideBanner();
+    document.getElementById("tokenInput").value = "";
+    document.getElementById("loginPassword").value = "";
+  }
+  connected = true;
   document.getElementById("statusText").textContent = `${who.name} (${ROLES[who.org_role] || "no role"})`;
-  document.getElementById("authCard")?.classList.add("hidden");
-  document.getElementById("logoutBtn")?.classList.remove("hidden");
+  document.getElementById("authScreen").classList.add("hidden");
+  document.getElementById("console").classList.remove("hidden");
 }
 
-function setSignedOutUI(statusMsg = "Enter an org admin token or sign in to connect") {
+function setStale(isStale) {
+  stale = isStale;
   const badge = document.getElementById("connBadge");
-  badge.className = "badge badge-warn";
-  badge.textContent = "Not connected";
-  document.getElementById("statusText").textContent = statusMsg;
-  document.getElementById("addPrincipalBtn").disabled = true;
-  document.getElementById("authCard")?.classList.remove("hidden");
-  document.getElementById("logoutBtn")?.classList.add("hidden");
+  badge.className = "badge " + (isStale ? "badge-warn" : "badge-ok");
+  badge.textContent = isStale ? "Out of date" : "Connected";
 }
 
 const byName = (a, b) => a.localeCompare(b);
@@ -453,14 +477,16 @@ function renderWebhookEventCheckboxes(supportedEvents) {
   );
 }
 
+/** The relay holds no vault key, so nothing here can add or remove a member: a vault admin has to sign that. */
 function requestActionsCell(item, canManage) {
   const td = document.createElement("td");
   if (!canManage || item.status !== "pending") return td;
   const wrap = UI.el("div", { className: "row-actions" });
-  wrap.append(
-    UI.button("Approve", "btn-ghost btn-xs", () => resolveRelayRequest(item, "approved")),
-    UI.button("Reject", "btn-danger btn-xs", () => resolveRelayRequest(item, "rejected"))
-  );
+  // Marking a join request approved would hide it from `sinduk team approve` and waste its invite (#243)
+  if (item._kind !== "join") {
+    wrap.append(UI.button("Mark done", "btn-ghost btn-xs", () => resolveRelayRequest(item, "approved")));
+  }
+  wrap.append(UI.button("Reject", "btn-danger btn-xs", () => resolveRelayRequest(item, "rejected")));
   td.append(wrap);
   return td;
 }
@@ -502,94 +528,132 @@ function renderRequests(reqData, canManage) {
   );
 }
 
-async function refreshAuditOnly() {
-  if (!adminToken) return;
-  try {
-    const au = await api("/api/v2/org/audit?" + buildAuditQueryString(auditLimit));
-    cachedAudit = au.audit || [];
-    document.getElementById("cntAudit").textContent = String(cachedAudit.length);
-    renderAudit();
-  } catch (err) { showBanner("err", err.message); }
+/** Everything the console shows. An action reloads only what it changed: the relay limits requests per minute. */
+const SOURCES = {
+  me: { load: () => api("/api/v2/auth/verify"), store: (d) => { me = d; } },
+  people: { load: () => api("/api/v2/org/principals"), store: (d) => { cachedPeople = d.principals || []; } },
+  offboarding: { load: () => api("/api/v2/org/offboarding"), store: (d) => { cachedOffboarding = d.offboarding || []; } },
+  devices: { load: () => api("/api/v2/org/devices"), store: (d) => { cachedDevices = d.devices || []; } },
+  acls: { load: () => api("/api/v2/org/acl"), store: (d) => { cachedAcls = d.acl || []; } },
+  vaults: { load: () => api("/api/v2/org/vaults"), store: (d) => { cachedVaults = d.vaults || []; } },
+  requests: { load: () => api("/api/v2/org/requests"), store: (d) => { cachedRequests = d; } },
+  tokens: { load: () => api("/api/v2/org/tokens"), store: (d) => { cachedTokens = d.tokens || []; } },
+  webhooks: {
+    load: () => api("/api/v2/org/webhooks"),
+    store: (d) => { cachedWebhooks = d.webhooks || []; webhookEvents = d.supported_events; },
+  },
+  audit: {
+    load: () => api("/api/v2/org/audit?" + buildAuditQueryString(auditLimit)),
+    store: (d) => { cachedAudit = d.audit || []; },
+  },
+  sends: { load: () => api("/api/v2/org/sends"), store: (d) => { cachedSends = d.sends || []; } },
+  health: {
+    load: () => fetch("/api/v2/health").then((r) => r.json()).catch(() => ({})),
+    store: (d) => { cachedHealth = d || {}; },
+  },
+  authMethods: {
+    load: () => fetch("/api/v2/auth/methods").then((r) => r.json()).catch(() => ({})),
+    store: (d) => { cachedAuthMethods = d || {}; },
+  },
+};
+
+function renderAll() {
+  setConsolePermissions(me.org_role === "owner" || me.org_role === "org_admin");
+  renderPickers(cachedAcls);
+  renderWebhookEventCheckboxes(webhookEvents);
+  const counts = {
+    statPrincipals: cachedPeople.filter((x) => x.active).length,
+    statOffboarding: cachedOffboarding.filter((x) => x.status === "pending").length,
+    statDevices: cachedDevices.filter((x) => x.status === "active").length,
+    statAcls: cachedAcls.length,
+    cntPeople: cachedPeople.length,
+    cntOffboard: cachedOffboarding.length,
+    cntDevices: cachedDevices.length,
+    cntAcls: cachedAcls.length,
+    cntVaults: cachedVaults.length,
+    cntTokens: cachedTokens.length,
+    cntWebhooks: cachedWebhooks.length,
+    cntAudit: cachedAudit.length,
+    cntSends: cachedSends.length,
+  };
+  for (const [id, n] of Object.entries(counts)) document.getElementById(id).textContent = String(n);
+  renderPrincipals(cachedPeople, cachedAcls, canManageOrg);
+  renderOffboarding(cachedOffboarding, canManageOrg);
+  renderDevices(cachedDevices, canManageOrg);
+  renderAcls(cachedAcls, canManageOrg);
+  renderVaults(cachedVaults, canManageOrg);
+  renderRequests(cachedRequests, canManageOrg);
+  renderTokens(cachedTokens, canManageOrg);
+  renderWebhooks(cachedWebhooks, canManageOrg);
+  renderAudit();
+  renderServerPanel(cachedSends, canManageOrg);
 }
 
-async function refreshAll() {
+/** Reload the named sources. doneMessage reports the action that made the reload necessary. */
+async function refresh(keys, doneMessage = "") {
   if (!adminToken) return;
+  const token = adminToken;
   try {
-    const [who, p, o, d, a, v, rq, tk, wh, au, sd, h, am] = await Promise.all([
-      api("/api/v2/auth/verify"),
-      api("/api/v2/org/principals"),
-      api("/api/v2/org/offboarding"),
-      api("/api/v2/org/devices"),
-      api("/api/v2/org/acl"),
-      api("/api/v2/org/vaults"),
-      api("/api/v2/org/requests"),
-      api("/api/v2/org/tokens"),
-      api("/api/v2/org/webhooks"),
-      api("/api/v2/org/audit?" + buildAuditQueryString(auditLimit)),
-      api("/api/v2/org/sends"),
-      fetch("/api/v2/health").then((r) => r.json()).catch(() => ({})),
-      fetch("/api/v2/auth/methods").then((r) => r.json()).catch(() => ({})),
-    ]);
-    me = who;
-    const principals = p.principals || [];
-    cachedPeople = principals;
-    const offboarding = o.offboarding || [];
-    cachedDevices = d.devices || [];
-    const acls = a.acl || [];
-    cachedAcls = acls;
-    cachedVaults = v.vaults || [];
-    cachedTokens = tk.tokens || [];
-    const webhooks = wh.webhooks || [];
-    cachedAudit = au.audit || [];
-    cachedSends = sd.sends || [];
-    cachedHealth = h || {};
-    cachedAuthMethods = am || {};
-    canManageOrg = me.org_role === "owner" || me.org_role === "org_admin";
-    setConsolePermissions(canManageOrg);
-    renderPickers(acls);
-    renderWebhookEventCheckboxes(wh.supported_events);
-    setConnectedUI(me);
-
-    document.getElementById("statPrincipals").textContent = String(principals.filter((x) => x.active).length);
-    document.getElementById("statOffboarding").textContent = String(offboarding.filter((x) => x.status === "pending").length);
-    document.getElementById("statDevices").textContent = String(cachedDevices.filter((x) => x.status === "active").length);
-    document.getElementById("statAcls").textContent = String(acls.length);
-
-    document.getElementById("cntPeople").textContent = String(principals.length);
-    document.getElementById("cntOffboard").textContent = String(offboarding.length);
-    document.getElementById("cntDevices").textContent = String(cachedDevices.length);
-    document.getElementById("cntAcls").textContent = String(acls.length);
-    document.getElementById("cntVaults").textContent = String(cachedVaults.length);
-    document.getElementById("cntTokens").textContent = String(cachedTokens.length);
-    document.getElementById("cntWebhooks").textContent = String(webhooks.length);
-    document.getElementById("cntAudit").textContent = String(cachedAudit.length);
-    document.getElementById("cntSends").textContent = String(cachedSends.length);
-
-    renderPrincipals(principals, acls, canManageOrg);
-    renderOffboarding(offboarding, canManageOrg);
-    renderDevices(cachedDevices, canManageOrg);
-    renderAcls(acls, canManageOrg);
-    renderVaults(cachedVaults, canManageOrg);
-    renderRequests(rq, canManageOrg);
-    renderTokens(cachedTokens, canManageOrg);
-    renderWebhooks(webhooks, canManageOrg);
-    renderAudit();
-    renderServerPanel(cachedSends, canManageOrg);
+    const loaded = await Promise.all(keys.map((key) => SOURCES[key].load()));
+    if (token !== adminToken) return; // signed out meanwhile
+    keys.forEach((key, i) => SOURCES[key].store(loaded[i]));
   } catch (err) {
-    const badge = document.getElementById("connBadge");
-    badge.className = "badge badge-bad";
-    badge.textContent = "Not connected";
-    document.getElementById("statusText").textContent = err.message;
-    setConsolePermissions(false);
-    document.getElementById("exportAuditCsvBtn").disabled = true;
-    document.getElementById("exportAuditJsonBtn").disabled = true;
-    document.getElementById("authCard")?.classList.remove("hidden");
-    document.getElementById("logoutBtn")?.classList.add("hidden");
-    const roleHint = /forbidden/i.test(err.message)
-      ? " (Relay Admin Console requires an owner, org_admin, or auditor role.)"
-      : "";
-    showBanner("err", "Failed to load console data: " + err.message + roleHint);
+    if (token === adminToken) refreshFailed(err, doneMessage);
+    return;
   }
+  setConnectedUI(me);
+  renderAll();
+  if (doneMessage) showBanner("ok", doneMessage);
+  else hideBanner();
+  // A partial reload leaves the rest as old as it was
+  if (!stale || keys.length === Object.keys(SOURCES).length) setStale(false);
+}
+
+const refreshAll = () => refresh(Object.keys(SOURCES));
+const refreshAuditOnly = () => refresh(["audit"]);
+const refreshAfter = (doneMessage, ...keys) => refresh([...keys, "audit"], doneMessage);
+
+function refreshFailed(err, doneMessage) {
+  if (!connected || err.status === 403) {
+    const roleHint = err.message === "Forbidden" ? " This console needs an owner, org admin or auditor role." : "";
+    endSession("err", `Could not open the console: ${err.message}.${roleHint}`);
+    return;
+  }
+  // Rate limits, network trouble and server errors pass: keep the session and what is on screen
+  setStale(true);
+  showBanner("warn", `${doneMessage ? doneMessage + " " : ""}Could not refresh: ${err.message}. What you see may be out of date.`);
+}
+
+/** Forget the token and everything loaded with it, and go back to the sign-in screen. */
+function endSession(kind, message) {
+  adminToken = "";
+  me = {};
+  cachedPeople = [];
+  cachedOffboarding = [];
+  cachedDevices = [];
+  cachedAcls = [];
+  cachedVaults = [];
+  cachedRequests = {};
+  cachedTokens = [];
+  cachedWebhooks = [];
+  cachedAudit = [];
+  cachedSends = [];
+  auditLimit = 100;
+  for (const el of document.querySelectorAll("#console input, #console select")) {
+    if (el.type === "checkbox") el.checked = false;
+    else if (el.tagName === "SELECT") el.selectedIndex = 0;
+    else el.value = "";
+  }
+  document.getElementById("tTtlCustom").classList.add("hidden");
+  document.getElementById("wEventsBox").replaceChildren();
+  renderAll();
+  switchTab("people");
+  setStale(false);
+  hideBanner();
+  connected = false;
+  document.getElementById("console").classList.add("hidden");
+  document.getElementById("authScreen").classList.remove("hidden");
+  showBanner(kind, message);
 }
 
 function setConsolePermissions(canManage) {
@@ -623,9 +687,6 @@ function setConsolePermissions(canManage) {
   for (const cb of document.querySelectorAll("#wEventsBox input[type='checkbox']")) {
     cb.disabled = !canManage;
   }
-  document.getElementById("applyAuditFilterBtn").disabled = false;
-  document.getElementById("exportAuditCsvBtn").disabled = false;
-  document.getElementById("exportAuditJsonBtn").disabled = false;
 }
 
 const TOKEN_STATUS_LABELS = { active: "Active", expired: "Expired", revoked: "Revoked" };
@@ -713,8 +774,7 @@ async function revokeSend(sendItem) {
   if (!confirmed) return;
   try {
     await api("/api/v2/sends/" + encodeURIComponent(sendItem.id), { method: "DELETE" });
-    showBanner("ok", "Ephemeral Send revoked.");
-    await refreshAll();
+    await refreshAfter("Ephemeral Send revoked.", "sends");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -728,8 +788,7 @@ async function revokeToken(tok) {
   if (!confirmed) return;
   try {
     await api("/api/v2/org/tokens/" + encodeURIComponent(tok.id) + "/revoke", { method: "POST" });
-    showBanner("ok", "Token revoked.");
-    await refreshAll();
+    await refreshAfter("Token revoked.", "tokens");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -743,8 +802,7 @@ async function deleteWebhook(hook) {
   if (!confirmed) return;
   try {
     await api("/api/v2/org/webhooks/" + encodeURIComponent(hook.id), { method: "DELETE" });
-    showBanner("ok", "Webhook removed.");
-    await refreshAll();
+    await refreshAfter("Webhook removed.", "webhooks");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -885,8 +943,7 @@ async function editPrincipalRole(principal) {
       method: "PATCH",
       body: JSON.stringify(payload),
     });
-    showBanner("ok", `Updated ${principal.name}.`);
-    await refreshAll();
+    await refreshAfter(`Updated ${principal.name}.`, "me", "people", "tokens");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -915,8 +972,7 @@ async function editPrincipalEmail(principal) {
       method: "POST",
       body: JSON.stringify(result),
     });
-    showBanner("ok", `Updated email / SSO settings for ${principal.name}.`);
-    await refreshAll();
+    await refreshAfter(`Updated email / SSO settings for ${principal.name}.`, "people");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -967,8 +1023,7 @@ async function offboard(principal) {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    showBanner("ok", "Offboarding started (relay access revoked immediately).");
-    await refreshAll();
+    await refreshAfter("Offboarding started (relay access revoked immediately).", "people", "offboarding", "devices", "acls", "vaults", "requests", "tokens");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -978,18 +1033,21 @@ async function resolveRelayRequest(item, status) {
     : `/api/v2/vaults/${encodeURIComponent(item.vault_id)}/requests/${encodeURIComponent(item.id)}/resolve`;
   try {
     await api(endpoint, { method: "POST", body: JSON.stringify({ status }) });
-    showBanner("ok", `Request ${status}.`);
-    await refreshAll();
+    const done = status === "approved"
+      ? "Request marked done. This does not change the vault: a vault admin must add or remove the member."
+      : "Request rejected.";
+    await refreshAfter(done, "requests", "vaults");
   } catch (err) { showBanner("err", err.message); }
 }
 async function completeOffboard(id) {
+  const path = "/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard/complete";
+  let done = "Offboarding completed: every vault has a signed removal and key rotation.";
   try {
-    const path = "/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard/complete";
     try {
       await api(path, { method: "POST" });
-      showBanner("ok", "Offboarding completed: every vault has a signed removal and key rotation.");
     } catch (err) {
-      // A signed removal is not on the relay yet (#153); only an explicit override marks it done.
+      // 409: a signed removal is not on the relay yet (#153); only an explicit override marks it done.
+      if (err.status !== 409) throw err;
       const confirmed = await UI.confirm({
         title: "Complete without proof?",
         message: err.message + "\n\nIt will be recorded as 'completed_unverified'.",
@@ -998,9 +1056,9 @@ async function completeOffboard(id) {
       });
       if (!confirmed) return;
       await api(path, { method: "POST", body: JSON.stringify({ force: true }) });
-      showBanner("ok", "Offboarding marked completed_unverified.");
+      done = "Offboarding marked completed_unverified.";
     }
-    await refreshAll();
+    await refreshAfter(done, "people", "offboarding");
   } catch (err) { showBanner("err", err.message); }
 }
 async function revokeDevice(device) {
@@ -1014,8 +1072,7 @@ async function revokeDevice(device) {
   if (!confirmed) return;
   try {
     await api("/api/v2/org/devices/" + encodeURIComponent(id) + "/revoke", { method: "POST" });
-    showBanner("ok", "Device revoked.");
-    await refreshAll();
+    await refreshAfter("Device revoked.", "devices", "tokens");
   } catch (err) { showBanner("err", err.message); }
 }
 async function revokeAcl(entry) {
@@ -1030,8 +1087,7 @@ async function revokeAcl(entry) {
   if (!confirmed) return;
   try {
     await api("/api/v2/vaults/" + encodeURIComponent(v) + "/acl/" + encodeURIComponent(p), { method: "DELETE" });
-    showBanner("ok", "Access revoked.");
-    await refreshAll();
+    await refreshAfter("Access revoked.", "acls", "vaults");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -1039,12 +1095,17 @@ for (const btn of document.querySelectorAll(".nav-btn")) {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 }
 
-document.getElementById("bannerClose").addEventListener("click", () => {
-  document.getElementById("banner").classList.remove("show");
-});
-async function connect() {
-  adminToken = document.getElementById("tokenInput").value.trim();
+document.getElementById("bannerClose").addEventListener("click", hideBanner);
+
+async function signIn(token) {
+  adminToken = token;
   await refreshAll();
+}
+
+async function connect() {
+  const token = document.getElementById("tokenInput").value.trim();
+  if (!token) return showBanner("err", "Paste an admin token first.");
+  await signIn(token);
 }
 
 async function passwordLogin() {
@@ -1056,60 +1117,15 @@ async function passwordLogin() {
   try {
     const res = await api("/api/v2/auth/login", {
       method: "POST",
-      headers: {},
       body: JSON.stringify({ identifier, password }),
     });
-    adminToken = res.token || "";
-    document.getElementById("loginPassword").value = "";
-    document.getElementById("tokenInput").value = "";
-    document.getElementById("banner").classList.remove("show");
-    await refreshAll();
+    await signIn(res.token || "");
   } catch (err) { showBanner("err", err.message); }
 }
 
 async function logout() {
-  if (adminToken) {
-    await api("/api/v2/auth/logout", { method: "POST" }).catch(() => {});
-  }
-  adminToken = "";
-  cachedAudit = [];
-  cachedPeople = [];
-  cachedAcls = [];
-  cachedDevices = [];
-  cachedTokens = [];
-  cachedVaults = [];
-  cachedSends = [];
-  auditLimit = 100;
-  me = {};
-  document.getElementById("tokenInput").value = "";
-  document.getElementById("loginPassword").value = "";
-  const dIssueTok = document.getElementById("dIssueToken");
-  if (dIssueTok) dIssueTok.checked = false;
-  for (const id of ["statPrincipals", "statOffboarding", "statDevices", "statAcls"]) {
-    document.getElementById(id).textContent = "—";
-  }
-  for (const id of ["cntPeople", "cntOffboard", "cntDevices", "cntAcls", "cntVaults", "cntRequests", "cntTokens", "cntWebhooks", "cntAudit", "cntSends"]) {
-    const el = document.getElementById(id);
-    if (el) el.textContent = "0";
-  }
-  setConsolePermissions(false);
-  renderPickers([]);
-  document.getElementById("applyAuditFilterBtn").disabled = true;
-  document.getElementById("exportAuditCsvBtn").disabled = true;
-  document.getElementById("exportAuditJsonBtn").disabled = true;
-  document.getElementById("auditLoadMoreBtn")?.classList.add("hidden");
-  document.getElementById("principalsBody").replaceChildren(emptyRow(6, "Connect with an org admin token to load principals."));
-  document.getElementById("offboardingBody").replaceChildren(emptyRow(5, "No offboarding records."));
-  document.getElementById("devicesBody").replaceChildren(emptyRow(5, "No registered devices."));
-  document.getElementById("aclBody").replaceChildren(emptyRow(4, "No one has access to a vault yet."));
-  document.getElementById("vaultsBody")?.replaceChildren(emptyRow(6, "No vaults loaded."));
-  document.getElementById("requestsBody")?.replaceChildren(emptyRow(6, "No vault requests loaded."));
-  document.getElementById("tokensBody").replaceChildren(emptyRow(8, "No tokens loaded."));
-  document.getElementById("webhooksBody").replaceChildren(emptyRow(5, "No webhooks configured."));
-  document.getElementById("auditBody").replaceChildren(emptyRow(6, "No matching audit entries."));
-  document.getElementById("sendsBody")?.replaceChildren(emptyRow(5, "No active Sends loaded."));
-  setSignedOutUI("Signed out");
-  showBanner("ok", "Signed out.");
+  await api("/api/v2/auth/logout", { method: "POST" }).catch(() => {});
+  endSession("ok", "Signed out.");
 }
 
 async function initAuth() {
@@ -1130,9 +1146,7 @@ async function initAuth() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
-      adminToken = data.token || "";
-      document.getElementById("tokenInput").value = "";
-      await refreshAll();
+      await signIn(data.token || "");
     } catch (err) { showBanner("err", err.message); }
   }
 
@@ -1149,7 +1163,8 @@ async function initAuth() {
       btn.textContent = methods.oidc.label || (methods.oidc.provider === "google" ? "Sign in with Google" : "Sign in with SSO");
     }
     if (!pwEnabled && !oidcEnabled) {
-      document.getElementById("authSubtitle").textContent = "Paste an admin bearer token above to connect.";
+      document.getElementById("authSubtitle").textContent = "Paste an owner, org admin or auditor token to connect.";
+      document.getElementById("authDivider").classList.add("hidden");
     }
   } catch { /* keep default form usable if endpoint unavailable */ }
 }
@@ -1292,14 +1307,12 @@ document.getElementById("addPrincipalBtn").addEventListener("click", async () =>
         value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
       });
     }
-    await refreshAll();
-    if (!res.token && !failed.length) {
-      showBanner("ok", `Invited ${res.principal.name} (no static bearer token issued).`);
+    let done = res.token ? `Added ${res.principal.name}.` : `Invited ${res.principal.name} (no static bearer token issued).`;
+    if (person.role === "member" && person.access.length) {
+      done = `${res.principal.name} can now sync. To read secrets, a vault admin must also add their Sinduk ID to the vault.`;
     }
-    if (failed.length) showBanner("err", "Some access was not granted. " + failed.join("; "));
-    else if (person.role === "member" && person.access.length) {
-      showBanner("ok", `${res.principal.name} can now sync. To read secrets, a vault admin must also add their Sinduk ID to the vault.`);
-    }
+    await refreshAfter(failed.length ? "" : done, "people", "acls", "vaults", "tokens");
+    if (failed.length) showBanner("err", `Added ${res.principal.name}, but some access was not granted. ` + failed.join("; "));
   } catch (err) { showBanner("err", err.message); }
 });
 
@@ -1345,8 +1358,7 @@ document.getElementById("queueReqBtn")?.addEventListener("click", async () => {
   if (!req) return;
   try {
     await api("/api/v2/org/requests", { method: "POST", body: JSON.stringify(req) });
-    showBanner("ok", `Queued ${req.action} request for ${req.vault_id}.`);
-    await refreshAll();
+    await refreshAfter(`Queued ${req.action} request for ${req.vault_id}.`, "requests", "vaults");
   } catch (err) { showBanner("err", err.message); }
 });
 
@@ -1373,8 +1385,7 @@ document.getElementById("registerDeviceBtn").addEventListener("click", async () 
         value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
       });
     }
-    showBanner("ok", "Device registered.");
-    await refreshAll();
+    await refreshAfter("Device registered.", "devices", "tokens");
   } catch (err) { showBanner("err", err.message); }
 });
 
@@ -1384,8 +1395,7 @@ document.getElementById("grantAclBtn").addEventListener("click", async () => {
     const person = document.getElementById("aPrincipal").value;
     if (!vault || !person) return showBanner("err", "Enter a vault name and choose a person.");
     await grantAccess(vault, person, document.getElementById("aPerm").value);
-    showBanner("ok", "Access granted.");
-    await refreshAll();
+    await refreshAfter("Access granted.", "acls", "vaults");
   } catch (err) { showBanner("err", err.message); }
 });
 
@@ -1414,7 +1424,7 @@ document.getElementById("issueTokenBtn").addEventListener("click", async () => {
       message: "Save this token now. It can't be shown again.",
       value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
     });
-    await refreshAll();
+    await refreshAfter("Token issued.", "tokens");
   } catch (err) { showBanner("err", err.message); }
 });
 
@@ -1430,7 +1440,6 @@ document.getElementById("addWebhookBtn").addEventListener("click", async () => {
     });
     document.getElementById("wUrl").value = "";
     document.getElementById("wSecret").value = "";
-    showBanner("ok", "Webhook added.");
-    await refreshAll();
+    await refreshAfter("Webhook added.", "webhooks");
   } catch (err) { showBanner("err", err.message); }
 });
