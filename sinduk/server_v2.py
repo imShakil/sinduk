@@ -545,6 +545,74 @@ class SyncServerV2Store:
     def delete_ephemeral_send(self, send_id: str, actor: str | None = None, is_admin: bool = False) -> bool:
         return self.meta.delete_ephemeral_send(send_id, actor=actor, is_admin=is_admin)
 
+    def list_ephemeral_sends(self) -> list[dict[str, Any]]:
+        return self.meta.list_ephemeral_sends()
+
+    def list_vault_metadata(self) -> list[dict[str, Any]]:
+        """Combine bundle blob metadata with ACL and pending request counts."""
+        blobs = {b["vault_id"]: b for b in self.blobs.list_blobs()}
+        acls = self.meta.list_all_vault_acl()
+        reqs = self.meta.list_all_requests(status="pending")
+
+        acl_counts: dict[str, int] = {}
+        for row in acls:
+            acl_counts[row["vault_id"]] = acl_counts.get(row["vault_id"], 0) + 1
+
+        pending_counts: dict[str, int] = {}
+        for row in reqs.get("vault_requests", []) + reqs.get("join_requests", []):
+            pending_counts[row["vault_id"]] = pending_counts.get(row["vault_id"], 0) + 1
+
+        all_vault_ids = sorted(set(blobs) | set(acl_counts) | set(pending_counts))
+        vaults: list[dict[str, Any]] = []
+        for vid in all_vault_ids:
+            blob = blobs.get(vid, {})
+            vaults.append(
+                {
+                    "vault_id": vid,
+                    "has_bundle": vid in blobs,
+                    "version": int(blob.get("version") or 0),
+                    "bundle_seq": int(blob.get("bundle_seq") or 0),
+                    "size_bytes": int(blob.get("size_bytes") or 0),
+                    "updated_by": blob.get("updated_by") or "",
+                    "updated_at": int(blob.get("updated_at") or 0),
+                    "acl_count": acl_counts.get(vid, 0),
+                    "pending_requests": pending_counts.get(vid, 0),
+                }
+            )
+        vaults.sort(key=lambda item: (item["updated_at"], item["vault_id"]), reverse=True)
+        return vaults
+
+    def _send_webhook_request(self, hook: dict[str, Any], event: str, payload: dict[str, Any]) -> requests.Response:
+        body_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        headers = _build_webhook_headers(event, hook.get("signing_secret", ""), body_bytes)
+        return requests.post(
+            hook["url"],
+            data=body_bytes,
+            headers=headers,
+            timeout=2.0,
+            allow_redirects=False,
+        )
+
+    def test_webhook(self, webhook_id: str) -> dict[str, Any]:
+        """Deliver a metadata-only test ping event to a registered webhook."""
+        hook = self.meta.get_webhook_by_id(webhook_id)
+        if hook is None:
+            raise LookupError(f"Webhook not found: {webhook_id}")
+        event = "webhook.test"
+        payload: dict[str, Any] = {
+            "event": event,
+            "timestamp": int(time.time()),
+            "text": f"sinduk webhook test for {webhook_id}",
+            "data": {"webhook_id": webhook_id},
+        }
+        if "discord.com/api/webhooks" in hook["url"] or "discordapp.com/api/webhooks" in hook["url"]:
+            payload["content"] = payload["text"]
+        try:
+            resp = self._send_webhook_request(hook, event, payload)
+            return {"ok": bool(resp.ok), "status_code": resp.status_code, "error": None}
+        except requests.RequestException as exc:
+            return {"ok": False, "status_code": None, "error": f"{type(exc).__name__}: {exc}"}
+
     def dispatch_webhooks(self, event: str, payload_data: dict[str, Any]) -> int:
         """Send metadata-only webhook notifications with short timeout; failures never break sync."""
         hooks = self.meta.list_webhooks_for_dispatch(event)
@@ -1228,13 +1296,26 @@ def _csv_safe(value: Any) -> str:
     return text
 
 
+def _parse_audit_query_params(default_limit: int) -> dict[str, Any]:
+    raw_limit = request.args.get("limit", str(default_limit))
+    limit = int(raw_limit) if raw_limit.isdigit() else default_limit
+    raw_since = (request.args.get("since") or "").strip()
+    since = int(raw_since) if raw_since.isdigit() else None
+    return {
+        "limit": limit,
+        "action": (request.args.get("action") or "").strip() or None,
+        "vault_name": (request.args.get("vault_id") or "").strip() or None,
+        "principal_id": (request.args.get("principal_id") or "").strip() or None,
+        "since": since,
+    }
+
+
 def _handle_list_audit(store: SyncServerV2Store):
     identity: AuthIdentity = g.v2_identity
     if not _can_read_org_metadata(identity):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
-    raw_limit = request.args.get("limit", "100")
-    limit = int(raw_limit) if raw_limit.isdigit() else 100
-    return jsonify({"audit": store.list_audit(limit=limit)})
+    params = _parse_audit_query_params(100)
+    return jsonify({"audit": store.list_audit(**params)})
 
 
 def _render_audit_json(rows: list[dict[str, Any]]) -> Response:
@@ -1279,17 +1360,8 @@ def _handle_export_audit(store: SyncServerV2Store):
     fmt = (request.args.get("format") or "csv").strip().lower()
     if fmt not in ("csv", "json"):
         return jsonify({"error": "format must be 'csv' or 'json'"}), 400
-    raw_limit = request.args.get("limit", "1000")
-    limit = int(raw_limit) if raw_limit.isdigit() else 1000
-    raw_since = request.args.get("since", "").strip()
-    since = int(raw_since) if raw_since.isdigit() else None
-    rows = store.list_audit(
-        limit=limit,
-        action=(request.args.get("action") or "").strip() or None,
-        vault_name=(request.args.get("vault_id") or "").strip() or None,
-        principal_id=(request.args.get("principal_id") or "").strip() or None,
-        since=since,
-    )
+    params = _parse_audit_query_params(1000)
+    rows = store.list_audit(**params)
     if fmt == "json":
         return _render_audit_json(rows)
     return _render_audit_csv(rows)
@@ -1397,6 +1469,30 @@ def _handle_delete_webhook(store: SyncServerV2Store, webhook_id: str):
         return jsonify({"error": f"Webhook not found: {webhook_id}"}), 404
     store.log_audit("org.webhook.delete", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, webhook_id)
     return jsonify({"status": "deleted", "id": webhook_id}), 200
+
+
+def _handle_test_webhook(store: SyncServerV2Store, webhook_id: str):
+    identity: AuthIdentity = g.v2_identity
+    if not _can_manage_org_principals(identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    try:
+        result = store.test_webhook(webhook_id)
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    store.log_audit("org.webhook.test", _ORG_AUDIT_VAULT, identity.token_label, identity.principal_id, webhook_id)
+    return jsonify({"result": result}), 200
+
+
+def _handle_list_org_vaults(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"vaults": store.list_vault_metadata()})
+
+
+def _handle_list_org_sends(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"sends": store.list_ephemeral_sends()})
 
 
 def _handle_list_devices(store: SyncServerV2Store):
@@ -1660,6 +1756,21 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @require_auth
     def delete_webhook_route(webhook_id: str):
         return _handle_delete_webhook(store, webhook_id)
+
+    @app.route("/api/v2/org/webhooks/<webhook_id>/test", methods=["POST"])
+    @require_auth
+    def test_webhook_route(webhook_id: str):
+        return _handle_test_webhook(store, webhook_id)
+
+    @app.route("/api/v2/org/vaults", methods=["GET"])
+    @require_auth
+    def list_org_vaults_route():
+        return _handle_list_org_vaults(store)
+
+    @app.route("/api/v2/org/sends", methods=["GET"])
+    @require_auth
+    def list_org_sends_route():
+        return _handle_list_org_sends(store)
 
     @app.route("/api/v2/org/devices", methods=["GET"])
     @require_auth

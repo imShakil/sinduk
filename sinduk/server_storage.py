@@ -185,6 +185,10 @@ class BlobStore(Protocol):
         """Conditionally store a bundle and return (new_etag, new_version)."""
         ...
 
+    def list_blobs(self) -> list[dict[str, Any]]:
+        """List metadata (never ciphertext) for stored encrypted bundles."""
+        ...
+
 
 @runtime_checkable
 class MetaStore(Protocol):
@@ -355,6 +359,10 @@ class MetaStore(Protocol):
         """Delete a registered webhook by ID."""
         ...
 
+    def get_webhook_by_id(self, webhook_id: str) -> dict[str, Any] | None:
+        """Look up a registered webhook including signing secret for delivery."""
+        ...
+
     def create_ephemeral_send(
         self,
         ciphertext: str,
@@ -364,6 +372,10 @@ class MetaStore(Protocol):
         created_by: str = "",
     ) -> dict[str, Any]:
         """Store an opaque encrypted ephemeral Send (server never sees key)."""
+        ...
+
+    def list_ephemeral_sends(self) -> list[dict[str, Any]]:
+        """List active ephemeral Send metadata without ciphertext or nonce."""
         ...
 
     def consume_ephemeral_send(self, send_id: str) -> dict[str, Any] | None:
@@ -613,6 +625,15 @@ class SQLiteBlobStore(_SQLiteConnMixin):
                 raise ConflictError(f"Concurrent update detected for {safe_vault}")
             conn.commit()
             return new_etag, next_version
+
+    def list_blobs(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT vault_id, version, etag, bundle_seq, LENGTH(blob) AS size_bytes, updated_by, updated_at
+                FROM vault_blobs_v2
+                ORDER BY updated_at DESC
+                """).fetchall()
+            return [dict(r) for r in rows]
 
 
 class SQLiteMetaStore(_SQLiteConnMixin):
@@ -1081,6 +1102,11 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             conn.commit()
             return cur.rowcount > 0
 
+    def get_webhook_by_id(self, webhook_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM webhooks WHERE id = ?", (webhook_id,)).fetchone()
+            return self._row_to_webhook(row, include_secret=True) if row is not None else None
+
     def create_ephemeral_send(
         self,
         ciphertext: str,
@@ -1175,6 +1201,27 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 )
             conn.commit()
             return cur.rowcount > 0
+
+    def list_ephemeral_sends(self) -> list[dict[str, Any]]:
+        now = int(time.time())
+        with self._conn() as conn:
+            conn.execute("DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views", (now,))
+            conn.commit()
+            rows = conn.execute(
+                """
+                SELECT id, expires_at, max_views, view_count, created_at, created_by
+                FROM ephemeral_sends
+                WHERE expires_at > ? AND view_count < max_views
+                ORDER BY created_at DESC
+                """,
+                (now,),
+            ).fetchall()
+            items = []
+            for r in rows:
+                d = dict(r)
+                d["views_remaining"] = max(0, int(d["max_views"]) - int(d["view_count"]))
+                items.append(d)
+            return items
 
     def issue_session_token(
         self, principal_id: str, label: str, ttl_seconds: int | None, auth_method: str

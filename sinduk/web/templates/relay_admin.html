@@ -31,6 +31,9 @@
         <button type="button" class="nav-btn" data-tab="acls">
           <i data-icon="shield-check"></i><span>Vault access</span><span id="cntAcls" class="nav-count">0</span>
         </button>
+        <button type="button" class="nav-btn" data-tab="vaults">
+          <i data-icon="vault"></i><span>Vaults</span><span id="cntVaults" class="nav-count">0</span>
+        </button>
         <button type="button" class="nav-btn" data-tab="requests">
           <i data-icon="inbox"></i><span>Requests</span><span id="cntRequests" class="nav-count">0</span>
         </button>
@@ -42,6 +45,9 @@
         </button>
         <button type="button" class="nav-btn" data-tab="audit">
           <i data-icon="scroll-text"></i><span>Audit log</span><span id="cntAudit" class="nav-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="server">
+          <i data-icon="server"></i><span>Server &amp; Sends</span><span id="cntSends" class="nav-count">0</span>
         </button>
       </nav>
     </aside>
@@ -93,7 +99,11 @@
 
         <section id="panel-people" class="card panel active">
           <div class="card-head"><div><h2>People and machines</h2><p>Who can connect to this relay. This gives no access to secrets.</p></div>
-            <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Add</button></div>
+            <div class="card-tools">
+              <input id="peopleFilter" aria-label="Filter people" placeholder="Search name, email, role…" />
+              <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Add</button>
+            </div>
+          </div>
           <div class="table-wrap">
             <table>
               <caption>Organization principals, roles, and relay status</caption>
@@ -115,7 +125,17 @@
         </section>
 
         <section id="panel-devices" class="card panel">
-          <div class="card-head"><h2>Devices</h2><p>Laptops and servers registered for a person.</p></div>
+          <div class="card-head">
+            <div><h2>Devices</h2><p>Laptops and servers registered for a person.</p></div>
+            <div class="card-tools">
+              <input id="devicesFilter" aria-label="Filter devices" placeholder="Search person, ID, fingerprint…" />
+              <select id="devicesStatusFilter" aria-label="Device status filter">
+                <option value="">All statuses</option>
+                <option value="active">Active</option>
+                <option value="revoked">Revoked</option>
+              </select>
+            </div>
+          </div>
           <div class="form-row">
             <input id="dId" aria-label="Device ID" placeholder="Device ID (dev_...)" />
             <select id="dPrincipal" aria-label="Person" data-people></select>
@@ -136,7 +156,12 @@
         </section>
 
         <section id="panel-acls" class="card panel">
-          <div class="card-head"><h2>Vault access</h2><p>Who may sync which vault. Only vault members can decrypt it.</p></div>
+          <div class="card-head">
+            <div><h2>Vault access</h2><p>Who may sync which vault. Only vault members can decrypt it.</p></div>
+            <div class="card-tools">
+              <input id="aclFilter" aria-label="Filter vault ACLs" placeholder="Filter vault, person, permission…" />
+            </div>
+          </div>
           <div class="form-row">
             <input id="aVault" list="knownVaults" aria-label="Vault name" placeholder="Vault name, e.g. app/prod" />
             <select id="aPrincipal" aria-label="Person" data-people></select>
@@ -148,6 +173,22 @@
               <caption>Vault access control list entries</caption>
               <thead><tr><th scope="col">Vault</th><th scope="col">Person</th><th scope="col">Access</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="aclBody"><tr><td colspan="4" class="empty">No one has access to a vault yet.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="panel-vaults" class="card panel">
+          <div class="card-head">
+            <div><h2>Synced vaults</h2><p>Metadata for encrypted Bundle v2 vaults hosted on this relay (never exposes ciphertexts).</p></div>
+            <div class="card-tools">
+              <input id="vaultsFilter" aria-label="Filter vaults" placeholder="Filter vault ID or author…" />
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <caption>Encrypted vault bundle metadata</caption>
+              <thead><tr><th scope="col">Vault</th><th scope="col">Revision</th><th scope="col">Size</th><th scope="col">Last synced</th><th scope="col">ACLs / Pending</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <tbody id="vaultsBody"><tr><td colspan="6" class="empty">No vaults loaded.</td></tr></tbody>
             </table>
           </div>
         </section>
@@ -167,7 +208,18 @@
         </section>
 
         <section id="panel-tokens" class="card panel">
-          <div class="card-head"><div><h2>Tokens</h2><p>Bearer tokens, expiration, and optional IP CIDR allowlists.</p></div></div>
+          <div class="card-head">
+            <div><h2>Tokens</h2><p>Bearer tokens, expiration, and optional IP CIDR allowlists.</p></div>
+            <div class="card-tools">
+              <input id="tokensFilter" aria-label="Filter tokens" placeholder="Search label, principal, CIDR…" />
+              <select id="tokensStatusFilter" aria-label="Token status filter">
+                <option value="">All statuses</option>
+                <option value="active">Active</option>
+                <option value="expired">Expired</option>
+                <option value="revoked">Revoked</option>
+              </select>
+            </div>
+          </div>
           <div class="form-row">
             <select id="tPrincipal" aria-label="Person" data-people></select>
             <input id="tLabel" aria-label="Token label" placeholder="Token label, e.g. ci-deploy" />
@@ -178,7 +230,9 @@
               <option value="604800">7 days</option>
               <option value="2592000">30 days</option>
               <option value="7776000">90 days</option>
+              <option value="custom">Custom (seconds)…</option>
             </select>
+            <input id="tTtlCustom" type="number" min="60" class="hidden" aria-label="Custom token TTL seconds" placeholder="TTL seconds (e.g. 7200)" />
             <input id="tCidrs" aria-label="Allowed CIDRs" placeholder="Allowed CIDRs (optional, e.g. 10.0.0.0/8)" />
             <button id="issueTokenBtn" type="button" class="btn btn-primary btn-sm" disabled>Issue token</button>
           </div>
@@ -195,10 +249,10 @@
           <div class="card-head"><div><h2>Webhooks</h2><p>Metadata-only HTTP notifications (never includes secret values).</p></div></div>
           <div class="form-row">
             <input id="wUrl" aria-label="Webhook URL" placeholder="Webhook URL (https://…)" />
-            <input id="wEvents" aria-label="Webhook events" value="bundle.pushed,request.created,principal.offboarded" placeholder="Events (comma-separated)" />
             <input id="wSecret" type="password" aria-label="Signing secret" placeholder="HMAC signing secret (optional)" autocomplete="off" />
             <button id="addWebhookBtn" type="button" class="btn btn-primary btn-sm" disabled>Add webhook</button>
           </div>
+          <div id="wEventsBox" class="webhook-events-row" role="group" aria-label="Webhook events"></div>
           <div class="table-wrap">
             <table>
               <caption>Configured metadata-only relay webhooks</caption>
@@ -212,7 +266,10 @@
           <div class="card-head">
             <h2>Audit log</h2>
             <div class="audit-actions">
-              <input id="auditFilter" aria-label="Filter audit log" placeholder="Filter by action, vault or person" />
+              <input id="auditActionFilter" aria-label="Filter by audit action" placeholder="Action (e.g. acl.grant)" />
+              <input id="auditVaultFilter" list="knownVaults" aria-label="Filter by audit vault" placeholder="Vault (exact)" />
+              <input id="auditFilter" aria-label="Search loaded audit log" placeholder="Quick search…" />
+              <button id="applyAuditFilterBtn" type="button" class="btn btn-ghost btn-sm" disabled>Filter</button>
               <button id="exportAuditCsvBtn" type="button" class="btn btn-ghost btn-sm" disabled>Export CSV</button>
               <button id="exportAuditJsonBtn" type="button" class="btn btn-ghost btn-sm" disabled>Export JSON</button>
             </div>
@@ -220,8 +277,28 @@
           <div class="table-wrap">
             <table>
               <caption>Recent server audit events</caption>
-              <thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Vault</th><th scope="col">By</th><th scope="col">Detail</th></tr></thead>
-              <tbody id="auditBody"><tr><td colspan="5" class="empty">No audit events loaded.</td></tr></tbody>
+              <thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Vault</th><th scope="col">By</th><th scope="col">IP</th><th scope="col">Detail</th></tr></thead>
+              <tbody id="auditBody"><tr><td colspan="6" class="empty">No audit events loaded.</td></tr></tbody>
+            </table>
+          </div>
+          <div class="audit-footer">
+            <button id="auditLoadMoreBtn" type="button" class="btn btn-ghost btn-sm hidden">Load more events</button>
+          </div>
+        </section>
+
+        <section id="panel-server" class="card panel">
+          <div class="card-head">
+            <div><h2>Server &amp; Ephemeral Sends</h2><p>Relay service health, enabled login modes, and active encrypted Sends.</p></div>
+          </div>
+          <div id="serverStatusGrid" class="server-status-grid"></div>
+          <div class="card-head" style="margin-top:1.1rem">
+            <div><h3>Active Ephemeral Sends</h3><p>Metadata-only listing of unburned Sends hosted on this relay.</p></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <caption>Active ephemeral Sends metadata</caption>
+              <thead><tr><th scope="col">Send ID</th><th scope="col">Created by</th><th scope="col">Remaining views</th><th scope="col">Expires</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <tbody id="sendsBody"><tr><td colspan="5" class="empty">No active Sends loaded.</td></tr></tbody>
             </table>
           </div>
         </section>
