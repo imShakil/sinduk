@@ -568,6 +568,44 @@ async function exportAudit(fmt) {
   } catch (err) { showBanner("err", err.message); }
 }
 
+function dialogField(id, labelText, control) {
+  return UI.el("div", { className: "field" }, UI.el("label", { htmlFor: id, textContent: labelText }), control);
+}
+
+function dialogActions(close, submitLabel, onSubmit, btnClass = "btn-primary") {
+  return UI.el(
+    "div",
+    { className: "ui-dialog-actions" },
+    UI.button("Cancel", "btn-ghost", () => close(null)),
+    UI.button(submitLabel, btnClass, onSubmit)
+  );
+}
+
+function showDialogError(errorEl, message, focusEl) {
+  errorEl.textContent = message;
+  errorEl.classList.remove("hidden");
+  focusEl?.focus();
+}
+
+function parseOptionalSindukId(inputEl, errorEl) {
+  const clean = inputEl.value.trim();
+  if (clean && !clean.startsWith("sdk_")) {
+    showDialogError(errorEl, "Sinduk user ID must start with sdk_", inputEl);
+    return null;
+  }
+  return clean;
+}
+
+function buildSelectEl(id, options, selectedValue = "") {
+  const sel = UI.el(
+    "select",
+    { id },
+    ...options.map(([value, textContent]) => UI.el("option", { value, textContent }))
+  );
+  if (selectedValue) sel.value = selectedValue;
+  return sel;
+}
+
 async function setPrincipalPassword(principal) {
   const next = await UI.openDialog((close) => {
     const pw = UI.el("input", {
@@ -586,30 +624,17 @@ async function setPrincipalPassword(principal) {
     });
     const error = UI.el("div", { className: "alert alert-error hidden" });
     const submit = () => {
-      if (pw.value.length < 8) {
-        error.textContent = "Password must be at least 8 characters.";
-        error.classList.remove("hidden");
-        return pw.focus();
-      }
-      if (pw.value !== confirm.value) {
-        error.textContent = "Passwords do not match.";
-        error.classList.remove("hidden");
-        return confirm.focus();
-      }
+      if (pw.value.length < 8) return showDialogError(error, "Password must be at least 8 characters.", pw);
+      if (pw.value !== confirm.value) return showDialogError(error, "Passwords do not match.", confirm);
       return close(pw.value);
     };
     confirm.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
     return [
       UI.el("h2", { textContent: `Set relay password for ${principal.name}` }),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "pwNext", textContent: "Password" }), pw),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "pwConfirm", textContent: "Confirm password" }), confirm),
+      dialogField("pwNext", "Password", pw),
+      dialogField("pwConfirm", "Confirm password", confirm),
       error,
-      UI.el(
-        "div",
-        { className: "ui-dialog-actions" },
-        UI.button("Cancel", "btn-ghost", () => close(null)),
-        UI.button("Save password", "btn-primary", submit)
-      ),
+      dialogActions(close, "Save password", submit),
     ];
   });
   if (!next) return;
@@ -623,21 +648,10 @@ async function setPrincipalPassword(principal) {
 }
 
 async function editPrincipalRole(principal) {
+  const roleChoices = [["member", "Member"], ["machine", "Machine"], ["auditor", "Auditor"]];
+  if (me.org_role === "owner") roleChoices.push(["org_admin", "Org admin"], ["owner", "Owner"]);
   const result = await UI.openDialog((close) => {
-    const role = UI.el(
-      "select",
-      { id: "editRoleSel" },
-      UI.el("option", { value: "member", textContent: "Member" }),
-      UI.el("option", { value: "machine", textContent: "Machine" }),
-      UI.el("option", { value: "auditor", textContent: "Auditor" })
-    );
-    if (me.org_role === "owner") {
-      role.append(
-        UI.el("option", { value: "org_admin", textContent: "Org admin" }),
-        UI.el("option", { value: "owner", textContent: "Owner" })
-      );
-    }
-    role.value = principal.org_role || "member";
+    const role = buildSelectEl("editRoleSel", roleChoices, principal.org_role || "member");
     const sdkId = UI.el("input", {
       type: "text",
       id: "editSdkId",
@@ -647,20 +661,16 @@ async function editPrincipalRole(principal) {
     });
     const error = UI.el("div", { className: "alert alert-error hidden" });
     const submit = () => {
-      const cleanSdk = sdkId.value.trim();
-      if (cleanSdk && !cleanSdk.startsWith("sdk_")) {
-        error.textContent = "Sinduk user ID must start with sdk_";
-        error.classList.remove("hidden");
-        return sdkId.focus();
-      }
+      const cleanSdk = parseOptionalSindukId(sdkId, error);
+      if (cleanSdk === null) return;
       return close({ org_role: role.value, sinduk_user_id: cleanSdk });
     };
     return [
       UI.el("h2", { textContent: `Update role & identity for ${principal.name}` }),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "editRoleSel", textContent: "Organization role" }), role),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "editSdkId", textContent: "Sinduk User ID (optional, for verified offboarding)" }), sdkId),
+      dialogField("editRoleSel", "Organization role", role),
+      dialogField("editSdkId", "Sinduk User ID (optional, for verified offboarding)", sdkId),
       error,
-      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Save", "btn-primary", submit)),
+      dialogActions(close, "Save", submit),
     ];
   });
   if (!result) return;
@@ -692,9 +702,9 @@ async function editPrincipalEmail(principal) {
     emailInput.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
     return [
       UI.el("h2", { textContent: `Email & SSO binding for ${principal.name}` }),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "editEmailInput", textContent: "Email address" }), emailInput),
+      dialogField("editEmailInput", "Email address", emailInput),
       UI.el("label", { className: "check-row", htmlFor: "editClearIdp" }, clearIdp, UI.el("span", { textContent: "Clear existing SSO / IdP binding (user re-links on next login)" })),
-      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Save", "btn-primary", submit)),
+      dialogActions(close, "Save", submit),
     ];
   });
   if (!result) return;
@@ -730,12 +740,8 @@ async function offboard(principal) {
     });
     const error = UI.el("div", { className: "alert alert-error hidden" });
     const submit = () => {
-      const cleanSdk = sdkIn.value.trim();
-      if (cleanSdk && !cleanSdk.startsWith("sdk_")) {
-        error.textContent = "Sinduk user ID must start with sdk_";
-        error.classList.remove("hidden");
-        return sdkIn.focus();
-      }
+      const cleanSdk = parseOptionalSindukId(sdkIn, error);
+      if (cleanSdk === null) return;
       const vaultList = vaultsIn.value.split(",").map((s) => s.trim()).filter(Boolean);
       return close({ vault_ids: vaultList, sinduk_user_id: cleanSdk });
     };
@@ -744,10 +750,10 @@ async function offboard(principal) {
       UI.el("p", {
         textContent: "All their relay tokens stop working immediately. A vault admin must then push a signed removal and key rotation for each target vault.",
       }),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "offboardVaults", textContent: "Target vaults" }), vaultsIn),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "offboardSdkId", textContent: "Sinduk User ID (optional)" }), sdkIn),
+      dialogField("offboardVaults", "Target vaults", vaultsIn),
+      dialogField("offboardSdkId", "Sinduk User ID (optional)", sdkIn),
       error,
-      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Offboard", "btn-danger", submit)),
+      dialogActions(close, "Offboard", submit, "btn-danger"),
     ];
   });
   if (!opts) return;
@@ -976,6 +982,14 @@ function accessRow() {
 }
 
 function askNewPerson() {
+  const roleChoices = [
+    ["member", "Member: syncs the vaults you choose"],
+    ["machine", "Machine: a CI job or server"],
+    ["auditor", "Auditor: sees this console, changes nothing"],
+  ];
+  if (me.org_role === "owner") {
+    roleChoices.push(["org_admin", "Org admin: manages people and access"], ["owner", "Owner: full org control"]);
+  }
   return UI.openDialog((close) => {
     const name = UI.el("input", { type: "text", id: "newName", placeholder: "e.g. Alice, or ci-prod", autocomplete: "off" });
     const email = UI.el("input", {
@@ -991,32 +1005,14 @@ function askNewPerson() {
       autocomplete: "new-password",
     });
     const issueToken = UI.el("input", { type: "checkbox", id: "newIssueToken", checked: true });
-    const role = UI.el(
-      "select",
-      { id: "newRole" },
-      UI.el("option", { value: "member", textContent: "Member: syncs the vaults you choose" }),
-      UI.el("option", { value: "machine", textContent: "Machine: a CI job or server" }),
-      UI.el("option", { value: "auditor", textContent: "Auditor: sees this console, changes nothing" })
-    );
-    if (me.org_role === "owner") {
-      role.append(
-        UI.el("option", { value: "org_admin", textContent: "Org admin: manages people and access" }),
-        UI.el("option", { value: "owner", textContent: "Owner: full org control" })
-      );
-    }
+    const role = buildSelectEl("newRole", roleChoices);
     const rows = UI.el("div", {}, accessRow());
     const error = UI.el("div", { className: "alert alert-error hidden" });
     const submit = () => {
       const access = [...rows.children].map((r) => r.read()).filter((x) => x.vault);
-      if (!name.value.trim()) {
-        error.textContent = "Enter a name.";
-        error.classList.remove("hidden");
-        return name.focus();
-      }
+      if (!name.value.trim()) return showDialogError(error, "Enter a name.", name);
       if (password.value && password.value.length < 8) {
-        error.textContent = "Password must be at least 8 characters.";
-        error.classList.remove("hidden");
-        return password.focus();
+        return showDialogError(error, "Password must be at least 8 characters.", password);
       }
       return close({
         name: name.value.trim(),
@@ -1030,10 +1026,10 @@ function askNewPerson() {
     name.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
     return [
       UI.el("h2", { textContent: "Add or invite a person or machine" }),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newName", textContent: "Name" }), name),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newEmail", textContent: "Email (for invite / SSO)" }), email),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newPassword", textContent: "Initial relay password (optional)" }), password),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "newRole", textContent: "Role" }), role),
+      dialogField("newName", "Name", name),
+      dialogField("newEmail", "Email (for invite / SSO)", email),
+      dialogField("newPassword", "Initial relay password (optional)", password),
+      dialogField("newRole", "Role", role),
       UI.el("label", { className: "check-row", htmlFor: "newIssueToken" }, issueToken, UI.el("span", { textContent: "Issue initial bearer token now" })),
       UI.el(
         "fieldset",
@@ -1043,7 +1039,7 @@ function askNewPerson() {
         UI.button("Another vault", "btn-ghost btn-xs", () => rows.append(accessRow()))
       ),
       error,
-      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Add", "btn-primary", submit)),
+      dialogActions(close, "Add", submit),
     ];
   });
 }
@@ -1099,27 +1095,14 @@ document.getElementById("queueReqBtn")?.addEventListener("click", async () => {
   const req = await UI.openDialog((close) => {
     const vault = UI.el("input", { type: "text", id: "reqVault", placeholder: "e.g. app/prod", autocomplete: "off" });
     vault.setAttribute("list", "knownVaults");
-    const action = UI.el(
-      "select",
-      { id: "reqAction" },
-      UI.el("option", { value: "add_member", textContent: "Add member" }),
-      UI.el("option", { value: "remove_member", textContent: "Remove member" })
-    );
+    const action = buildSelectEl("reqAction", [["add_member", "Add member"], ["remove_member", "Remove member"]]);
     const subjId = UI.el("input", { type: "text", id: "reqSubjectId", placeholder: "User ID (sdk_... or prn_...)" });
     const subjName = UI.el("input", { type: "text", id: "reqSubjectName", placeholder: "Display name" });
-    const role = UI.el(
-      "select",
-      { id: "reqRole" },
-      UI.el("option", { value: "viewer", textContent: "Viewer" }),
-      UI.el("option", { value: "editor", textContent: "Editor" }),
-      UI.el("option", { value: "admin", textContent: "Admin" })
-    );
+    const role = buildSelectEl("reqRole", [["viewer", "Viewer"], ["editor", "Editor"], ["admin", "Admin"]]);
     const error = UI.el("div", { className: "alert alert-error hidden" });
     const submit = () => {
       if (!vault.value.trim() || !subjId.value.trim() || !subjName.value.trim()) {
-        error.textContent = "Vault ID, subject user ID, and display name are required.";
-        error.classList.remove("hidden");
-        return;
+        return showDialogError(error, "Vault ID, subject user ID, and display name are required.", vault);
       }
       return close({
         vault_id: vault.value.trim(),
@@ -1131,13 +1114,13 @@ document.getElementById("queueReqBtn")?.addEventListener("click", async () => {
     };
     return [
       UI.el("h2", { textContent: "Queue vault membership request" }),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqVault", textContent: "Vault ID" }), vault),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqAction", textContent: "Action" }), action),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqSubjectId", textContent: "Subject User ID" }), subjId),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqSubjectName", textContent: "Subject Name" }), subjName),
-      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqRole", textContent: "Vault role" }), role),
+      dialogField("reqVault", "Vault ID", vault),
+      dialogField("reqAction", "Action", action),
+      dialogField("reqSubjectId", "Subject User ID", subjId),
+      dialogField("reqSubjectName", "Subject Name", subjName),
+      dialogField("reqRole", "Vault role", role),
       error,
-      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Queue request", "btn-primary", submit)),
+      dialogActions(close, "Queue request", submit),
     ];
   });
   if (!req) return;

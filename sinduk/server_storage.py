@@ -2197,21 +2197,19 @@ class SQLiteMetaStore(_SQLiteConnMixin):
             )
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _query_requests(conn: sqlite3.Connection, table: str, status: str | None) -> list[dict[str, Any]]:
+        where = "WHERE status = ? " if status else ""
+        params = (status,) if status else ()
+        rows = conn.execute(f"SELECT * FROM {table} {where}ORDER BY created_at DESC", params).fetchall()  # nosec B608
+        return [dict(r) for r in rows]
+
     def list_all_requests(self, status: str | None = None) -> dict[str, list[dict[str, Any]]]:
         with self._conn() as conn:
-            if status:
-                v_rows = conn.execute(
-                    "SELECT * FROM vault_requests WHERE status = ? ORDER BY created_at DESC",
-                    (status,),
-                ).fetchall()
-                j_rows = conn.execute(
-                    "SELECT * FROM join_requests WHERE status = ? ORDER BY created_at DESC",
-                    (status,),
-                ).fetchall()
-            else:
-                v_rows = conn.execute("SELECT * FROM vault_requests ORDER BY created_at DESC").fetchall()
-                j_rows = conn.execute("SELECT * FROM join_requests ORDER BY created_at DESC").fetchall()
-            return {"vault_requests": [dict(r) for r in v_rows], "join_requests": [dict(r) for r in j_rows]}
+            return {
+                "vault_requests": self._query_requests(conn, "vault_requests", status),
+                "join_requests": self._query_requests(conn, "join_requests", status),
+            }
 
     def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict[str, Any]:
         if status not in ("approved", "rejected"):
