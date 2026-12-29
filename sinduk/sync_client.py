@@ -127,7 +127,7 @@ def summarize_http_response(resp: requests.Response) -> str:
     except ValueError:
         pass
     text = (resp.text or "").strip()
-    ctype = str(resp.headers.get("Content-Type") or "").lower()
+    ctype = resp.headers.get("Content-Type") or "".lower()
     if "html" in ctype or text.lower().startswith(("<!doctype", "<html")):
         title = _extract_html_title(text)
         hint = "server returned HTML instead of Sinduk Relay API — check your Sync Server URL"
