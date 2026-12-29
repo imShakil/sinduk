@@ -14,7 +14,8 @@ async function sendHost(action, payload = {}) {
 
 function installHostCommand() {
   if (chrome.runtime.getURL("").startsWith("moz-extension:")) return "sinduk browser install-host --firefox";
-  return `sinduk browser install-host --chrome --extension-id ${chrome.runtime.id}`;
+  const browser = navigator.userAgent.includes("Edg/") ? "edge" : "chrome";
+  return `sinduk browser install-host --${browser} --extension-id ${chrome.runtime.id}`;
 }
 
 let msgTimer = null;

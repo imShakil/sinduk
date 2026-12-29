@@ -2,6 +2,18 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 3.4.0 (unreleased)
+
+### Added
+
+- Releases include the browser extension: Chrome, Firefox and Edge packages are attached to the GitHub release, and the
+  new version is submitted to the Chrome Web Store, Firefox Add-ons and Edge Add-ons once each store has credentials. The
+  extension's version now comes from the release tag. See `docs/extension-releases.md`.
+
+### Fixed
+
+- In Edge, the extension popup shows the `install-host --edge` command instead of the one for Chrome.
+
 ## 3.3.0 (unreleased)
 
 ### Added

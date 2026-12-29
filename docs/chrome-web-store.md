@@ -2,6 +2,8 @@
 
 This guide contains everything needed to package, submit, and publish the Sinduk MV3 extension (`extension/`) on the Chrome Web Store.
 
+Only the first version is submitted by hand. After that, release tags submit updates automatically: see [Browser Extension Releases](extension-releases.md).
+
 ---
 
 ## 1. Build the Clean Upload Zip
@@ -16,7 +18,7 @@ This validates `manifest.json`, verifies `16x16` / `48x48` / `128x128` icon PNG 
 
 - `dist/sinduk-chrome-<version>.zip`
 
-*(Use `--target firefox` or `--target all` for Mozilla Add-ons builds.)*
+*(Use `--target firefox`, `--target edge` or `--target all` for the other stores.)*
 
 ---
 

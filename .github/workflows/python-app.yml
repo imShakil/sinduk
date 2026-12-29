@@ -93,6 +93,11 @@ jobs:
       - run: pip install ".[all]"
       - run: npm ci --prefix tests/browser
       - run: tests/browser/run.sh
+      - name: Check the extension with Mozilla's linter, as Firefox Add-ons does
+        run: |
+          python scripts/package_extension.py --target firefox --output-dir packages
+          unzip -q packages/sinduk-firefox-*.zip -d packages/firefox
+          npx --yes web-ext@10.10.0 lint --source-dir packages/firefox
 
   docker:
     name: Relay image
