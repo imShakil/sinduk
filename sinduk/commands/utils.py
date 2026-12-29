@@ -6,7 +6,13 @@ from ..vault import VaultManager
 from ..log import get_logger
 from ..decorators import master_password_required
 from ..helpers import copy_to_clipboard, resolve_vault_target
-from ..importers import IMPORT_FORMATS, parse_import_content
+from ..importers import (
+    IMPORT_FORMATS,
+    apply_import_changes as _apply_import_changes,
+    collect_existing_by_label as _collect_existing_by_label,
+    parse_import_content,
+    plan_import_operations as _plan_import_operations,
+)
 from ..exporters import (
     EXPORT_FORMATS,
     collect_personal_export_rows,
@@ -16,52 +22,6 @@ from ..exporters import (
 )
 
 logger = get_logger("sinduk.commands.utils")
-
-
-def _plan_import_operations(existing_by_label: dict[str, tuple[str, str]], entries):
-    new_items, changed_items, skipped_items = [], [], []
-    for entry in entries:
-        if entry.label not in existing_by_label:
-            new_items.append(entry)
-        else:
-            existing_id, existing_val = existing_by_label[entry.label]
-            if existing_val == entry.secret:
-                skipped_items.append(entry)
-            else:
-                changed_items.append((existing_id, entry))
-    return new_items, changed_items, skipped_items
-
-
-def _collect_existing_by_label(store: SecretStore, vault_name: str | None, fernet) -> dict[str, tuple[str, str]]:
-    existing: dict[str, tuple[str, str]] = {}
-    if vault_name:
-        vm = VaultManager()
-        for sid, label, *_rest in vm.list_secrets(vault_name):
-            sec = vm.get_secret_by_id(vault_name, sid, fernet)
-            if sec:
-                existing[label] = (sid, sec["secret"])
-        return existing
-
-    for sid, label, *_rest in store.list_secrets():
-        sec = store.get_secret_by_id(sid)
-        if sec:
-            existing[label] = (sid, sec["secret"])
-    return existing
-
-
-def _apply_import_changes(store: SecretStore, vault_name: str | None, fernet, new_items, changed_items) -> None:
-    if vault_name:
-        vm = VaultManager()
-        for entry in new_items:
-            vm.save_secret(vault_name, entry.label, entry.secret, entry.secret_type, fernet)
-        for existing_id, entry in changed_items:
-            vm.update_secret(vault_name, existing_id, entry.secret, fernet)
-        return
-
-    for entry in new_items:
-        store.save_secret(entry.label, entry.secret, entry.secret_type)
-    for existing_id, entry in changed_items:
-        store.update_secret(existing_id, entry.secret)
 
 
 @click.command("import")

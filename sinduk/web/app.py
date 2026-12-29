@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 import base64
 import ipaddress
+import json
 import math
+import re
 import threading
 import time
 import uuid
 from cryptography.fernet import Fernet
-from flask import Flask, render_template, request, jsonify, session
+from flask import Flask, Response, render_template, request, jsonify, session
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from werkzeug.middleware.proxy_fix import ProxyFix
 from functools import wraps
@@ -24,8 +26,20 @@ from ..core.identity import (
     decode_sinduk_id,
 )
 from ..envops import clone_vault_secrets, compute_label_diff, format_env_template
-from ..exporters import _safe_env_key
-from ..importers import parse_env
+from ..exporters import (
+    EXPORT_FORMATS,
+    _safe_env_key,
+    collect_personal_export_rows,
+    collect_vault_export_rows,
+    format_export_payload,
+)
+from ..importers import (
+    apply_import_changes,
+    collect_existing_by_label,
+    parse_env,
+    parse_import_content,
+    plan_import_operations,
+)
 from ..master_rekey import RekeyError, probe_master_key
 from ..send import build_send_url, encrypt_send_payload
 from ..store import MasterKeyError, SecretStore, _get_master_check_path, MASTER_CHECK_PLAINTEXT
@@ -136,7 +150,8 @@ def create_app():
     _register_webauthn_routes(app, store, require_auth)
     _register_personal_recovery_routes(app, store, require_auth)
     _register_secret_routes(app, store, require_auth)
-    _register_backup_routes(app, store, require_auth)
+    _register_backup_routes(app, store, require_auth, vault_manager)
+    _register_import_export_routes(app, store, vault_manager, require_auth)
     _register_send_routes(app, store, vault_manager, require_auth)
     _register_ssh_rest_routes(app, store, ssh_manager, require_auth, vault_manager)
     _register_socket_handlers(socketio, store, ssh_manager, vault_manager)
@@ -1016,47 +1031,246 @@ def _register_search_secrets_route(app, store, require_auth):
             return jsonify({"error": str(e)}), 500
 
 
-def _register_backup_routes(app, store, require_auth):
+_EXPORT_FILE_META = {
+    "json": (".json", "application/json"),
+    "csv": (".csv", "text/csv; charset=utf-8"),
+    "env": (".env", "text/plain; charset=utf-8"),
+    "k8s-yaml": ("-k8s.yaml", "application/yaml; charset=utf-8"),
+    "tfvars": (".tfvars", "text/plain; charset=utf-8"),
+}
+
+
+def _safe_download_stem(vault_name: str | None) -> str:
+    if not vault_name:
+        return "sinduk_personal"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", vault_name).strip("-")
+    return f"sinduk_{cleaned or 'vault'}"
+
+
+def _build_import_preview_items(new_items, changed_items, skipped_items) -> list[dict]:
+    items = [
+        {"label": e.label, "type": e.secret_type, "action": "new", "folder": e.folder, "has_totp": bool(e.totp)}
+        for e in new_items
+    ]
+    items.extend(
+        {
+            "label": e.label,
+            "type": e.secret_type,
+            "action": "changed",
+            "folder": e.folder,
+            "has_totp": bool(e.totp),
+        }
+        for _, e in changed_items
+    )
+    items.extend(
+        {
+            "label": e.label,
+            "type": e.secret_type,
+            "action": "skipped",
+            "folder": e.folder,
+            "has_totp": bool(e.totp),
+        }
+        for e in skipped_items
+    )
+    return items
+
+
+def _prepare_import_plan(store, vault_manager, data: dict, filter_selected: bool = False):
+    content = data.get("content") or ""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Import content is required.")
+    fmt = (data.get("format") or "auto").strip() or "auto"
+    filename = (data.get("filename") or "").strip()
+    vault_name = (data.get("vault_name") or "").strip() or None
+
+    resolved_fmt, entries = parse_import_content(content, fmt=fmt, filename=filename)
+    if filter_selected and isinstance(data.get("selected_labels"), list):
+        wanted = {str(x) for x in data["selected_labels"]}
+        entries = [e for e in entries if e.label in wanted]
+
+    existing = collect_existing_by_label(store, vault_name, store.fernet, vault_manager=vault_manager)
+    new_items, changed_items, skipped_items = plan_import_operations(existing, entries)
+    return vault_name, resolved_fmt, entries, new_items, changed_items, skipped_items
+
+
+def _register_import_preview_route(app, store, vault_manager, require_auth):
+    @app.route("/api/import/preview", methods=["POST"])
+    @require_auth
+    def api_import_preview():
+        try:
+            data = request.get_json(silent=True) or {}
+            vault_name, resolved_fmt, entries, new_items, changed_items, skipped_items = _prepare_import_plan(
+                store, vault_manager, data
+            )
+            items = _build_import_preview_items(new_items, changed_items, skipped_items)
+            return jsonify(
+                {
+                    "success": True,
+                    "format": resolved_fmt,
+                    "target": vault_name or "personal",
+                    "counts": {
+                        "total": len(entries),
+                        "new": len(new_items),
+                        "changed": len(changed_items),
+                        "skipped": len(skipped_items),
+                    },
+                    "items": items,
+                }
+            )
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
+        except (ValueError, json.JSONDecodeError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error(f"Import preview failed: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_import_apply_route(app, store, vault_manager, require_auth):
+    @app.route("/api/import/apply", methods=["POST"])
+    @require_auth
+    def api_import_apply():
+        try:
+            data = request.get_json(silent=True) or {}
+            update_existing = bool(data.get("update_existing", True))
+            vault_name, resolved_fmt, _entries, new_items, changed_items, skipped_items = _prepare_import_plan(
+                store, vault_manager, data, filter_selected=True
+            )
+            to_update = changed_items if update_existing else []
+            stats = apply_import_changes(
+                store, vault_name, store.fernet, new_items, to_update, vault_manager=vault_manager
+            )
+            if vault_name and (new_items or to_update):
+                from ..sync_client import auto_push_vault
+
+                auto_push_vault(vault_name, store.fernet)
+            skipped_count = len(skipped_items) + (0 if update_existing else len(changed_items))
+            return jsonify(
+                {
+                    "success": True,
+                    "format": resolved_fmt,
+                    "target": vault_name or "personal",
+                    "imported": stats["imported"],
+                    "updated": stats["updated"],
+                    "skipped": skipped_count,
+                }
+            )
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
+        except (ValueError, json.JSONDecodeError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error(f"Import apply failed: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_export_data_route(app, store, vault_manager, require_auth):
+    @app.route("/api/export", methods=["POST"])
+    @require_auth
+    def api_export_data():
+        try:
+            data = request.get_json(silent=True) or {}
+            fmt = (data.get("format") or "json").strip().lower()
+            if fmt not in EXPORT_FORMATS:
+                return jsonify({"error": f"Unsupported export format: {fmt}"}), 400
+            vault_name = (data.get("vault_name") or "").strip() or None
+            k8s_name = (data.get("k8s_name") or "sinduk-secrets").strip() or "sinduk-secrets"
+            rows = (
+                collect_vault_export_rows(vault_manager, vault_name, store.fernet)
+                if vault_name
+                else collect_personal_export_rows(store)
+            )
+            payload = format_export_payload(rows, fmt, k8s_name=k8s_name)
+            ext, mimetype = _EXPORT_FILE_META[fmt]
+            filename = f"{_safe_download_stem(vault_name)}{ext}"
+            return Response(
+                payload.encode("utf-8"),
+                mimetype=mimetype,
+                headers={"Content-Disposition": f"attachment; filename={filename}"},
+            )
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error(f"Data export failed: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_import_export_routes(app, store, vault_manager, require_auth):
+    _register_import_preview_route(app, store, vault_manager, require_auth)
+    _register_import_apply_route(app, store, vault_manager, require_auth)
+    _register_export_data_route(app, store, vault_manager, require_auth)
+
+
+def _register_backup_export_route(app, store, require_auth, vault_manager=None):
     @app.route("/api/backup/export", methods=["POST"])
     @require_auth
     def api_backup_export():
         try:
-            data = request.get_json()
+            data = request.get_json(silent=True) or {}
             backup_password = data.get("password", "")
+            vault_name = (data.get("vault_name") or "").strip() or None
             if len(backup_password) < 6:
-                return (
-                    jsonify({"error": "Backup password must be at least 6 characters"}),
-                    400,
-                )
-            blob = store.export_encrypted_backup(backup_password)
-            from flask import Response
-
+                return jsonify({"error": "Backup password must be at least 6 characters"}), 400
+            if vault_name:
+                if vault_manager is None:
+                    return jsonify({"error": "Vault backups not configured"}), 501
+                blob = vault_manager.export_vault_backup(vault_name, backup_password, store.fernet)
+                filename = f"{_safe_download_stem(vault_name)}_backup.sinduk"
+            else:
+                blob = store.export_encrypted_backup(backup_password)
+                filename = "sinduk_backup.sinduk"
             return Response(
                 blob,
                 mimetype="application/octet-stream",
-                headers={"Content-Disposition": "attachment; filename=sinduk_backup.sinduk"},
+                headers={"Content-Disposition": f"attachment; filename={filename}"},
             )
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
         except Exception as e:
             logger.error(f"Backup export failed: {e}")
             return jsonify({"error": str(e)}), 500
 
+
+def _register_backup_import_route(app, store, require_auth, vault_manager=None):
     @app.route("/api/backup/import", methods=["POST"])
     @require_auth
     def api_backup_import():
         try:
             backup_password = request.form.get("password", "")
             overwrite = request.form.get("overwrite", "false").lower() == "true"
+            vault_name = (request.form.get("vault_name") or "").strip() or None
             if "file" not in request.files:
                 return jsonify({"error": "No file uploaded"}), 400
             file_obj = request.files["file"]
             blob = file_obj.read()
-            stats = store.import_encrypted_backup(blob, backup_password, merge=not overwrite)
+            if vault_name:
+                if vault_manager is None:
+                    return jsonify({"error": "Vault backups not configured"}), 501
+                stats = vault_manager.import_vault_backup(
+                    vault_name, blob, backup_password, store.fernet, merge=not overwrite
+                )
+                from ..sync_client import auto_push_vault
+
+                auto_push_vault(vault_name, store.fernet)
+            else:
+                stats = store.import_encrypted_backup(blob, backup_password, merge=not overwrite)
             return jsonify({"success": True, **stats})
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
         except Exception as e:
             logger.error(f"Backup import failed: {e}")
             return jsonify({"error": str(e)}), 500
+
+
+def _register_backup_routes(app, store, require_auth, vault_manager=None):
+    _register_backup_export_route(app, store, require_auth, vault_manager)
+    _register_backup_import_route(app, store, require_auth, vault_manager)
 
 
 def _register_ssh_rest_routes(app, store, ssh_manager, require_auth, vault_manager=None):
@@ -1854,6 +2068,7 @@ def _register_vault_secrets_routes(app, store, vault_manager, require_auth):
     _register_delete_vault_secret_route(app, store, vault_manager, require_auth)
     _register_vault_totp_route(app, store, vault_manager, require_auth)
     _register_vault_history_routes(app, store, vault_manager, require_auth)
+    _register_vault_trash_routes(app, store, vault_manager, require_auth)
 
 
 def _register_list_vault_secrets_route(app, store, vault_manager, require_auth):
@@ -1983,21 +2198,29 @@ def _register_vault_totp_route(app, store, vault_manager, require_auth):
             return jsonify({"error": str(e)}), 500
 
 
+def _resolve_vault_secret_label_for_history(vault_manager, vault_name: str, secret_id: str) -> str | None:
+    secrets = vault_manager.list_secrets(vault_name)
+    label = next((row[1] for row in secrets if row[0] == secret_id), None)
+    if label:
+        return label
+    deleted = vault_manager.list_deleted_secrets(vault_name)
+    return next((item["label"] for item in deleted if item["id"] == secret_id), None)
+
+
 def _register_vault_history_get_route(app, vault_manager, require_auth):
     @app.route("/api/vaults/<path:vault_name>/secrets/<secret_id>/history", methods=["GET"])
     @require_auth
     def get_vault_secret_history_api(vault_name, secret_id):
         try:
-            secrets = vault_manager.list_secrets(vault_name)
-            label = next((row[1] for row in secrets if row[0] == secret_id), None)
+            label = _resolve_vault_secret_label_for_history(vault_manager, vault_name, secret_id)
             if not label:
                 return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
-            revs = vault_manager.get_secret_history(vault_name, label)
+            revs = vault_manager.get_secret_history(vault_name, secret_id)
             formatted = [
                 {
                     "version": r.get("rev"),
                     "rev": r.get("rev"),
-                    "label": label,
+                    "label": r.get("label") or label,
                     "actor": r.get("author") or "-",
                     "deleted": r.get("deleted", False),
                     "created_at": r.get("updated_at"),
@@ -2024,11 +2247,10 @@ def _register_vault_rollback_route(app, store, vault_manager, require_auth):
             rev = data.get("version") or data.get("rev")
             if rev is None:
                 return jsonify({"error": "Revision number is required"}), 400
-            secrets = vault_manager.list_secrets(vault_name)
-            label = next((row[1] for row in secrets if row[0] == secret_id), None)
+            label = _resolve_vault_secret_label_for_history(vault_manager, vault_name, secret_id)
             if not label:
                 return jsonify({"error": ERR_SECRET_NOT_FOUND}), 404
-            res = vault_manager.rollback_secret(vault_name, label, int(rev), store.fernet)
+            res = vault_manager.rollback_secret(vault_name, secret_id, int(rev), store.fernet)
             from ..sync_client import auto_push_vault
 
             auto_push_vault(vault_name, store.fernet)
@@ -2043,6 +2265,54 @@ def _register_vault_rollback_route(app, store, vault_manager, require_auth):
 def _register_vault_history_routes(app, store, vault_manager, require_auth):
     _register_vault_history_get_route(app, vault_manager, require_auth)
     _register_vault_rollback_route(app, store, vault_manager, require_auth)
+
+
+def _register_vault_trash_list_route(app, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/trash", methods=["GET"])
+    @require_auth
+    def list_vault_trash_api(vault_name):
+        try:
+            raw_items = vault_manager.list_deleted_secrets(vault_name)
+            items = [
+                {
+                    **item,
+                    "deleted_date": (
+                        datetime.fromtimestamp(item["deleted_at"]).strftime(_DT_FMT) if item.get("deleted_at") else ""
+                    ),
+                    "restorable": item.get("restore_rev") is not None,
+                }
+                for item in raw_items
+            ]
+            return jsonify({"items": items})
+        except (PermissionError, ValueError) as e:
+            return jsonify({"error": str(e)}), 403
+        except Exception as e:
+            logger.error(f"Error listing vault trash: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_vault_trash_restore_route(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/trash/<secret_id>/restore", methods=["POST"])
+    @require_auth
+    def restore_vault_trash_api(vault_name, secret_id):
+        try:
+            res = vault_manager.restore_deleted_secret(vault_name, secret_id, store.fernet)
+            from ..sync_client import auto_push_vault
+
+            auto_push_vault(vault_name, store.fernet)
+            return jsonify({"success": True, "result": res})
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error(f"Error restoring vault secret: {e}")
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_vault_trash_routes(app, store, vault_manager, require_auth):
+    _register_vault_trash_list_route(app, vault_manager, require_auth)
+    _register_vault_trash_restore_route(app, store, vault_manager, require_auth)
 
 
 def _register_delete_vault_secret_route(app, store, vault_manager, require_auth):
