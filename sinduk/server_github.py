@@ -41,57 +41,68 @@ class GitHubTokenVerifier(OIDCClient):
         return claims
 
 
+def _log_github_rule_event(store: SyncServerV2Store, action: str, rule: dict[str, Any]) -> None:
+    detail = f"{rule['principal_id']}:{rule['repository']}"
+    store.log_audit(action, _ORG_AUDIT_VAULT, g.v2_identity.token_label, g.v2_identity.principal_id, detail)
+
+
+def _handle_list_github_rules(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    return jsonify({"rules": store.meta.list_github_rules()})
+
+
+def _handle_create_github_rule(store: SyncServerV2Store, settings: AuthSettings):
+    if not _can_manage_org_principals(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    if not settings.public_url:
+        return jsonify({"error": _ERR_NO_PUBLIC_URL}), 409
+    body = request.get_json(silent=True) or {}
+    machine = store.get_principal(str(body.get("principal_id") or ""))
+    if machine is None or not machine["active"]:
+        return jsonify({"error": "Machine not found"}), 404
+    if machine["kind"] != "machine" or machine["org_role"] in ("owner", "org_admin"):
+        return jsonify({"error": "Only a machine without an admin role can sign in from GitHub Actions"}), 400
+    try:
+        rule = store.meta.create_github_rule(
+            principal_id=machine["id"],
+            repository=str(body.get("repository") or ""),
+            ref=str(body.get("ref") or ""),
+            environment=str(body.get("environment") or ""),
+            created_by=g.v2_identity.principal_id or g.v2_identity.token_label,
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    _log_github_rule_event(store, "org.github_rule.create", rule)
+    return jsonify({"rule": rule}), 201
+
+
+def _handle_delete_github_rule(store: SyncServerV2Store, rule_id: str):
+    if not _can_manage_org_principals(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    try:
+        rule = store.meta.delete_github_rule(rule_id)
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    _log_github_rule_event(store, "org.github_rule.delete", rule)
+    return jsonify({"status": "deleted", "id": rule_id})
+
+
 def _register_rule_routes(app: Flask, store: SyncServerV2Store, require_auth, settings: AuthSettings) -> None:
-    meta = store.meta
-
-    def log(action: str, rule: dict[str, Any]) -> None:
-        detail = f"{rule['principal_id']}:{rule['repository']}"
-        store.log_audit(action, _ORG_AUDIT_VAULT, g.v2_identity.token_label, g.v2_identity.principal_id, detail)
-
     @app.route("/api/v2/org/github-rules", methods=["GET"])
     @require_auth
     def list_github_rules_route():
-        if not _can_read_org_metadata(g.v2_identity):
-            return jsonify({"error": _ERR_FORBIDDEN}), 403
-        return jsonify({"rules": meta.list_github_rules()})
+        return _handle_list_github_rules(store)
 
     @app.route("/api/v2/org/github-rules", methods=["POST"])
     @require_auth
     def create_github_rule_route():
-        if not _can_manage_org_principals(g.v2_identity):
-            return jsonify({"error": _ERR_FORBIDDEN}), 403
-        if not settings.public_url:
-            return jsonify({"error": _ERR_NO_PUBLIC_URL}), 409
-        body = request.get_json(silent=True) or {}
-        machine = store.get_principal(str(body.get("principal_id") or ""))
-        if machine is None or not machine["active"]:
-            return jsonify({"error": "Machine not found"}), 404
-        if machine["kind"] != "machine" or machine["org_role"] in ("owner", "org_admin"):
-            return jsonify({"error": "Only a machine without an admin role can sign in from GitHub Actions"}), 400
-        try:
-            rule = meta.create_github_rule(
-                principal_id=machine["id"],
-                repository=str(body.get("repository") or ""),
-                ref=str(body.get("ref") or ""),
-                environment=str(body.get("environment") or ""),
-                created_by=g.v2_identity.principal_id or g.v2_identity.token_label,
-            )
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-        log("org.github_rule.create", rule)
-        return jsonify({"rule": rule}), 201
+        return _handle_create_github_rule(store, settings)
 
     @app.route("/api/v2/org/github-rules/<rule_id>", methods=["DELETE"])
     @require_auth
     def delete_github_rule_route(rule_id: str):
-        if not _can_manage_org_principals(g.v2_identity):
-            return jsonify({"error": _ERR_FORBIDDEN}), 403
-        try:
-            rule = meta.delete_github_rule(rule_id)
-        except LookupError as e:
-            return jsonify({"error": str(e)}), 404
-        log("org.github_rule.delete", rule)
-        return jsonify({"status": "deleted", "id": rule_id})
+        return _handle_delete_github_rule(store, rule_id)
 
 
 def _register_login_route(

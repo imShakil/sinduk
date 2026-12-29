@@ -70,7 +70,7 @@ def _is_ip_literal(host: str) -> bool:
 
 def _is_tcp_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
+        with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -302,7 +302,7 @@ class BrowserHost:
         self._store_factory = store_factory
         self._vault_factory = vault_factory
         self._clock = clock
-        self.idle_timeout_seconds = max(30, int(idle_timeout_seconds))
+        self.idle_timeout_seconds = max(30, idle_timeout_seconds)
         self._fernet: Fernet | None = None
         self._last_activity: float = 0.0
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -608,7 +608,7 @@ class BrowserHost:
             raise RuntimeError("Sinduk Web UI extra is not installed. Run: pip install 'sinduk[web]'")
 
         os.makedirs(web_cmd.WEB_STATE_DIR, exist_ok=True)
-        runner = f"from sinduk.commands.web import _run_server; _run_server({host!r}, {int(port)}, True, False)"
+        runner = f"from sinduk.commands.web import _run_server; _run_server({host!r}, {port}, True, False)"
         with open(web_cmd.WEB_LOG_PATH, "a", encoding="utf-8") as lf:
             proc = subprocess.Popen(
                 [sys.executable, "-c", runner],

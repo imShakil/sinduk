@@ -609,7 +609,7 @@ class SyncServerV2Store:
             payload["content"] = payload["text"]
         try:
             resp = self._send_webhook_request(hook, event, payload)
-            return {"ok": bool(resp.ok), "status_code": resp.status_code, "error": None}
+            return {"ok": resp.ok, "status_code": resp.status_code, "error": None}
         except requests.RequestException as exc:
             return {"ok": False, "status_code": None, "error": f"{type(exc).__name__}: {exc}"}
 

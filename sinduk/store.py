@@ -1029,7 +1029,7 @@ class SecretStore:
             row = self.conn.execute(
                 "SELECT version, label, value_encrypted, type FROM secret_revisions "
                 "WHERE secret_id = ? AND version = ?",
-                (sid, int(version)),
+                (sid, version),
             ).fetchone()
             if not row:
                 raise ValueError(f"Revision v{version} not found for '{target}'.")

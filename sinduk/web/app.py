@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import base64
 import ipaddress
-import json
 import math
 import re
 import threading
@@ -1140,7 +1139,7 @@ def _register_import_preview_route(app, store, vault_manager, require_auth):
             )
         except PermissionError as e:
             return jsonify({"error": str(e)}), 403
-        except (ValueError, json.JSONDecodeError) as e:
+        except ValueError as e:
             return jsonify({"error": str(e)}), 400
         except Exception as e:
             logger.error(f"Import preview failed: {e}")
@@ -1178,7 +1177,7 @@ def _register_import_apply_route(app, store, vault_manager, require_auth):
             )
         except PermissionError as e:
             return jsonify({"error": str(e)}), 403
-        except (ValueError, json.JSONDecodeError) as e:
+        except ValueError as e:
             return jsonify({"error": str(e)}), 400
         except Exception as e:
             logger.error(f"Import apply failed: {e}")
@@ -2913,7 +2912,7 @@ def _register_sync_login_route(app, require_auth):
         return jsonify({"success": True, "server_url": clean_url, "principal": payload.get("principal") or {}})
 
 
-def _register_sync_sso_routes(app, require_auth):
+def _register_sync_sso_device_start_route(app, require_auth):
     @app.route("/api/sync/sso/device/start", methods=["POST"])
     @require_auth
     def sync_sso_device_start_route():
@@ -2927,11 +2926,23 @@ def _register_sync_sso_routes(app, require_auth):
             return jsonify({"error": payload.get("error") or f"Relay HTTP {status}"}), status
         return jsonify({"server_url": clean_url, **payload})
 
+
+def _handle_sso_device_poll_response(clean_url: str, payload: dict, status: int):
+    from ..sync_client import set_sync_config
+
+    if status == 200 and payload.get("token"):
+        set_sync_config(server_url=clean_url, token=str(payload["token"]).strip())
+        return jsonify({"status": "complete", "principal": payload.get("principal") or {}})
+    err_code = payload.get("error")
+    if err_code in ("authorization_pending", "slow_down"):
+        return jsonify({"status": "pending", "error": err_code})
+    return jsonify({"status": "error", "error": payload.get("error_description") or err_code or "SSO failed"}), 400
+
+
+def _register_sync_sso_device_poll_route(app, require_auth):
     @app.route("/api/sync/sso/device/poll", methods=["POST"])
     @require_auth
     def sync_sso_device_poll_route():
-        from ..sync_client import set_sync_config
-
         data = request.get_json(silent=True) or {}
         device_code = str(data.get("device_code") or "").strip()
         if not device_code:
@@ -2944,13 +2955,12 @@ def _register_sync_sso_routes(app, require_auth):
         )
         if err_resp is not None:
             return err_resp
-        if status == 200 and payload.get("token"):
-            set_sync_config(server_url=clean_url, token=str(payload["token"]).strip())
-            return jsonify({"status": "complete", "principal": payload.get("principal") or {}})
-        err_code = payload.get("error")
-        if err_code in ("authorization_pending", "slow_down"):
-            return jsonify({"status": "pending", "error": err_code})
-        return jsonify({"status": "error", "error": payload.get("error_description") or err_code or "SSO failed"}), 400
+        return _handle_sso_device_poll_response(clean_url, payload, status)
+
+
+def _register_sync_sso_routes(app, require_auth):
+    _register_sync_sso_device_start_route(app, require_auth)
+    _register_sync_sso_device_poll_route(app, require_auth)
 
 
 def _register_sync_logout_route(app, require_auth):
