@@ -211,3 +211,9 @@ __marimo__/
 **/.DS_Store
 **/.idea/
 node_modules/
+
+# VitePress build and staged public assets
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+docs/.vitepress/theme/fonts/
+docs/public/
