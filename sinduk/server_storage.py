@@ -19,6 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 from .core.bundle import BUNDLE_V2_MAGIC
 from .core.identity import PublicIdentity
 from .core.transport import validate_vault_id
+from .github_storage import GitHubRulesMixin
 from .invite_storage import OrgInvitesMixin
 
 PRINCIPAL_KINDS = ("person", "machine")
@@ -314,6 +315,24 @@ class MetaStore(Protocol):
 
     def emails_by_sinduk_user(self) -> dict[str, dict[str, Any]]:
         """The relay account linked to each Sinduk user ID; IDs that several accounts claim are left out."""
+        ...
+
+    def create_github_rule(
+        self, principal_id: str, repository: str, ref: str, environment: str, created_by: str
+    ) -> dict[str, Any]:
+        """Let workflows of a GitHub repository sign in as a machine."""
+        ...
+
+    def list_github_rules(self) -> list[dict[str, Any]]:
+        """List GitHub Actions rules with their machine's name."""
+        ...
+
+    def delete_github_rule(self, rule_id: str) -> dict[str, Any]:
+        """Remove a rule and end the sessions its machine got from GitHub."""
+        ...
+
+    def login_github_workflow(self, claims: dict[str, Any]) -> dict[str, Any]:
+        """Issue a short token for the machine whose rule matches these verified claims."""
         ...
 
     def redeem_org_invite(
@@ -708,7 +727,7 @@ def _audit_filters(action: str | None, vault_name: str | None, principal_id: str
     }
 
 
-class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
+class SQLiteMetaStore(GitHubRulesMixin, OrgInvitesMixin, _SQLiteConnMixin):
     """Default SQLite-backed MetaStore for Relay v2."""
 
     def init_schema(self) -> None:
@@ -919,6 +938,7 @@ class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
                 conn.execute("ALTER TABLE vault_requests ADD COLUMN genesis_hash TEXT NOT NULL DEFAULT ''")
                 conn.execute("ALTER TABLE vault_requests ADD COLUMN removal_verified_at INTEGER")
             self._init_org_invites_schema(conn)
+            self._init_github_rules_schema(conn)
             conn.commit()
 
     def _normalize_email(self, email: str | None) -> str | None:

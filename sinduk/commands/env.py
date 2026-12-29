@@ -25,7 +25,8 @@ from ..exporters import _safe_env_key, collect_personal_export_rows, collect_vau
 from ..helpers import resolve_vault_target
 from ..log import get_logger
 from ..store import SecretStore
-from ..sync_client import RelayTransport, resolve_server_params
+from ..github_login import resolve_relay_access
+from ..sync_client import RelayTransport
 from ..vault import VaultManager, VaultRole, get_user_identity, linked_device_id, load_identity_keys
 
 logger = get_logger("sinduk.commands.env")
@@ -392,7 +393,6 @@ def _load_vault_rows_from_relay(
 def _collect_run_rows(target_vault: str | None, server_url: str | None, api_token: str | None) -> list[dict] | None:
     """Resolve auth and decrypt secrets in memory for `sinduk run`."""
     machine = get_machine_identity_from_env()
-    resolved_server, resolved_token = resolve_server_params(server_url, api_token)
 
     if target_vault and machine is not None:
         fernet = None
@@ -407,6 +407,7 @@ def _collect_run_rows(target_vault: str | None, server_url: str | None, api_toke
     if not target_vault:
         return collect_personal_export_rows(store)
 
+    resolved_server, resolved_token = resolve_relay_access(server_url, api_token)
     explicit_remote = bool(server_url or os.environ.get("SINDUK_SYNC_SERVER"))
     if resolved_server and resolved_token and (explicit_remote or VaultManager().get_vault(target_vault) is None):
         return _load_vault_rows_from_relay(target_vault, resolved_server, resolved_token, fernet=fernet)

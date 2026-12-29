@@ -352,6 +352,8 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
    sinduk org token create <principal_id> --label ci-deploy --ttl 30d --allowed-cidr 10.0.0.0/8
    sinduk org token list
    sinduk org token revoke <token_id>
+   sinduk org github add <principal_id> acme/app --ref main   # GitHub Actions signs in without a token
+   sinduk org github list
    sinduk org audit --export csv -o relay-audit.csv
    sinduk org webhook create https://hooks.example.com/sinduk --events bundle.pushed,request.created,principal.offboarded
    ```

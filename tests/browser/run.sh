@@ -6,7 +6,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 export PYTHON=${PYTHON:-python} PYTHONPATH=$(dirname "$(dirname "$here")")
 status=0
-for script in behaviour appearance admin_session inbox join_page invite_flow; do
+for script in behaviour appearance admin_session inbox join_page invite_flow machines; do
   home=$(mktemp -d)
   touch "$home/.sinduk-browser-test"
   HOME=$home "$PYTHON" "$here/serve.py" > "$home/serve.log" 2>&1 &

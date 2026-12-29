@@ -34,7 +34,7 @@ This folder holds one file per phase. Each file has the phase's goal, its design
 | Import / export | Phase 1 |
 | Credentials per environment (dev, staging, prod) | Phase 4 |
 | RBAC | [Phase 2](phase-2-signed-protocol.md) (vault roles, signed), Phase 3 (org roles on the relay) |
-| SSO (OIDC / SAML) | [Phase 6](phase-6-sso.md) |
+| SSO (OIDC) | [Phase 6](phase-6-sso.md) |
 
 ## Phases
 
@@ -46,7 +46,7 @@ This folder holds one file per phase. Each file has the phase's goal, its design
 | 3. Transports | v3.1 | Relay v2 and S3 on the Phase 2 format | L | Done |
 | 4. Environments & CI | v3.2 | Per-environment credentials, `sinduk run`, machine identities | M | Done |
 | [5. Lifecycle & admin](phase-5-lifecycle-admin.md) | v3.3 | Devices, recovery, console, offboarding | L | Done |
-| [6. SSO](phase-6-sso.md) | v3.4+ | OIDC then SAML; the IdP never holds keys | L | Not started |
+| [6. SSO](phase-6-sso.md) | v3.4+ | OIDC sign-in, GitHub Actions identity; the IdP never holds keys | L | Built, except groups and SCIM ([#250](https://github.com/imShakil/sinduk/issues/250)) |
 
 Sizes are relative (S < M < L < XL), not dates.
 
@@ -216,4 +216,4 @@ Resolved questions are recorded in the phase that decided them.
 | 4 | How does a device offline longer than the tombstone window (90 days) rejoin? | Force a full resync from a trusted bundle | Phase 2 |
 | 5 | Keep `ssh` (and the web SSH terminal), `short`, and `ai` in the core package? | Move to extras or remove | Phase 0 |
 | 6 | Should org owners automatically become admins of every vault? | Opt-in, with a warning when a vault has fewer than 2 admins | Phase 5 |
-| 7 | OIDC or SAML first? | OIDC first, SAML through the same auth layer | Phase 6 |
+| 7 | OIDC or SAML first? | OIDC only. SAML is not planned (#119) | Phase 6 |

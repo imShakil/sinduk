@@ -71,7 +71,40 @@ sinduk identity create --machine ci-prod --project app --env prod
 sinduk sync push app/prod
 ```
 
-Then inject in CI:
+The `identity` holds the key that decrypts the vault, so it has to be a GitHub secret: the relay never has it. The relay login does not need one.
+
+**Sign in to the relay without a token**
+
+1. Set `SINDUK_PUBLIC_URL` on the relay to the address your workflows use.
+2. In `/admin`, click **Add machine**, choose its vaults and **GitHub Actions, without a token**, then enter the repository and, ideally, a branch or GitHub environment. For a machine that already exists, use **GitHub Actions → Allow a repository**, or:
+
+   ```sh
+   sinduk org github add <principal_id> acme/app --ref main
+   ```
+
+3. Let the job ask GitHub for its identity, and leave out `token`:
+
+   ```yaml
+   permissions:
+     contents: read
+     id-token: write
+   steps:
+     - uses: imShakil/sinduk@v3.4.0
+       with:
+         identity: ${{ secrets.SINDUK_IDENTITY }}
+         server: https://relay.example.com # exactly SINDUK_PUBLIC_URL
+         project: app
+         env: prod
+         command: pytest
+   ```
+
+Each run gets its own relay session for 15 minutes. `sinduk run --vault`, `sinduk scan --vault` and the Python SDK also sign in this way without the action, when `SINDUK_SYNC_SERVER` is set and no token is.
+
+- Without a branch or environment, anyone who can push to the repository can use the rule. `--ref` takes a branch, or a full ref with wildcards such as `refs/tags/v*`.
+- If several rules match, the most specific wins: environment, then branch or tag, then repository.
+- The rule remembers GitHub's ID for the repository on first use. If you rename or recreate the repository, remove the rule and add it again.
+
+**With a stored token** (other CI systems, or a relay GitHub can't be used with):
 
 ```yaml
 - uses: imShakil/sinduk@v3.2.0

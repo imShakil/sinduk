@@ -10,6 +10,8 @@ Versions follow [Semantic Versioning](https://semver.org).
   new version is submitted to the Chrome Web Store, Firefox Add-ons and Edge Add-ons once each store has credentials. The
   extension's version now comes from the release tag. See `docs/extension-releases.md`.
 
+- GitHub Actions can sign in to the relay with the workflow's own identity, so no relay token is stored in GitHub. Allow a
+  repository, branch or environment under **GitHub Actions** in `/admin`, or with `sinduk org github` (`#121`).
 - Join requests show the email of the requester's relay account, and whether SSO confirmed it, next to the safety code in
   the Request Inbox and `sinduk team requests` (`#120`).
 

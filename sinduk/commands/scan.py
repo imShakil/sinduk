@@ -16,7 +16,7 @@ from ..scanner import (
     scan_staged_diff,
 )
 from ..store import SecretStore
-from ..sync_client import resolve_server_params
+from ..github_login import resolve_relay_access
 from ..vault import VaultManager, get_user_identity
 from .env import _load_vault_rows_from_relay
 
@@ -75,7 +75,8 @@ def _gather_scan_source_rows(
         return rows
 
     vm = VaultManager()
-    resolved_server, resolved_token = resolve_server_params(server_url, api_token)
+    # Only a named vault is read from the relay
+    resolved_server, resolved_token = resolve_relay_access(server_url, api_token) if target_vault else (None, None)
     vault_names = [target_vault] if target_vault else [v["name"] for v in vm.list_vaults()]
     for vname in vault_names:
         rows.extend(
