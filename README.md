@@ -18,8 +18,8 @@ own computer, and lets a team share them without trusting the server in between.
 > so keep a separate copy of anything you cannot afford to lose. See the [changelog](CHANGELOG.md) and the
 > [security policy](SECURITY.md).
 
-**Contents:** [Install](#install) · [Quick start](#quick-start) · [Web UI](#web-ui) · [Share with a team](#share-with-a-team) ·
-[Run a relay](#run-a-relay) · [Environments and CI](#environments-and-ci) · [Backups and recovery](#backups-and-recovery) ·
+**Contents:** [Install](#install) · [Quick start](#quick-start) · [Browser extension](#browser-extension) · [Web UI](#web-ui) · [Share with a team](#share-with-a-team) ·
+[Run a relay](#run-a-relay) · [Environments, SDK & CI](#environments-sdk--ci) · [Backups and recovery](#backups-and-recovery) ·
 [Command reference](#command-reference) · [How it protects your secrets](#how-it-protects-your-secrets) ·
 [Upgrading from version 2](#upgrading-from-version-2)
 
@@ -45,24 +45,26 @@ sinduk --version
 ## Quick start
 
 ```sh
-sinduk init                                   # choose a master password
-sinduk add github alice my-password           # a password: label, username, password
+sinduk init                                   # choose a master password (and save your Personal Recovery Key)
+sinduk add github alice --generate            # generate a strong password automatically
 sinduk add stripe-key sk_test_12345           # a token: label, value
-sinduk list
+sinduk list --tag prod
 sinduk get github --clip                      # copy it; the clipboard is cleared after 30 seconds
+sinduk get github --totp                      # compute live RFC 6238 2FA code
+sinduk doctor                                 # audit weak, reused, expired, or stale secrets
 ```
 
 Leave the secret out, as in `sinduk add stripe-key --type token`, and sinduk asks for it, so it stays out of your shell
-history.
+history. You can also store `note`, `ssh`, and rich metadata (`--folder`, `--tag`, `--uri`, `--expires-in`, `--totp`).
 
 Bring secrets from somewhere else. This only shows what would change until you add `--apply`:
 
 ```sh
 sinduk import .env
-sinduk import export.csv --format bitwarden-csv --apply
+sinduk import export.json --format bitwarden-json --apply
 ```
 
-It reads `.env` files and exports from 1Password, Bitwarden, Infisical, Doppler and HashiCorp Vault.
+It reads `.env` files and exports from 1Password, Bitwarden (JSON/CSV including TOTP & folders), Infisical, Doppler and HashiCorp Vault.
 
 To avoid typing the master password for a while, cache its key in the OS keychain (needs the `keychain` extra):
 
@@ -70,6 +72,23 @@ To avoid typing the master password for a while, cache its key in the OS keychai
 sinduk unlock --remember 1h
 sinduk lock                                   # forget it again
 ```
+
+## Browser extension
+
+The [MV3 browser extension](extension/) works on **Chrome, Edge, Brave, and Firefox** through a local Native Messaging host (`sinduk-nm`) so master keys and decrypted secrets stay outside browser storage.
+
+1. Load `extension/` unpacked in Chrome (`chrome://extensions` → Developer mode → Load unpacked) or package a Store zip via `python3 scripts/package_extension.py --target chrome` (see [the Chrome Web Store guide](docs/chrome-web-store.md)).
+2. Register the local Native Messaging host:
+
+```sh
+sinduk browser install-host --chrome --extension-id <your_extension_id>
+# Or for Firefox:
+sinduk browser install-host --firefox
+```
+
+- **Zero browser key storage:** Keys live strictly in `sinduk-nm` process memory with auto-lock timeout or optional OS keychain cache (`https://mhosen.com/sinduk/privacy.html` / [privacy policy](docs/privacy.html)).
+- **Strict domain matching & autofill:** eTLD+1 & exact hostname matching, `https://` → `http://` downgrade protection, `Ctrl/Cmd+Shift+L` shortcut, and optional TOTP auto-copy.
+- **Full item CRUD & save detection:** Add/edit/trash passwords, tokens, SSH entries, and notes; opt-in token detection, login submit save prompts (or auto-save with Undo), password/passphrase generator, and automatic background Web UI launch when clicking **Web UI**.
 
 ## Web UI
 
@@ -79,9 +98,7 @@ sinduk web start      # or keep it running in the background
 sinduk web stop
 ```
 
-It only listens on your own computer, and locks itself after 15 minutes without use. You can manage secrets and vaults,
-add teammates, sync, make backups and open SSH sessions. A checklist on the home screen walks you through sharing your
-first vault.
+It binds strictly to loopback (`127.0.0.1:58371`), locks after inactivity, and supports optional **FIDO2/WebAuthn Passkey** quick-unlock. You can manage passwords (with live 30s TOTP countdowns), API tokens, SSH sessions (with in-browser terminal), secure notes, revision history & soft trash, **Vault Health** checks, **one-time ephemeral Share links** (`sinduk send`), teammates, sync, and **Personal Recovery Key** resets.
 
 ## Share with a team
 
@@ -137,26 +154,33 @@ Put an HTTPS proxy in front so others can reach it; clients refuse plain `http:/
 [hosting guide](docs/setup-and-hosting.md) has ready-made setups for systemd, Docker, Caddy and Tailscale, plus backups,
 upgrades, and [environment variables](.env.example).
 
-Then open `https://relay.example.com/admin`, sign in with the owner's token and choose **Add**. Enter a person's name and
-the vaults they may sync, and the console gives you a command to send them:
+Then open `https://relay.example.com/admin` and sign in with **Sign in with Google** (invite-only OIDC), **Email + Password** (`sinduk login`), or a bearer **Token**. Add teammates and create a setup command or scoped token:
 
 ```sh
 sinduk sync config set --server https://relay.example.com --token sinduk_tok_...
+sinduk login --sso                             # OIDC browser or device-code login
+sinduk org token create <principal_id> --ttl 30d --allowed-cidr 10.0.0.0/8
 ```
 
-Access to the relay and membership of a vault are separate on purpose. The relay admin decides who may *sync* a vault, and
-only a vault admin can let someone *read* it.
+Access to the relay and membership of a vault are separate on purpose. The relay admin decides who may *sync* a vault (and can export CSV/JSON audit logs or configure metadata-only webhooks), while only a vault admin can let someone *read* it.
 
-## Environments and CI
+## Environments, SDK & CI
 
-Group vaults by project and environment, and run a command with one environment's secrets:
+Group vaults by project and environment, resolve `${VAR}` references with `--base-vault` inheritance, scan for leaked secrets, and run commands or Kubernetes sync with secrets in memory:
 
 ```sh
 sinduk project create app --envs dev,staging,prod
 sinduk add --project app --env dev DB_URL postgres://localhost/app
-sinduk env diff app dev prod                  # which labels are missing where
+sinduk env diff app dev prod                  # compare environments (or --file .env)
+sinduk env template --project app --env dev > .env.example
 sinduk run --project app --env dev -- npm start
+sinduk run --project app --env dev --watch -- python app.py
+sinduk k8s sync --name app-secrets --namespace prod --project app --env prod
+sinduk send create --secret api-key --ttl 1h  # one-time encrypted URL (#fragment key)
+sinduk scan --staged                          # guard against committing secret values
 ```
+
+You can also load decrypted secrets in Python apps with the Flask-free SDK (`from sinduk.sdk import load_env`) or export Terraform variables (`sinduk export --format tfvars`).
 
 For CI, create a machine identity that can read a single environment:
 
@@ -169,7 +193,7 @@ Store the printed `SINDUK_IDENTITY` as a secret in your CI system. With a relay,
 console and store its token. In GitHub Actions:
 
 ```yaml
-- uses: imShakil/sinduk@v3.0.1
+- uses: imShakil/sinduk@v3.2.0
   with:
     identity: ${{ secrets.SINDUK_IDENTITY }}
     server: https://relay.example.com
@@ -187,11 +211,12 @@ sinduk backup export --vault team-infra --output team-infra.sinduk
 sinduk backup import --input team-infra.sinduk --vault team-infra
 ```
 
-> [!WARNING]
-> Nobody can reset your master password, and a vault with a single admin is lost along with that admin. Add a second admin,
-> or create a recovery key and keep it offline: `sinduk recovery create --vault team-infra`.
+Sinduk provides three independent zero-knowledge recovery layers:
+- **Personal Store:** Print or back up your offline recovery key (`sinduk recovery personal`) so you can recover and re-key with `sinduk recover` (or **Forgot master password?** in `sinduk web`).
+- **Team Vaults:** Add a second admin, or back up offline admin recovery keys with `sinduk recovery create --all` / `sinduk recovery restore --vault team-infra`.
+- **Relay Host:** Recover owner access with `sinduk org recover-owner` or reset relay login credentials with `sinduk org set-password`.
 
-Undo a change to a vault secret with `sinduk history LABEL --vault NAME` and `sinduk rollback LABEL --vault NAME --rev N`.
+Undo a change with `sinduk history LABEL [--vault NAME]`, `sinduk rollback`, or `sinduk trash list|restore|purge`.
 
 ## Command reference
 
@@ -199,34 +224,28 @@ Add `--help` to any command for its options. Most secret commands take `--vault 
 
 | Command | What it does |
 |---|---|
-| `add`, `get`, `list`, `update`, `delete` | Manage secrets |
+| `add`, `get`, `list`, `update`, `delete` | Manage passwords (`--totp`), tokens, SSH credentials, and notes |
+| `generate`, `doctor`, `scan` | Generate passwords/passphrases, audit vault health, and scan git diffs/files |
+| `trash`, `history`, `rollback`, `compact` | Soft-delete recovery and earlier secret revisions |
 | `ssh` | Connect with a saved SSH login |
-| `import`, `export` | Move secrets in, or out as JSON, CSV, `.env` or a Kubernetes Secret. Exports are not encrypted. |
+| `import`, `export` | Import/export JSON, CSV, `.env`, `tfvars`, Bitwarden, 1Password, Doppler, or K8s YAML |
 | `cc` | Copy piped input to the clipboard |
-| `init`, `passwd` | Set or change the master password |
-| `unlock`, `lock` | Remember the master password's key in the OS keychain, or forget it |
+| `init`, `passwd`, `recover` | Set, change, or recover the local master password |
+| `unlock`, `lock` | Cache or clear the master key in the OS keychain |
 | `backup` | Encrypted backups |
-| `web` | The local web UI |
-| `team` | Your identity, vaults, members, invites, key rotation and the audit log |
-| `project`, `env` | Vaults per environment, and the differences between them |
-| `run` | Run a command with secrets in its environment |
+| `web`, `browser` | Local Web UI (`127.0.0.1:58371`) and browser extension Native Messaging host setup |
+| `send` | Zero-knowledge one-time encrypted sharing links (`#fragment` key) |
+| `team`, `device`, `recovery` | Identities, vaults, members, key rotation, multi-device linking, and vault recovery |
+| `project`, `env`, `run`, `k8s` | Environment inheritance, `diff`/`template`/`clone`, process runner (`--watch`), and K8s sync |
 | `identity` | Machine identities for CI |
-| `history`, `rollback`, `compact` | A vault secret's earlier versions |
-| `device` | Link another computer to your account, or revoke a lost one |
-| `recovery` | Offline recovery keys |
-| `sync` | Push, pull and check vaults; set the relay |
-| `server`, `org` | Run a relay, and manage its people and access |
+| `login`, `logout`, `sync`, `server`, `org` | Relay auth (password/`--sso`), sync, self-hosted server, tokens, webhooks, and audit |
 
 ## How it protects your secrets
 
-- Your master password never leaves your computer. It is stretched with Argon2id to encrypt your personal secrets.
-- Each vault has its own key, wrapped separately for every member's public key. A relay, folder or bucket only ever holds
-  encrypted data.
-- Every change is signed, and every client checks the signatures. A server cannot add a member, change a role, forge a
-  secret or bring back an old version unnoticed.
-
-A relay can still see vault names, sizes and who synced when. The [threat model](docs/phases/README.md#threat-model) says
-exactly what is and is not protected. Please report security problems [privately](SECURITY.md).
+- Your master password never leaves your computer. It is stretched with **Argon2id** to encrypt your personal store (`Fernet`) and device keys (`Ed25519` / `X25519`).
+- Each team vault uses **ChaCha20-Poly1305 AEAD** with per-member wrapped keys and Ed25519-signed membership/record bundles. A relay, folder, or S3 bucket only ever stores ciphertext.
+- `sinduk send` encrypts locally with **AES-256-GCM** and keeps the key strictly in the URL `#fragment`—never sent to the relay.
+- See the [crypto review](docs/CRYPTO_REVIEW.md) and [threat model](docs/phases/README.md#threat-model) for exact guarantees and non-goals. Please report security problems [privately](SECURITY.md).
 
 ## Upgrading from version 2
 

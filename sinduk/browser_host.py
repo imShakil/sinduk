@@ -5,7 +5,9 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import socket
 import struct
+import subprocess  # nosec B404
 import sys
 import time
 from collections.abc import Callable
@@ -61,6 +63,14 @@ def _is_ip_literal(host: str) -> bool:
         ipaddress.ip_address(host)
         return True
     except ValueError:
+        return False
+
+
+def _is_tcp_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
         return False
 
 
@@ -302,6 +312,7 @@ class BrowserHost:
             "delete_item": self._cmd_delete_item,
             "get_totp": self._cmd_get_totp,
             "generate_password": self._cmd_generate_password,
+            "start_web_ui": self._cmd_start_web_ui,
         }
 
     def _enforce_idle_lock(self) -> None:
@@ -556,6 +567,48 @@ class BrowserHost:
             return {"value": val, "kind": "passphrase"}
         length = max(8, min(128, int(req.get("length") or 20)))
         return {"value": generate_secure_password(length=length), "kind": "password"}
+
+    def _cmd_start_web_ui(self, req: dict[str, Any]) -> dict[str, Any]:
+        from .commands import web as web_cmd
+
+        raw_url = str(req.get("url") or "").strip() or f"http://127.0.0.1:{web_cmd.WEB_DEFAULT_PORT}"
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").strip()
+        port = parsed.port or web_cmd.WEB_DEFAULT_PORT
+        if parsed.scheme != "http" or not host or not web_cmd._is_loopback_host(host):
+            return {"url": raw_url, "started": False, "running": False, "reason": "external_url"}
+
+        host_fmt = f"[{host}]" if ":" in host else host
+        target_url = f"http://{host_fmt}:{port}"
+        if _is_tcp_port_open(host, port):
+            return {"url": target_url, "started": False, "running": True}
+
+        if web_cmd.create_app is None:
+            raise RuntimeError("Sinduk Web UI extra is not installed. Run: pip install 'sinduk[web]'")
+
+        os.makedirs(web_cmd.WEB_STATE_DIR, exist_ok=True)
+        runner = f"from sinduk.commands.web import _run_server; _run_server({host!r}, {int(port)}, True, False)"
+        with open(web_cmd.WEB_LOG_PATH, "a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", runner],
+                stdout=lf,
+                stderr=lf,
+                stdin=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )  # nosec B603
+
+        web_cmd._save_state(proc.pid, host, port, web_cmd.WEB_LOG_PATH)
+        deadline = self._clock() + 3.0
+        while self._clock() < deadline:
+            if _is_tcp_port_open(host, port, timeout=0.15):
+                return {"url": target_url, "started": True, "running": True, "pid": proc.pid}
+            if proc.poll() is not None:
+                web_cmd._clear_state_files()
+                raise RuntimeError("Web UI process exited early; check ~/.config/sinduk/webui.log.")
+            time.sleep(0.1)
+
+        return {"url": target_url, "started": True, "running": False, "pid": proc.pid}
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         """Dispatch a single Native Messaging JSON request and return a response dict."""

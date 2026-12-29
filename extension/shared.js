@@ -1,4 +1,4 @@
-/* Shared helpers and Native Messaging bridge for Sinduk MV3 extension. */
+/* Shared settings and helpers for Sinduk MV3 extension. */
 
 const SINDUK_HOST = "com.sinduk.host";
 
@@ -20,29 +20,6 @@ const HIGH_CONFIDENCE_TOKEN_PATTERNS = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bsinduk_tok_[A-Za-z0-9_-]{20,}\b/,
 ];
-
-function sendHost(action, payload = {}) {
-  return new Promise((resolve, reject) => {
-    const req = { action, ...payload };
-    try {
-      chrome.runtime.sendNativeMessage(SINDUK_HOST, req, (resp) => {
-        const err = chrome.runtime.lastError;
-        if (err) {
-          return reject(new Error(err.message || "Native host unavailable"));
-        }
-        if (!resp) {
-          return reject(new Error("Empty response from sinduk-nm host"));
-        }
-        if (!resp.ok) {
-          return reject(new Error(resp.error || "Host request failed"));
-        }
-        resolve(resp);
-      });
-    } catch (e) {
-      reject(e);
-    }
-  });
-}
 
 async function loadSettings() {
   const res = await chrome.storage.local.get("sindukSettings");
