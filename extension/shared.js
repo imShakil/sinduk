@@ -10,6 +10,19 @@ const DEFAULT_SETTINGS = {
   defaultVault: "personal",
   ignoredDomains: [],
   webUiUrl: "http://127.0.0.1:58371",
+  generator: {
+    passphrase: false,
+    length: 20,
+    words: 4,
+    uppercase: true,
+    lowercase: true,
+    digits: true,
+    special: true,
+    avoidAmbiguous: false,
+    capitalize: true,
+    includeNumber: true,
+    separator: "-",
+  },
 };
 
 const HIGH_CONFIDENCE_TOKEN_PATTERNS = [
@@ -23,12 +36,21 @@ const HIGH_CONFIDENCE_TOKEN_PATTERNS = [
 
 async function loadSettings() {
   const res = await chrome.storage.local.get("sindukSettings");
-  return { ...DEFAULT_SETTINGS, ...(res?.sindukSettings || {}) };
+  const saved = res?.sindukSettings || {};
+  return {
+    ...DEFAULT_SETTINGS,
+    ...saved,
+    generator: { ...DEFAULT_SETTINGS.generator, ...(saved.generator || {}) },
+  };
 }
 
 async function saveSettings(patch) {
   const current = await loadSettings();
-  const next = { ...current, ...patch };
+  const next = {
+    ...current,
+    ...patch,
+    generator: { ...current.generator, ...(patch.generator || {}) },
+  };
   await chrome.storage.local.set({ sindukSettings: next });
   return next;
 }

@@ -568,11 +568,25 @@ class BrowserHost:
     def _cmd_generate_password(self, req: dict[str, Any]) -> dict[str, Any]:
         if req.get("passphrase"):
             words = max(3, min(12, int(req.get("words") or 4)))
-            sep = str(req.get("separator") or "-")
-            val = generate_passphrase(words=words, separator=sep, capitalize=True, include_number=True)
+            raw_sep = req.get("separator")
+            sep = "-" if raw_sep is None else str(raw_sep)[:3]
+            val = generate_passphrase(
+                words=words,
+                separator=sep,
+                capitalize=bool(req.get("capitalize", True)),
+                include_number=bool(req.get("include_number", True)),
+            )
             return {"value": val, "kind": "passphrase"}
         length = max(8, min(128, int(req.get("length") or 20)))
-        return {"value": generate_secure_password(length=length), "kind": "password"}
+        val = generate_secure_password(
+            length=length,
+            uppercase=bool(req.get("uppercase", True)),
+            lowercase=bool(req.get("lowercase", True)),
+            digits=bool(req.get("digits", True)),
+            special=bool(req.get("special", True)),
+            avoid_ambiguous=bool(req.get("avoid_ambiguous", False)),
+        )
+        return {"value": val, "kind": "password"}
 
     def _cmd_start_web_ui(self, req: dict[str, Any]) -> dict[str, Any]:
         from .commands import web as web_cmd

@@ -1,4 +1,5 @@
 import json
+import pytest
 from sinduk.helpers import (
     generate_secure_password,
     parse_secret_payload,
@@ -18,6 +19,26 @@ def test_generate_secure_password():
 
     pwd_min = generate_secure_password(4)  # should clamp to min 8
     assert len(pwd_min) == 8
+
+    # Lowercase only
+    low_only = generate_secure_password(16, uppercase=False, lowercase=True, digits=False, special=False)
+    assert len(low_only) == 16 and low_only.islower() and low_only.isalpha()
+
+    # Mix of capital and small letters (no digits or special)
+    letters_mix = generate_secure_password(18, uppercase=True, lowercase=True, digits=False, special=False)
+    assert letters_mix.isalpha()
+    assert any(c.isupper() for c in letters_mix) and any(c.islower() for c in letters_mix)
+
+    # Letters + digits without special characters
+    alnum = generate_secure_password(16, uppercase=True, lowercase=True, digits=True, special=False)
+    assert alnum.isalnum()
+
+    # Avoid ambiguous characters (O, 0, o, I, l, 1, |)
+    unambig = generate_secure_password(64, avoid_ambiguous=True)
+    assert not any(c in "O0oIl1|" for c in unambig)
+
+    with pytest.raises(ValueError, match="at least one"):
+        generate_secure_password(12, uppercase=False, lowercase=False, digits=False, special=False)
 
 
 def test_parse_and_serialize_password_json():

@@ -259,6 +259,21 @@ input, select, textarea {
   word-break: break-all;
 }
 
+.gen-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 8px;
+  margin-bottom: 6px;
+}
+
+.gen-grid .check {
+  margin-bottom: 6px;
+}
+
+.gen-span-2 {
+  grid-column: span 2;
+}
+
 .check {
   display: flex;
   align-items: center;
