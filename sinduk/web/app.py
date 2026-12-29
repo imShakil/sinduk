@@ -15,14 +15,21 @@ from functools import wraps
 from datetime import datetime
 from urllib.parse import urlparse
 import requests as http_requests  # type: ignore
-from ..core.identity import _b64u_encode, create_recovery_identity, decode_sinduk_id
+from ..core.identity import (
+    _b64u_encode,
+    create_device_pairing_code,
+    create_machine_identity,
+    create_recovery_identity,
+    decode_device_pairing_code,
+    decode_sinduk_id,
+)
 from ..envops import clone_vault_secrets, compute_label_diff, format_env_template
 from ..exporters import _safe_env_key
 from ..importers import parse_env
 from ..master_rekey import RekeyError, probe_master_key
 from ..send import build_send_url, encrypt_send_payload
 from ..store import MasterKeyError, SecretStore, _get_master_check_path, MASTER_CHECK_PLAINTEXT
-from ..vault import VaultManager, get_user_identity, set_user_identity
+from ..vault import VaultManager, get_user_identity, linked_device_id, save_linked_device_identity, set_user_identity
 from ..health import analyze_vault_health, generate_passphrase
 from ..helpers import extract_secret_metadata, parse_secret_payload, generate_secure_password
 from ..totp import generate_totp, parse_totp_input
@@ -35,6 +42,9 @@ logger = get_logger("sinduk.web")
 ERR_SECRET_NOT_FOUND = "Secret not found"
 _ERR_TRASH_UNSUPPORTED = "Trash not supported"
 _ERR_NOT_CONFIGURED = "Not configured"
+_ERR_PASSWORD_MIN_LEN = "Password must be at least 6 characters"
+_ERR_NO_IDENTITY = "Create your identity first."
+_ERR_INVALID_RELAY_RESP = "Invalid relay response"
 _DEFAULT_PASSKEY_LABEL = "Sinduk Passkey"
 _DT_FMT = "%Y-%m-%d %H:%M"
 _K_EXPIRES_AT = "expires_at"
@@ -287,6 +297,47 @@ def _register_auth_routes(app, store):
     _register_auth_login_route(app, store, throttle)
     _register_auth_recover_route(app, store, throttle)
     _register_auth_logout_route(app)
+    _register_auth_security_routes(app, store, _build_require_auth(store, app))
+
+
+def _register_auth_security_routes(app, store, require_auth):
+    @app.route("/api/auth/security", methods=["GET"])
+    @require_auth
+    def auth_security_info():
+        timeout_sec = int(app.config.get("INACTIVITY_TIMEOUT_SECONDS", DEFAULT_INACTIVITY_MINUTES * 60))
+        return jsonify({"inactivity_minutes": max(1, timeout_sec // 60)})
+
+    @app.route("/api/auth/lock", methods=["POST"])
+    @require_auth
+    def auth_lock_now():
+        store.fernet = None
+        store._raw_key = None
+        store._last_activity = None
+        session.clear()
+        return jsonify({"success": True})
+
+    @app.route("/api/auth/change-password", methods=["POST"])
+    @require_auth
+    def auth_change_password():
+        data = request.get_json(silent=True) or {}
+        current_pw = str(data.get("current_password") or "")
+        new_pw = str(data.get("new_password") or "")
+        confirm = str(data.get("confirm") or "")
+        if not current_pw:
+            return jsonify({"error": "Current master password is required"}), 400
+        if len(new_pw) < 6:
+            return jsonify({"error": _ERR_PASSWORD_MIN_LEN}), 400
+        if new_pw != confirm:
+            return jsonify({"error": "New passwords do not match"}), 400
+        if not store.verify_master_password(current_pw):
+            return jsonify({"error": "Current master password is incorrect"}), 401
+        try:
+            store.require_fernet(current_pw)
+            store.change_master_password(new_pw)
+        except (ValueError, RuntimeError, RekeyError) as exc:
+            return jsonify({"error": str(exc)}), 400
+        _mark_web_authenticated(store)
+        return jsonify({"success": True, "message": "Master password changed and data re-encrypted."})
 
 
 def _register_setup_status_route(app, store):
@@ -304,7 +355,7 @@ def _register_setup_init_route(app, store):
         data = request.get_json() or {}
         password = data.get("password", "")
         if len(password) < 6:
-            return jsonify({"error": "Password must be at least 6 characters"}), 400
+            return jsonify({"error": _ERR_PASSWORD_MIN_LEN}), 400
 
         confirm = data.get("confirm", "")
         if password != confirm:
@@ -427,7 +478,7 @@ def _register_auth_recover_route(app, store, throttle: LoginThrottle):
         if not recovery_key:
             return jsonify({"error": "Personal recovery key is required"}), 400
         if len(new_password) < 6:
-            return jsonify({"error": "Password must be at least 6 characters"}), 400
+            return jsonify({"error": _ERR_PASSWORD_MIN_LEN}), 400
         if new_password != confirm:
             return jsonify({"error": "Passwords do not match"}), 400
 
@@ -1361,12 +1412,215 @@ def _start_output_streaming(socketio, ssh_manager, connection_id):
 def _register_vault_routes(app, store, vault_manager, require_auth):
     """Register all vault/team API endpoints."""
     _register_identity_routes(app, store, require_auth)
+    _register_device_routes(app, store, vault_manager, require_auth)
     _register_vault_crud_routes(app, store, vault_manager, require_auth)
     _register_project_and_env_routes(app, store, vault_manager, require_auth)
     _register_vault_secrets_routes(app, store, vault_manager, require_auth)
     _register_vault_members_routes(app, store, vault_manager, require_auth)
     _register_vault_inbox_routes(app, store, vault_manager, require_auth)
     _register_vault_audit_routes(app, vault_manager, require_auth)
+
+
+def _resolve_pair_target_vaults(vault_manager, vault_name: str, all_vaults: bool) -> list[str]:
+    if vault_name:
+        return [vault_name]
+    if all_vaults:
+        return [v["name"] for v in vault_manager.list_vaults()]
+    return []
+
+
+def _register_device_status_route(app, require_auth):
+    @app.route("/api/devices/status", methods=["GET"])
+    @require_auth
+    def devices_status_route():
+        identity = get_user_identity() or {}
+        return jsonify(
+            {
+                "user_id": identity.get("user_id", ""),
+                "user_name": identity.get("user_name", ""),
+                "device_id": linked_device_id(identity) or "",
+                "device_name": identity.get("device_name", ""),
+                "linked_device": bool(identity.get("linked_device")),
+                "safety_code": identity.get("safety_code", ""),
+            }
+        )
+
+
+def _register_device_pair_start_route(app, store, require_auth):
+    @app.route("/api/devices/pair/start", methods=["POST"])
+    @require_auth
+    def devices_pair_start_route():
+        import socket
+
+        data = request.get_json(silent=True) or {}
+        existing = get_user_identity()
+        if existing.get("user_id") and not bool(data.get("force", False)):
+            return (
+                jsonify({"error": f"This device already has identity {existing['user_id']}. Pass force to replace."}),
+                409,
+            )
+        dev_name = str(data.get("device_name") or "").strip() or socket.gethostname() or "new-device"
+        try:
+            pairing = create_device_pairing_code(dev_name, store.fernet)
+            save_linked_device_identity(pairing, backup_existing=bool(existing))
+        except (ValueError, RuntimeError) as exc:
+            return jsonify({"error": str(exc)}), 400
+        return (
+            jsonify(
+                {
+                    "success": True,
+                    "device_id": pairing["device_id"],
+                    "device_name": pairing["device_name"],
+                    "safety_code": pairing["safety_code"],
+                    "pairing_code": pairing["pairing_code"],
+                }
+            ),
+            201,
+        )
+
+
+def _register_device_pair_decode_route(app, require_auth):
+    @app.route("/api/devices/pair/decode", methods=["POST"])
+    @require_auth
+    def devices_pair_decode_route():
+        data = request.get_json(silent=True) or {}
+        code = str(data.get("pairing_code") or "").strip()
+        try:
+            info = decode_device_pairing_code(code)
+            return jsonify(
+                {
+                    "device_id": info["device_id"],
+                    "device_name": info["device_name"],
+                    "safety_code": info["safety_code"],
+                }
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+
+def _register_device_pair_authorize_route(app, store, vault_manager, require_auth):
+    @app.route("/api/devices/pair/authorize", methods=["POST"])
+    @require_auth
+    def devices_pair_authorize_route():
+        data = request.get_json(silent=True) or {}
+        identity = get_user_identity()
+        if not identity.get("user_id"):
+            return jsonify({"error": _ERR_NO_IDENTITY}), 400
+        code = str(data.get("pairing_code") or "").strip()
+        vault_name = str(data.get("vault_name") or "").strip()
+        all_vaults = bool(data.get("all_vaults", False))
+        try:
+            dev = decode_device_pairing_code(code)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        targets = _resolve_pair_target_vaults(vault_manager, vault_name, all_vaults)
+        if not targets:
+            return jsonify({"error": "Choose a vault or select all vaults to authorize this device."}), 400
+        linked, skipped = _link_device_targets(vault_manager, targets, dev, identity["user_id"], store.fernet)
+        return jsonify(
+            {
+                "success": True,
+                "device_id": dev["device_id"],
+                "device_name": dev["device_name"],
+                "safety_code": dev["safety_code"],
+                "linked": linked,
+                "skipped": skipped,
+            }
+        )
+
+
+def _register_vault_device_routes(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/devices", methods=["GET"])
+    @require_auth
+    def list_vault_devices_route(vault_name):
+        try:
+            return jsonify({"devices": vault_manager.list_devices(vault_name)})
+        except (PermissionError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 403
+
+    @app.route("/api/vaults/<path:vault_name>/devices/<device_id>/revoke", methods=["POST"])
+    @require_auth
+    def revoke_vault_device_route(vault_name, device_id):
+        try:
+            res = vault_manager.revoke_device(vault_name, device_id, store.fernet)
+            from ..sync_client import auto_push_vault
+
+            auto_push_vault(vault_name, store.fernet)
+            return jsonify({"success": True, "result": res})
+        except (PermissionError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+
+def _register_device_routes(app, store, vault_manager, require_auth):
+    _register_device_status_route(app, require_auth)
+    _register_device_pair_start_route(app, store, require_auth)
+    _register_device_pair_decode_route(app, require_auth)
+    _register_device_pair_authorize_route(app, store, vault_manager, require_auth)
+    _register_vault_device_routes(app, store, vault_manager, require_auth)
+
+
+def _link_device_targets(vault_manager, targets, dev, user_id, fernet):
+    from ..sync_client import auto_push_vault
+
+    linked, skipped = [], []
+    for vname in targets:
+        try:
+            res = vault_manager.link_device(
+                vname,
+                target_user_id=user_id,
+                device_id=dev["device_id"],
+                device_name=dev["device_name"],
+                ed25519_pk=dev["ed25519_pk"],
+                x25519_pk=dev["x25519_pk"],
+                master_fernet=fernet,
+            )
+            auto_push_vault(vname, fernet)
+            linked.append(res)
+        except (ValueError, PermissionError) as exc:
+            skipped.append({"vault": vname, "error": str(exc)})
+    return linked, skipped
+
+
+def _register_machine_identity_route(app, store, vault_manager, require_auth):
+    @app.route("/api/vaults/<path:vault_name>/identity/machine", methods=["POST"])
+    @require_auth
+    def create_machine_identity_route(vault_name):
+        data = request.get_json(silent=True) or {}
+        machine_name = str(data.get("machine_name") or "").strip()
+        role = str(data.get("role") or "viewer").strip().lower()
+        if not machine_name:
+            return jsonify({"error": "Machine name is required"}), 400
+        if role not in ("viewer", "editor"):
+            return jsonify({"error": "Role must be viewer or editor"}), 400
+        try:
+            machine = create_machine_identity(machine_name)
+            vault_manager.add_member(
+                vault_name,
+                machine["user_id"],
+                machine["user_name"],
+                role=role,
+                master_fernet=store.fernet,
+                target_public_key=machine["public_key"],
+                target_signing_key=machine.get("ed25519_pk"),
+            )
+            from ..sync_client import auto_push_vault
+
+            auto_push_vault(vault_name, store.fernet)
+            return (
+                jsonify(
+                    {
+                        "success": True,
+                        "user_id": machine["user_id"],
+                        "user_name": machine["user_name"],
+                        "vault": vault_name,
+                        "role": role,
+                        "SINDUK_IDENTITY": machine["token"],
+                    }
+                ),
+                201,
+            )
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            return jsonify({"error": str(exc)}), 400
 
 
 def _parse_project_envs_param(raw_envs) -> list[str]:
@@ -1398,7 +1652,7 @@ def _register_create_project_route(app, store, vault_manager, require_auth):
             if not name:
                 return jsonify({"error": "Project name is required"}), 400
             if not get_user_identity():
-                return jsonify({"reason": "no_identity", "error": "Create your identity first."}), 400
+                return jsonify({"reason": "no_identity", "error": _ERR_NO_IDENTITY}), 400
             envs = _parse_project_envs_param(data.get("envs"))
             created = vault_manager.create_project(name, envs=envs, description=description, master_fernet=store.fernet)
             from ..sync_client import auto_push_vault
@@ -1535,7 +1789,7 @@ def _register_create_vault_route(app, store, vault_manager, require_auth):
             if not name:
                 return jsonify({"error": "Vault name is required"}), 400
             if not get_user_identity():
-                return jsonify({"reason": "no_identity", "error": "Create your identity first."}), 400
+                return jsonify({"reason": "no_identity", "error": _ERR_NO_IDENTITY}), 400
             meta = vault_manager.create_vault(name, description=description, master_fernet=store.fernet)
             from ..sync_client import auto_push_vault
 
@@ -1963,6 +2217,7 @@ def _register_rotate_vault_key_route(app, store, vault_manager, require_auth):
 
 def _register_vault_crypto_routes(app, store, vault_manager, require_auth):
     _register_rotate_vault_key_route(app, store, vault_manager, require_auth)
+    _register_machine_identity_route(app, store, vault_manager, require_auth)
 
 
 def _register_vault_inbox_routes(app, store, vault_manager, require_auth):
@@ -2233,10 +2488,164 @@ def _register_sync_status_route(app, vault_manager, require_auth):
             return jsonify({"error": str(e)}), 500
 
 
+def _resolve_clean_relay_url(raw_url: str | None) -> tuple[str | None, str | None]:
+    from ..sync_client import _normalize_and_validate_server_url, resolve_server_params
+
+    candidate, _ = resolve_server_params(raw_url or None, None)
+    if not candidate:
+        return None, "Relay server URL is required."
+    clean, err = _normalize_and_validate_server_url(candidate)
+    if err or not clean:
+        return None, err or "Invalid relay server URL."
+    return clean, None
+
+
+def _parse_relay_json_response(resp):
+    from ..sync_client import summarize_http_response
+
+    try:
+        return resp.json(), None
+    except ValueError:
+        return None, f"Relay error (HTTP {resp.status_code}): {summarize_http_response(resp)}"
+
+
+def _relay_auth_call(method: str, raw_url: str, path: str, *, json_body: dict | None = None, timeout: int = 10):
+    clean_url, err = _resolve_clean_relay_url(raw_url)
+    if err or not clean_url:
+        return None, None, 0, (jsonify({"error": err}), 400)
+    target = f"{clean_url}{path}"
+    try:
+        if method == "GET":
+            resp = http_requests.get(target, timeout=timeout)  # NOSONAR - pythonsecurity:S5144: validated relay URL
+        else:
+            resp = http_requests.post(
+                target, json=json_body, timeout=timeout
+            )  # NOSONAR - pythonsecurity:S5144: validated relay URL
+    except Exception as exc:
+        return clean_url, None, 0, (jsonify({"error": f"Could not reach relay ({clean_url}): {exc}"}), 502)
+    payload, parse_err = _parse_relay_json_response(resp)
+    if parse_err or not isinstance(payload, dict):
+        return clean_url, None, resp.status_code, (jsonify({"error": parse_err or _ERR_INVALID_RELAY_RESP}), 502)
+    return clean_url, payload, resp.status_code, None
+
+
+def _register_sync_methods_route(app, require_auth):
+    @app.route("/api/sync/methods", methods=["POST"])
+    @require_auth
+    def sync_auth_methods_route():
+        data = request.get_json(silent=True) or {}
+        clean_url, payload, status, err_resp = _relay_auth_call(
+            "GET", str(data.get("server_url") or "").strip(), "/api/v2/auth/methods", timeout=5
+        )
+        if err_resp is not None:
+            return err_resp
+        if status >= 400:
+            return jsonify({"error": payload.get("error") or f"Relay HTTP {status}"}), status
+        return jsonify({"server_url": clean_url, **payload})
+
+
+def _register_sync_login_route(app, require_auth):
+    @app.route("/api/sync/login", methods=["POST"])
+    @require_auth
+    def sync_password_login_route():
+        from ..sync_client import set_sync_config
+
+        data = request.get_json(silent=True) or {}
+        identifier = str(data.get("identifier") or "").strip()
+        pw = str(data.get("password") or "")
+        if not identifier or not pw:
+            return jsonify({"error": "Email/username and relay password are required."}), 400
+        clean_url, payload, status, err_resp = _relay_auth_call(
+            "POST",
+            str(data.get("server_url") or "").strip(),
+            "/api/v2/auth/login",
+            json_body={"identifier": identifier, "password": pw},
+            timeout=15,
+        )
+        if err_resp is not None:
+            return err_resp
+        if status >= 400:
+            return jsonify({"error": payload.get("error") or f"Relay login failed ({status})"}), status
+        token = str(payload.get("token") or "").strip()
+        if not token:
+            return jsonify({"error": "Relay response did not include a token."}), 502
+        set_sync_config(server_url=clean_url, token=token)
+        return jsonify({"success": True, "server_url": clean_url, "principal": payload.get("principal") or {}})
+
+
+def _register_sync_sso_routes(app, require_auth):
+    @app.route("/api/sync/sso/device/start", methods=["POST"])
+    @require_auth
+    def sync_sso_device_start_route():
+        data = request.get_json(silent=True) or {}
+        clean_url, payload, status, err_resp = _relay_auth_call(
+            "POST", str(data.get("server_url") or "").strip(), "/api/v2/auth/oidc/device/start", json_body={}
+        )
+        if err_resp is not None:
+            return err_resp
+        if status >= 400:
+            return jsonify({"error": payload.get("error") or f"Relay HTTP {status}"}), status
+        return jsonify({"server_url": clean_url, **payload})
+
+    @app.route("/api/sync/sso/device/poll", methods=["POST"])
+    @require_auth
+    def sync_sso_device_poll_route():
+        from ..sync_client import set_sync_config
+
+        data = request.get_json(silent=True) or {}
+        device_code = str(data.get("device_code") or "").strip()
+        if not device_code:
+            return jsonify({"error": "device_code is required."}), 400
+        clean_url, payload, status, err_resp = _relay_auth_call(
+            "POST",
+            str(data.get("server_url") or "").strip(),
+            "/api/v2/auth/oidc/device/token",
+            json_body={"device_code": device_code},
+        )
+        if err_resp is not None:
+            return err_resp
+        if status == 200 and payload.get("token"):
+            set_sync_config(server_url=clean_url, token=str(payload["token"]).strip())
+            return jsonify({"status": "complete", "principal": payload.get("principal") or {}})
+        err_code = payload.get("error")
+        if err_code in ("authorization_pending", "slow_down"):
+            return jsonify({"status": "pending", "error": err_code})
+        return jsonify({"status": "error", "error": payload.get("error_description") or err_code or "SSO failed"}), 400
+
+
+def _register_sync_logout_route(app, require_auth):
+    @app.route("/api/sync/logout", methods=["POST"])
+    @require_auth
+    def sync_logout_route():
+        from ..sync_client import clear_sync_token, resolve_server_params
+
+        srv, tok = resolve_server_params()
+        clean_url, _ = _resolve_clean_relay_url(srv)
+        if clean_url and tok:
+            try:
+                http_requests.post(  # NOSONAR - pythonsecurity:S5144: validated user-configured relay URL
+                    f"{clean_url}/api/v2/auth/logout",
+                    headers={"Authorization": f"Bearer {tok}"},
+                    timeout=5,
+                )
+            except Exception as exc:
+                logger.debug("Best-effort relay logout failed: %s", exc)
+        clear_sync_token()
+        return jsonify({"success": True})
+
+
+def _register_sync_auth_routes(app, require_auth):
+    _register_sync_methods_route(app, require_auth)
+    _register_sync_login_route(app, require_auth)
+    _register_sync_sso_routes(app, require_auth)
+    _register_sync_logout_route(app, require_auth)
+
+
 def _register_sync_routes(app, store, vault_manager, require_auth):
     """Register sync configuration and manual sync trigger endpoints."""
     _register_get_sync_config_route(app, require_auth)
     _register_set_sync_config_route(app, require_auth)
+    _register_sync_auth_routes(app, require_auth)
     _register_sync_both_route(app, store, vault_manager, require_auth)
     _register_sync_push_route(app, store, require_auth)
     _register_sync_pull_route(app, store, require_auth)

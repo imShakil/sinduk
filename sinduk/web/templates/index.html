@@ -92,6 +92,7 @@
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openHealthModal()" title="Vault Health Audit"><i data-icon="shield-check"></i> Health</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openEnvModal()" title="Import .env file"><i data-icon="upload"></i> .env</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openBackupModal()"><i data-icon="archive"></i> Backup</button>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSecurityModal()" title="Master password, recovery key, passkeys &amp; devices"><i data-icon="lock"></i> Security</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSyncModal()" title="Configure sync server"><i data-icon="refresh-cw"></i> Sync</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSSHModal()"><i data-icon="terminal"></i> SSH</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openIdentityModal()" title="Your Sinduk ID, for joining team vaults"><i data-icon="id-card"></i> My ID</button>
@@ -534,8 +535,6 @@
         <div class="tabs">
           <button class="tab-btn active" data-click="switchTab('backup','export',this)">Export</button>
           <button class="tab-btn" data-click="switchTab('backup','import',this)">Import</button>
-          <button class="tab-btn" data-click="switchTab('backup','recovery',this)">Recovery Key</button>
-          <button class="tab-btn" data-click="switchTab('backup','passkey',this)">Passkey</button>
         </div>
         <div id="backup-panel-export" class="tab-panel active">
           <div class="backup-box">
@@ -573,8 +572,55 @@
           </div>
           <div id="backup-import-msg" class="alert hidden"></div>
         </div>
-        <div id="backup-panel-recovery" class="tab-panel">
+      </div>
+    </div>
+  </div>
+
+  <!-- Security & Account modal (Phase W3) -->
+  <div id="security-backdrop" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3><i data-icon="lock"></i> Security &amp; Account</h3>
+        <button type="button" class="modal-close" aria-label="Close" data-click="closeSecurityModal()"><i data-icon="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <div class="tabs">
+          <button type="button" id="sec-tab-password" class="tab-btn active" data-click="switchTab('security','password',this)">Password &amp; Lock</button>
+          <button type="button" id="sec-tab-recovery" class="tab-btn" data-click="switchTab('security','recovery',this)">Recovery Key</button>
+          <button type="button" id="sec-tab-passkey" class="tab-btn" data-click="switchTab('security','passkey',this)">Passkey</button>
+          <button type="button" id="sec-tab-devices" class="tab-btn" data-click="switchTab('security','devices',this)">Devices</button>
+        </div>
+
+        <div id="security-panel-password" class="tab-panel active">
           <div class="backup-box">
+            <h4>Session &amp; Auto-Lock</h4>
+            <p id="sec-autolock-text" class="help-text">Inactivity lock timeout: checking…</p>
+            <button type="button" class="btn btn-ghost btn-sm" data-click="lockSessionNow()"><i data-icon="lock"></i> Lock Vault Now</button>
+          </div>
+          <div class="backup-box" style="margin-top:1rem">
+            <h4>Change Master Password</h4>
+            <p class="help-text">Re-encrypts your Personal Store, device identity keys, and vault caches atomically.</p>
+            <div class="field">
+              <label for="sec-cur-pw">Current master password</label>
+              <input type="password" id="sec-cur-pw" autocomplete="current-password" />
+            </div>
+            <div class="grid-2col">
+              <div class="field">
+                <label for="sec-new-pw">New master password</label>
+                <input type="password" id="sec-new-pw" placeholder="Min 6 characters" autocomplete="new-password" />
+              </div>
+              <div class="field">
+                <label for="sec-new-pw2">Confirm new password</label>
+                <input type="password" id="sec-new-pw2" autocomplete="new-password" data-enter="changeMasterPassword()" />
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-click="changeMasterPassword()">Update Master Password</button>
+          </div>
+          <div id="security-password-msg" class="alert hidden"></div>
+        </div>
+
+        <div id="security-panel-recovery" class="tab-panel">
+          <div id="backup-panel-recovery" class="backup-box">
             <h4>Offline Personal Recovery Key</h4>
             <p>Your master key is wrapped locally in <code class="inline-code">recovery_wrap.bin</code> (zero server key escrow). Keep a printed or downloaded Emergency Kit offline so you can reset a forgotten master password via <code class="inline-code">sinduk recover</code> or the lock screen.</p>
             <div id="personal-recovery-status" class="alert alert-info">Checking recovery key status…</div>
@@ -585,7 +631,8 @@
           </div>
           <div id="backup-recovery-msg" class="alert hidden"></div>
         </div>
-        <div id="backup-panel-passkey" class="tab-panel">
+
+        <div id="security-panel-passkey" class="tab-panel">
           <div class="backup-box">
             <h4>Passkey / Touch ID Quick Unlock</h4>
             <p>Register a FIDO2 platform Passkey for quick unlock on <code class="inline-code">http://localhost</code> without typing your master password.</p>
@@ -595,6 +642,40 @@
           </div>
           <div id="backup-passkey-msg" class="alert hidden"></div>
         </div>
+
+        <div id="security-panel-devices" class="tab-panel">
+          <div class="backup-box">
+            <h4>This Device</h4>
+            <p id="sec-device-status" class="help-text">Checking device identity…</p>
+            <div class="grid-2col" style="margin-top:.6rem">
+              <div class="field">
+                <label for="pair-start-name">New device label</label>
+                <input type="text" id="pair-start-name" placeholder="e.g. work-macbook" autocomplete="off" />
+              </div>
+              <div style="display:flex;align-items:flex-end;margin-bottom:1.1rem">
+                <button type="button" class="btn btn-ghost btn-sm" data-click="startDevicePairing()"><i data-icon="laptop"></i> Generate Pairing Code (New Device)</button>
+              </div>
+            </div>
+            <div id="pair-start-output" class="hidden"></div>
+          </div>
+          <div class="backup-box" style="margin-top:1rem">
+            <h4>Authorize Another Device</h4>
+            <p class="help-text">Paste a <code class="inline-code">sinduk_pair_…</code> code from your new device, verify its safety code, and authorize access.</p>
+            <div class="field">
+              <label for="pair-auth-code">Pairing code</label>
+              <input type="text" id="pair-auth-code" placeholder="sinduk_pair_…" autocomplete="off" />
+            </div>
+            <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+              <button type="button" class="btn btn-ghost btn-sm" data-click="previewDevicePairing()">Verify Safety Code</button>
+              <button type="button" class="btn btn-primary btn-sm" data-click="authorizeDevicePairing()">Authorize Across All Vaults</button>
+            </div>
+            <div id="pair-auth-preview" class="alert alert-info hidden" style="margin-top:.75rem"></div>
+          </div>
+          <div id="security-devices-msg" class="alert hidden"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-click="closeSecurityModal()">Close</button>
       </div>
     </div>
   </div>
@@ -669,7 +750,10 @@
 
         <div class="team-members-header">
           <h4>Members</h4>
-          <button id="add-member-toggle-btn" class="btn btn-primary btn-sm" data-click="toggleAddMemberForm()">+ Add Member</button>
+          <div style="display:flex;gap:.45rem;flex-wrap:wrap">
+            <button id="add-machine-btn" type="button" class="btn btn-ghost btn-sm" data-click="createMachineIdentityPrompt()">+ CI Machine</button>
+            <button id="add-member-toggle-btn" class="btn btn-primary btn-sm" data-click="toggleAddMemberForm()">+ Add Member</button>
+          </div>
         </div>
 
         <!-- Add member form -->
@@ -711,6 +795,14 @@
 
         <!-- Members list -->
         <div id="team-members-list" class="team-members-list"></div>
+
+        <!-- Linked Devices (Phase W3) -->
+        <div id="team-devices-section" style="margin-top:1.25rem;">
+          <div class="team-members-header">
+            <h4><i data-icon="laptop"></i> Linked Devices</h4>
+          </div>
+          <div id="team-devices-list" class="team-members-list"></div>
+        </div>
 
         <!-- Request Inbox (Phase 5 #116) -->
         <div id="team-inbox-section" style="margin-top:1.25rem;">
@@ -764,6 +856,27 @@
           <label for="sync-server-token">Access Token (Bearer)</label>
           <input type="password" id="sync-server-token" placeholder="sinduk_tok_... (leave empty to keep existing)" />
         </div>
+        <details class="meta-details" id="sync-signin-details" style="margin-top:.5rem">
+          <summary>Or sign in to Relay (Email/Password or Google SSO)</summary>
+          <div style="margin-top:.75rem">
+            <div class="grid-2col">
+              <div class="field">
+                <label for="sync-login-ident">Email or username</label>
+                <input type="text" id="sync-login-ident" placeholder="alice@example.com" autocomplete="username" />
+              </div>
+              <div class="field">
+                <label for="sync-login-pw">Relay password</label>
+                <input type="password" id="sync-login-pw" placeholder="Relay password" autocomplete="current-password" />
+              </div>
+            </div>
+            <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.6rem">
+              <button type="button" class="btn btn-primary btn-sm" data-click="doRelayPasswordLogin()">Sign in with Password</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-click="startRelaySsoDeviceLogin()">Sign in with SSO (Device Code)</button>
+              <button type="button" id="sync-logout-btn" class="btn btn-danger btn-sm hidden" data-click="doRelayLogout()">Sign out from Relay</button>
+            </div>
+            <div id="sync-sso-box" class="alert alert-info hidden"></div>
+          </div>
+        </details>
         <div id="sync-settings-msg" class="alert hidden" style="margin-top:.5rem"></div>
       </div>
       <div class="modal-footer">
@@ -975,6 +1088,7 @@
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openHealthModal()"><i data-icon="shield-check"></i> Health Audit</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openEnvModal()"><i data-icon="upload"></i> Import .env</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openBackupModal()"><i data-icon="archive"></i> Backup</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSecurityModal()"><i data-icon="lock"></i> Security</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSyncModal()"><i data-icon="refresh-cw"></i> Sync Server</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSSHModal()"><i data-icon="terminal"></i> SSH</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openIdentityModal()"><i data-icon="id-card"></i> My ID</button>

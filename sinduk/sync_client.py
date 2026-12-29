@@ -40,6 +40,16 @@ def set_sync_config(server_url: str | None = None, token: str | None = None) -> 
     return config
 
 
+def clear_sync_token() -> bool:
+    """Remove saved bearer token from sync_config.json while preserving server_url."""
+    config = get_sync_config()
+    if not isinstance(config, dict) or "token" not in config:
+        return False
+    config.pop("token", None)
+    write_private(SYNC_CONFIG_PATH, json.dumps(config, indent=2))
+    return True
+
+
 def resolve_server_params(server_url: str | None = None, token: str | None = None) -> tuple[str | None, str | None]:
     """
     Resolve server_url and token using:

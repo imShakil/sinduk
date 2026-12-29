@@ -64,6 +64,7 @@ function bindBackdrops() {
     'audit-backdrop': closeAuditModal,
     'env-backdrop': closeEnvModal,
     'backup-backdrop': closeBackupModal,
+    'security-backdrop': closeSecurityModal,
     'sync-backdrop': closeSyncModal,
     'identity-backdrop': closeIdentityModal,
     'health-backdrop': closeHealthModal,
@@ -155,7 +156,7 @@ async function handleGlobalKeydown(e) {
     const open = {
       view: closeViewModal, edit: closeEditModal, ssh: closeSSHModal, backup: closeBackupModal, env: closeEnvModal,
       'new-vault': closeNewVaultModal, team: closeTeamModal, sync: closeSyncModal, audit: closeAuditModal,
-      identity: closeIdentityModal, 'env-tools': closeEnvToolsModal,
+      identity: closeIdentityModal, 'env-tools': closeEnvToolsModal, security: closeSecurityModal,
     };
     for (const [name, close] of Object.entries(open)) {
       if (!document.getElementById(`${name}-backdrop`).classList.contains('hidden')) { await close(); return; }
@@ -2607,12 +2608,140 @@ async function doEnvImport() {
 // ------------------------------------------------------------------
 // Backup
 // ------------------------------------------------------------------
-function openBackupModal() {
-  show('backup-backdrop');
+function openBackupModal() { show('backup-backdrop'); }
+function closeBackupModal() { hide('backup-backdrop'); }
+
+let _relaySsoPollTimer = null;
+
+function stopRelaySsoPoll() {
+  if (_relaySsoPollTimer) {
+    clearTimeout(_relaySsoPollTimer);
+    _relaySsoPollTimer = null;
+  }
+}
+
+async function openSecurityModal() {
+  for (const id of ['security-password-msg', 'backup-recovery-msg', 'backup-passkey-msg', 'security-devices-msg', 'pair-auth-preview']) {
+    hide(id);
+  }
+  show('security-backdrop');
+  void loadSecurityStatus();
   void loadPersonalRecoveryStatus();
   void loadPasskeyStatus();
+  void loadLocalDeviceStatus();
 }
-function closeBackupModal() { hide('backup-backdrop'); }
+
+function closeSecurityModal() { hide('security-backdrop'); }
+
+async function loadSecurityStatus() {
+  const el = document.getElementById('sec-autolock-text');
+  if (!el) return;
+  const res = await api('GET', '/api/auth/security');
+  if (res?.inactivity_minutes) {
+    el.textContent = `Auto-lock triggers after ${res.inactivity_minutes} minute(s) of inactivity.`;
+  }
+}
+
+async function lockSessionNow() {
+  await api('POST', '/api/auth/lock', {});
+  closeSecurityModal();
+  hide('app');
+  showLogin();
+  showToast('Vault locked');
+}
+
+async function changeMasterPassword() {
+  const current_password = document.getElementById('sec-cur-pw')?.value || '';
+  const new_password = document.getElementById('sec-new-pw')?.value || '';
+  const confirm = document.getElementById('sec-new-pw2')?.value || '';
+  hide('security-password-msg');
+  if (!current_password || !new_password) {
+    return showMsg('security-password-msg', 'error', 'Enter your current and new master passwords.');
+  }
+  if (new_password.length < 6) {
+    return showMsg('security-password-msg', 'error', 'New password must be at least 6 characters.');
+  }
+  if (new_password !== confirm) {
+    return showMsg('security-password-msg', 'error', 'New passwords do not match.');
+  }
+  const res = await api('POST', '/api/auth/change-password', { current_password, new_password, confirm });
+  if (!res?.success) return showMsg('security-password-msg', 'error', res?.error || 'Password change failed.');
+  for (const id of ['sec-cur-pw', 'sec-new-pw', 'sec-new-pw2']) {
+    const inp = document.getElementById(id);
+    if (inp) inp.value = '';
+  }
+  showMsg('security-password-msg', 'success', res.message || 'Master password updated.');
+  showToast('Master password changed');
+}
+
+async function loadLocalDeviceStatus() {
+  const el = document.getElementById('sec-device-status');
+  if (!el) return;
+  const res = await api('GET', '/api/devices/status');
+  if (!res) return;
+  if (res.user_id) {
+    const devPart = res.device_id ? ` · Device: ${res.device_name || 'device'} (${res.device_id})` : '';
+    el.textContent = `Account: ${res.user_name || res.user_id} (${res.user_id})${devPart}`;
+  } else {
+    el.textContent = 'No team identity created yet. Generate a pairing code on a new device or create My ID first.';
+  }
+}
+
+async function startDevicePairing() {
+  hide('security-devices-msg');
+  const box = document.getElementById('pair-start-output');
+  const devName = val('pair-start-name');
+  let res = await api('POST', '/api/devices/pair/start', { device_name: devName });
+  if (res?.error && /already has identity/.test(res.error)) {
+    const ok = await UI.confirm({
+      title: 'Replace existing identity on this device?',
+      message: `${res.error} Linking as a device of another account replaces this machine identity (a backup is saved).`,
+      confirmLabel: 'Replace & Generate Code',
+      danger: true,
+    });
+    if (!ok) return;
+    res = await api('POST', '/api/devices/pair/start', { device_name: devName, force: true });
+  }
+  if (!res?.success) return showMsg('security-devices-msg', 'error', res?.error || 'Could not start pairing.');
+  if (box) {
+    box.className = 'alert alert-info';
+    box.innerHTML = `<div><strong>Safety code:</strong> <code class="inline-code">${esc(res.safety_code)}</code></div><div style="margin-top:.35rem"><strong>Pairing code:</strong> <code class="inline-code" style="word-break:break-all">${esc(res.pairing_code)}</code></div>`;
+    box.classList.remove('hidden');
+  }
+  await loadLocalDeviceStatus();
+}
+
+async function previewDevicePairing() {
+  hide('security-devices-msg');
+  const code = val('pair-auth-code');
+  const box = document.getElementById('pair-auth-preview');
+  if (!code) return showMsg('security-devices-msg', 'error', 'Paste a pairing code first.');
+  const res = await api('POST', '/api/devices/pair/decode', { pairing_code: code });
+  if (!res?.safety_code) return showMsg('security-devices-msg', 'error', res?.error || 'Invalid pairing code.');
+  if (box) {
+    box.textContent = `Device "${res.device_name}" (${res.device_id}) — verify Safety Code: ${res.safety_code}`;
+    box.classList.remove('hidden');
+  }
+}
+
+async function authorizeDevicePairing() {
+  hide('security-devices-msg');
+  const code = val('pair-auth-code');
+  if (!code) return showMsg('security-devices-msg', 'error', 'Paste a pairing code first.');
+  const dec = await api('POST', '/api/devices/pair/decode', { pairing_code: code });
+  if (!dec?.safety_code) return showMsg('security-devices-msg', 'error', dec?.error || 'Invalid pairing code.');
+  const ok = await UI.confirm({
+    title: `Authorize device "${dec.device_name}"?`,
+    message: `Confirm the safety code on your new device matches: ${dec.safety_code}`,
+    confirmLabel: 'Authorize & Push Vaults',
+  });
+  if (!ok) return;
+  const res = await api('POST', '/api/devices/pair/authorize', { pairing_code: code, all_vaults: true });
+  if (!res?.success) return showMsg('security-devices-msg', 'error', res?.error || 'Could not authorize device.');
+  showMsg('security-devices-msg', 'success', `Authorized ${res.device_name} across ${res.linked?.length || 0} vault(s).`);
+  document.getElementById('pair-auth-code').value = '';
+  hide('pair-auth-preview');
+}
 
 async function loadPasskeyStatus() {
   const statusEl = document.getElementById('passkey-status-msg');
@@ -3038,12 +3167,99 @@ async function loadTeamDetails() {
   const isAdmin = S.myIdentity?.role === 'admin';
   const addBtn = document.getElementById('add-member-toggle-btn');
   if (addBtn) addBtn.style.display = isAdmin ? 'inline-flex' : 'none';
+  document.getElementById('add-machine-btn')?.classList.toggle('hidden', !isAdmin);
   document.getElementById('team-rotate-key-btn')?.classList.toggle('hidden', !isAdmin);
   const recBanner = document.getElementById('team-recovery-banner');
   if (recBanner) recBanner.classList.toggle('hidden', !(isAdmin && res?.needs_recovery));
 
   renderTeamMembers(members);
+  await loadVaultDevices();
   await loadVaultSyncStatus();
+}
+
+async function loadVaultDevices() {
+  const listEl = document.getElementById('team-devices-list');
+  if (!listEl || !S.currentVault) return;
+  const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/devices`);
+  const devices = res?.devices || [];
+  const isAdmin = S.myIdentity?.role === 'admin';
+  if (!devices.length) {
+    listEl.innerHTML = '<div class="muted" style="font-size:.85rem;padding:.35rem 0;">Only root device keys in this vault.</div>';
+    return;
+  }
+  listEl.innerHTML = devices.map(d => {
+    const revBtn = isAdmin && d.status === 'active'
+      ? `<button type="button" class="btn btn-danger btn-xs" data-click="revokeVaultDevice($id)" data-id="${esc(d.device_id)}">Revoke</button>`
+      : `<span class="badge badge-vault">${esc(d.status)}</span>`;
+    return `
+      <div class="team-member-card">
+        <div class="member-info">
+          <div class="member-name">${esc(d.device_name || d.device_id)}</div>
+          <div class="member-id"><code class="inline-code">${esc(d.device_id)}</code> · Owner: <code class="inline-code">${esc(d.user_id)}</code></div>
+        </div>
+        <div class="member-actions">${revBtn}</div>
+      </div>`;
+  }).join('');
+}
+
+async function revokeVaultDevice(deviceId) {
+  if (!S.currentVault || !deviceId) return;
+  const ok = await UI.confirm({
+    title: `Revoke device ${deviceId}?`,
+    message: 'Removes this device from the vault and rotates the vault key immediately.',
+    confirmLabel: 'Revoke & Rotate Key',
+    danger: true,
+  });
+  if (!ok) return;
+  hide('team-msg');
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/devices/${encodeURIComponent(deviceId)}/revoke`, {});
+  if (!res?.success) return showMsg('team-msg', 'error', res?.error || 'Could not revoke device.');
+  showToast('Device revoked and vault key rotated');
+  await loadVaultDevices();
+  await loadSecrets();
+}
+
+async function createMachineIdentityPrompt() {
+  if (!S.currentVault) return;
+  const form = await UI.openDialog((close) => {
+    const nameInput = UI.el('input', { type: 'text', id: 'machineNameInput', placeholder: 'e.g. ci-prod' });
+    const roleSel = UI.el(
+      'select',
+      { id: 'machineRoleSelect' },
+      UI.el('option', { value: 'viewer', textContent: 'Viewer (Read-only CI)' }),
+      UI.el('option', { value: 'editor', textContent: 'Editor (Can write secrets)' })
+    );
+    return [
+      UI.el('h2', { textContent: `Create CI Machine Identity for ${S.currentVault}` }),
+      UI.el('p', { textContent: 'Generates a non-interactive SINDUK_IDENTITY secret scoped to this vault.' }),
+      UI.el('div', { className: 'field' }, UI.el('label', { htmlFor: 'machineNameInput', textContent: 'Machine name' }), nameInput),
+      UI.el('div', { className: 'field' }, UI.el('label', { htmlFor: 'machineRoleSelect', textContent: 'Vault role' }), roleSel),
+      UI.el(
+        'div',
+        { className: 'ui-dialog-actions' },
+        UI.button('Cancel', 'btn-ghost', () => close(null)),
+        UI.button('Create Machine Identity', 'btn-primary', () => {
+          const n = nameInput.value.trim();
+          if (n) close({ name: n, role: roleSel.value });
+        })
+      ),
+    ];
+  });
+  if (!form) return;
+  hide('team-msg');
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/identity/machine`, {
+    machine_name: form.name,
+    role: form.role,
+  });
+  if (!res?.success || !res.SINDUK_IDENTITY) {
+    return showMsg('team-msg', 'error', res?.error || 'Could not create machine identity.');
+  }
+  await loadTeamDetails();
+  await UI.showOnce({
+    title: `SINDUK_IDENTITY for ${form.name}`,
+    message: 'Save this secret in your CI provider now. It grants cryptographic access to this vault and will not be shown again.',
+    value: res.SINDUK_IDENTITY,
+  });
 }
 
 async function rotateCurrentVaultKey() {
@@ -3266,11 +3482,14 @@ async function loadAuditLog() {
 // ------------------------------------------------------------------
 async function openSyncModal() {
   hide('sync-settings-msg');
+  hide('sync-sso-box');
+  stopRelaySsoPoll();
   show('sync-backdrop');
   await loadSyncSettings();
 }
 
 function closeSyncModal() {
+  stopRelaySsoPoll();
   hide('sync-backdrop');
   return renderSetupGuide();
 }
@@ -3311,6 +3530,7 @@ async function loadSyncSettings() {
     document.getElementById('sync-server-token').placeholder = res.has_token
       ? `Configured (${res.token_masked}) — leave empty to keep`
       : 'sinduk_tok_...';
+    document.getElementById('sync-logout-btn')?.classList.toggle('hidden', !res.has_token);
 
     if (res.connected) {
       if (banner) banner.className = 'alert alert-success';
@@ -3339,6 +3559,70 @@ async function saveSyncSettings() {
   } else {
     showMsg('sync-settings-msg', 'error', res?.error || 'Failed to save settings.');
   }
+}
+
+async function doRelayPasswordLogin() {
+  const server_url = val('sync-server-url');
+  const identifier = val('sync-login-ident');
+  const password = document.getElementById('sync-login-pw')?.value || '';
+  hide('sync-settings-msg');
+  if (!server_url) return showMsg('sync-settings-msg', 'error', 'Enter your Sync Server URL first.');
+  if (!identifier || !password) return showMsg('sync-settings-msg', 'error', 'Email/username and relay password are required.');
+  const res = await api('POST', '/api/sync/login', { server_url, identifier, password });
+  if (!res?.success) return showMsg('sync-settings-msg', 'error', res?.error || 'Relay sign-in failed.');
+  document.getElementById('sync-login-pw').value = '';
+  showToast('Signed in to Relay');
+  await loadSyncSettings();
+  await loadVaults();
+}
+
+async function startRelaySsoDeviceLogin() {
+  const server_url = val('sync-server-url');
+  const ssoBox = document.getElementById('sync-sso-box');
+  hide('sync-settings-msg');
+  stopRelaySsoPoll();
+  if (!server_url) return showMsg('sync-settings-msg', 'error', 'Enter your Sync Server URL first.');
+  const res = await api('POST', '/api/sync/sso/device/start', { server_url });
+  if (!res?.device_code || !res?.user_code) {
+    return showMsg('sync-settings-msg', 'error', res?.error || 'Could not start Relay SSO login.');
+  }
+  const verifyUrl = res.verification_uri_complete || res.verification_uri || '';
+  if (ssoBox) {
+    const safeLink = /^https?:\/\//i.test(verifyUrl)
+      ? `<a href="${esc(verifyUrl)}" target="_blank" rel="noopener" style="color:var(--accent)">${esc(res.verification_uri || verifyUrl)}</a>`
+      : esc(res.verification_uri || verifyUrl);
+    ssoBox.innerHTML = `Open ${safeLink} and enter code <code class="inline-code">${esc(res.user_code)}</code>. Waiting for approval…`;
+    ssoBox.classList.remove('hidden');
+  }
+  const intervalMs = Math.max(1500, Number(res.interval || 2) * 1000);
+  const poll = async () => {
+    if (document.getElementById('sync-backdrop')?.classList.contains('hidden')) return;
+    const pRes = await api('POST', '/api/sync/sso/device/poll', { server_url, device_code: res.device_code });
+    if (pRes?.status === 'complete') {
+      stopRelaySsoPoll();
+      if (ssoBox) ssoBox.classList.add('hidden');
+      showToast('Signed in to Relay via SSO');
+      await loadSyncSettings();
+      await loadVaults();
+      return;
+    }
+    if (pRes?.status === 'pending') {
+      _relaySsoPollTimer = setTimeout(() => { void poll(); }, intervalMs);
+      return;
+    }
+    stopRelaySsoPoll();
+    if (ssoBox) ssoBox.classList.add('hidden');
+    showMsg('sync-settings-msg', 'error', pRes?.error || 'SSO sign-in failed.');
+  };
+  _relaySsoPollTimer = setTimeout(() => { void poll(); }, intervalMs);
+}
+
+async function doRelayLogout() {
+  hide('sync-settings-msg');
+  stopRelaySsoPoll();
+  await api('POST', '/api/sync/logout', {});
+  showToast('Signed out from Relay');
+  await loadSyncSettings();
 }
 
 async function loadVaultSyncStatus() {

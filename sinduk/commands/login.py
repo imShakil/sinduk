@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import html
-import json
-import os
 import threading
 import time
 import urllib.parse
@@ -65,30 +63,7 @@ def _save_session(base_url: str, data: dict[str, Any]) -> None:
 
 def _clear_saved_token() -> bool:
     """Remove saved bearer token from sync_config.json while preserving server_url."""
-    path = sync_client.SYNC_CONFIG_PATH
-    if not os.path.exists(path):
-        return False
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            cfg = json.load(fh)
-    except Exception:
-        cfg = {}
-    if not isinstance(cfg, dict) or "token" not in cfg:
-        return False
-    cfg.pop("token", None)
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, path)
-    os.chmod(path, 0o600)
-    return True
+    return sync_client.clear_sync_token()
 
 
 def _password_login(base_url: str, identifier: str | None, password_opt: str | None) -> dict[str, Any]:
