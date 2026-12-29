@@ -312,3 +312,76 @@ def parse_import_content(content: str, fmt: str = "auto", filename: str = "") ->
 def format_env_line(label: str, value: str) -> str:
     """Format a single .env line with shell-safe quoting."""
     return f"{label}={shlex.quote(value)}"
+
+
+def collect_existing_by_label(
+    store,
+    vault_name: str | None,
+    fernet,
+    vault_manager=None,
+) -> dict[str, tuple[str, str]]:
+    """Collect existing `(secret_id, plaintext_value)` indexed by label."""
+    existing: dict[str, tuple[str, str]] = {}
+    if vault_name:
+        if vault_manager is None:
+            from .vault import VaultManager
+
+            vault_manager = VaultManager()
+        for sid, label, *_rest in vault_manager.list_secrets(vault_name):
+            sec = vault_manager.get_secret_by_id(vault_name, sid, fernet)
+            if sec:
+                existing[label] = (sid, sec["secret"])
+        return existing
+
+    for sid, label, *_rest in store.list_secrets():
+        sec = store.get_secret_by_id(sid)
+        if sec:
+            existing[label] = (sid, sec["secret"])
+    return existing
+
+
+def plan_import_operations(
+    existing_by_label: dict[str, tuple[str, str]],
+    entries: list[ImportedEntry],
+) -> tuple[list[ImportedEntry], list[tuple[str, ImportedEntry]], list[ImportedEntry]]:
+    """Partition parsed import entries into (new, changed, unchanged/skipped)."""
+    new_items: list[ImportedEntry] = []
+    changed_items: list[tuple[str, ImportedEntry]] = []
+    skipped_items: list[ImportedEntry] = []
+    for entry in entries:
+        if entry.label not in existing_by_label:
+            new_items.append(entry)
+        else:
+            existing_id, existing_val = existing_by_label[entry.label]
+            if existing_val == entry.secret:
+                skipped_items.append(entry)
+            else:
+                changed_items.append((existing_id, entry))
+    return new_items, changed_items, skipped_items
+
+
+def apply_import_changes(
+    store,
+    vault_name: str | None,
+    fernet,
+    new_items: list[ImportedEntry],
+    changed_items: list[tuple[str, ImportedEntry]],
+    vault_manager=None,
+) -> dict[str, int]:
+    """Persist new and updated secrets into the Personal Store or target Team Vault."""
+    if vault_name:
+        if vault_manager is None:
+            from .vault import VaultManager
+
+            vault_manager = VaultManager()
+        for entry in new_items:
+            vault_manager.save_secret(vault_name, entry.label, entry.secret, entry.secret_type, fernet)
+        for existing_id, entry in changed_items:
+            vault_manager.update_secret(vault_name, existing_id, entry.secret, fernet)
+        return {"imported": len(new_items), "updated": len(changed_items)}
+
+    for entry in new_items:
+        store.save_secret(entry.label, entry.secret, entry.secret_type)
+    for existing_id, entry in changed_items:
+        store.update_secret(existing_id, entry.secret)
+    return {"imported": len(new_items), "updated": len(changed_items)}

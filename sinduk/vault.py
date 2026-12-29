@@ -1597,6 +1597,58 @@ class VaultManager:
         )
         return {"id": secret_id, "label": label, "rolled_back_to": rev, "new_rev": int(rec["rev"])}
 
+    def list_deleted_secrets(self, vault_name: str) -> list[dict]:
+        """List deleted tombstone secrets whose active row has been removed."""
+        self._check_permission(vault_name, "list_secrets")
+        conn = self._get_vault_conn(vault_name)
+        self._ensure_revisions_table(conn)
+        active_ids = {str(r[0]) for r in conn.execute("SELECT id FROM secrets").fetchall()}
+        rev_ids = [str(r[0]) for r in conn.execute("SELECT DISTINCT vault_secret_id FROM secret_revisions").fetchall()]
+        deleted_items: list[dict] = []
+        for sid in rev_ids:
+            if sid in active_ids:
+                continue
+            latest = conn.execute(
+                "SELECT rev, label, type, author, updated_at, deleted FROM secret_revisions "
+                "WHERE vault_secret_id = ? ORDER BY rev DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if not latest or int(latest[5]) != 1:
+                continue
+            prev = conn.execute(
+                "SELECT rev, label, type FROM secret_revisions "
+                "WHERE vault_secret_id = ? AND deleted = 0 ORDER BY rev DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            label = str((latest[1] or (prev[1] if prev else "") or sid))
+            stype = str((latest[2] or (prev[2] if prev else "") or "password"))
+            deleted_items.append(
+                {
+                    "id": sid,
+                    "label": label,
+                    "type": stype,
+                    "author": str(latest[3] or ""),
+                    "deleted_at": int(latest[4] or 0),
+                    "latest_rev": int(latest[0]),
+                    "restore_rev": int(prev[0]) if prev else None,
+                }
+            )
+        deleted_items.sort(key=lambda item: item["deleted_at"], reverse=True)
+        return deleted_items
+
+    def restore_deleted_secret(self, vault_name: str, label_or_id: str, master_fernet: Fernet) -> dict:
+        """Restore a deleted tombstone secret from its latest non-deleted revision."""
+        self._check_permission(vault_name, "update_secret")
+        conn = self._get_vault_conn(vault_name)
+        secret_id = self._resolve_revision_secret_id(conn, label_or_id)
+        prev = conn.execute(
+            "SELECT rev FROM secret_revisions WHERE vault_secret_id = ? AND deleted = 0 ORDER BY rev DESC LIMIT 1",
+            (secret_id,),
+        ).fetchone()
+        if not prev:
+            raise ValueError(f"No restorable non-deleted revision found for '{label_or_id}' in vault '{vault_name}'.")
+        return self.rollback_secret(vault_name, secret_id, int(prev[0]), master_fernet)
+
     def compact_vault(
         self,
         vault_name: str,

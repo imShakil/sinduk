@@ -29,6 +29,7 @@ const S = {
   revealTimer: null,
   sshOutputPoller: null,
   envFile: null,
+  importFilename: '',
   pendingRecoveryKey: '',
   pendingRecoveryKeyId: '',
 };
@@ -45,6 +46,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindDropZone('env-upload-zone', 'env-file-input', loadEnvFile);
   bindDropZone('upload-zone', 'backup-file-input', setBackupFile);
   document.addEventListener('keydown', handleGlobalKeydown);
+  document.addEventListener('click', e => {
+    const wrap = document.getElementById('topbar-tools-wrap');
+    if (wrap && !wrap.contains(e.target)) closeTopbarToolsMenu();
+  });
   S.socket = io();
   bindSocketEvents();
   const res = await api('GET', '/api/auth/check');
@@ -88,6 +93,24 @@ function bindDropZone(zoneId, inputId, onFile) {
     zone.classList.remove('drag-over');
     if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]);
   });
+}
+
+// Topbar Tools dropdown
+function toggleTopbarToolsMenu(e) {
+  e?.stopPropagation?.();
+  const menu = document.getElementById('topbar-tools-menu');
+  const btn = document.getElementById('topbar-tools-btn');
+  if (!menu) return;
+  const open = menu.classList.contains('hidden');
+  menu.classList.toggle('hidden', !open);
+  btn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function closeTopbarToolsMenu() {
+  const menu = document.getElementById('topbar-tools-menu');
+  const btn = document.getElementById('topbar-tools-btn');
+  menu?.classList.add('hidden');
+  btn?.setAttribute('aria-expanded', 'false');
 }
 
 // Mobile menu drawer
@@ -153,10 +176,12 @@ async function handleGlobalKeydown(e) {
   if (document.querySelector('dialog[open]')) return;
   // Esc closes the open modal
   if (e.key === 'Escape') {
+    closeTopbarToolsMenu();
     const open = {
       view: closeViewModal, edit: closeEditModal, ssh: closeSSHModal, backup: closeBackupModal, env: closeEnvModal,
       'new-vault': closeNewVaultModal, team: closeTeamModal, sync: closeSyncModal, audit: closeAuditModal,
       identity: closeIdentityModal, 'env-tools': closeEnvToolsModal, security: closeSecurityModal,
+      health: closeHealthModal, history: closeHistoryModal,
     };
     for (const [name, close] of Object.entries(open)) {
       if (!document.getElementById(`${name}-backdrop`).classList.contains('hidden')) { await close(); return; }
@@ -639,12 +664,7 @@ async function onVaultChange(vaultName) {
   S.currentVault = vaultName;
   S.folderFilter = '';
   S.tagFilter = '';
-  if (vaultName && S.filter === 'trash') {
-    S.filter = 'all';
-    document.querySelectorAll('.filter-item').forEach(b => b.classList.remove('active'));
-    document.querySelector('.filter-item[data-click*="setFilter(\'all\'"]')?.classList.add('active');
-  }
-  document.getElementById('filter-trash-btn')?.classList.toggle('hidden', Boolean(vaultName));
+  document.getElementById('filter-trash-btn')?.classList.remove('hidden');
   S.view = 'secrets';
   renderVaultSelect();
   updateExplorerVisibility();
@@ -667,12 +687,10 @@ async function refreshInboxBadge() {
 
 async function refreshTrashCount() {
   const el = document.getElementById('cnt-trash');
-  if (S.currentVault) {
-    S.trashItems = [];
-    if (el) el.textContent = '0';
-    return;
-  }
-  const res = await api('GET', '/api/trash');
+  const endpoint = S.currentVault
+    ? `/api/vaults/${encodeURIComponent(S.currentVault)}/trash`
+    : '/api/trash';
+  const res = await api('GET', endpoint);
   S.trashItems = res?.items || [];
   if (el) el.textContent = String(S.trashItems.length);
 }
@@ -762,16 +780,46 @@ function typeIconFor(type) {
   }
 }
 
+function _trashRowActions(item, isVault, writable) {
+  if (!isVault) {
+    return `
+      <button type="button" class="btn btn-ghost btn-xs" data-click="restoreTrashItem($id)" data-id="${esc(item.id)}">${icon('refresh-cw')} Restore</button>
+      <button type="button" class="btn btn-danger btn-xs" data-click="purgeTrashItem($id)" data-id="${esc(item.id)}">${icon('trash-2')} Purge</button>`;
+  }
+  const histBtn = `<button type="button" class="btn btn-ghost btn-xs" data-click="openDeletedHistoryModal($id)" data-id="${esc(item.id)}">${icon('scroll-text')} History</button>`;
+  if (writable && item.restorable) {
+    return `<button type="button" class="btn btn-ghost btn-xs" data-click="restoreVaultTrashItem($id)" data-id="${esc(item.id)}">${icon('refresh-cw')} Restore</button>${histBtn}`;
+  }
+  return histBtn;
+}
+
 function renderTrashView(grid) {
+  const isVault = Boolean(S.currentVault);
+  const writable = canWriteCurrentStore();
   const items = S.trashItems.filter(s => !S.query || s.label.toLowerCase().includes(S.query));
   if (!items.length) {
-    grid.innerHTML = `<div class="empty-state"><div class="es-icon">${icon('trash-2')}</div><h3>Trash is empty</h3><p>Deleted secrets from your Personal Store appear here until restored or purged.</p></div>`;
+    const emptyDesc = isVault
+      ? `Deleted secrets in "${esc(S.currentVault)}" appear here and can be restored from their prior signed revision.`
+      : 'Deleted secrets from your Personal Store appear here until restored or purged.';
+    grid.innerHTML = `<div class="empty-state"><div class="es-icon">${icon('trash-2')}</div><h3>Trash is empty</h3><p>${emptyDesc}</p></div>`;
     return;
   }
+  const bannerTitle = isVault ? `${esc(S.currentVault)} — Deleted Records` : 'Personal Store Trash';
+  const plural = items.length === 1 ? '' : 's';
+  const emptyTrashBtn = isVault
+    ? ''
+    : `<button type="button" class="btn btn-danger btn-sm" data-click="purgeAllTrash()">${icon('trash-2')} Empty Trash</button>`;
+  const rowsHtml = items.map(item => `
+    <tr class="secrets-table-row">
+      <td class="secrets-table-name">${esc(item.label)}</td>
+      <td><span class="badge badge-${esc(item.type)}">${typeIconFor(item.type)} ${esc(item.type)}</span></td>
+      <td class="secrets-table-date">${esc(item.deleted_date || '—')}</td>
+      <td class="secrets-table-actions">${_trashRowActions(item, isVault, writable)}</td>
+    </tr>`).join('');
   grid.innerHTML = `
     <div class="trash-banner">
-      <div><strong>Personal Store Trash</strong> <span class="muted">(${items.length} item${items.length === 1 ? '' : 's'})</span></div>
-      <button type="button" class="btn btn-danger btn-sm" data-click="purgeAllTrash()">${icon('trash-2')} Empty Trash</button>
+      <div><strong>${bannerTitle}</strong> <span class="muted">(${items.length} item${plural})</span></div>
+      ${emptyTrashBtn}
     </div>
     <div class="secrets-table-wrap">
       <table class="secrets-table">
@@ -779,19 +827,7 @@ function renderTrashView(grid) {
         <thead>
           <tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Deleted</th><th scope="col">Actions</th></tr>
         </thead>
-        <tbody>
-          ${items.map(item => `
-            <tr class="secrets-table-row">
-              <td class="secrets-table-name">${esc(item.label)}</td>
-              <td><span class="badge badge-${esc(item.type)}">${typeIconFor(item.type)} ${esc(item.type)}</span></td>
-              <td class="secrets-table-date">${esc(item.deleted_date || '—')}</td>
-              <td class="secrets-table-actions">
-                <button type="button" class="btn btn-ghost btn-xs" data-click="restoreTrashItem($id)" data-id="${esc(item.id)}">${icon('refresh-cw')} Restore</button>
-                <button type="button" class="btn btn-danger btn-xs" data-click="purgeTrashItem($id)" data-id="${esc(item.id)}">${icon('trash-2')} Purge</button>
-              </td>
-            </tr>
-          `).join('')}
-        </tbody>
+        <tbody>${rowsHtml}</tbody>
       </table>
     </div>`;
 }
@@ -817,7 +853,7 @@ function renderGrid() {
   });
   document.getElementById('total-count').textContent = `${counts.all} secret${counts.all === 1 ? '' : 's'}`;
 
-  if (S.filter === 'trash' && !S.currentVault) {
+  if (S.filter === 'trash') {
     renderTrashView(grid);
     return;
   }
@@ -977,6 +1013,22 @@ async function restoreTrashItem(id) {
   const res = await api('POST', `/api/trash/${encodeURIComponent(id)}/restore`);
   if (res?.success) { showToast('Secret restored'); await loadSecrets(); }
   else await UI.notify('Restore failed', res?.error || 'Could not restore secret.');
+}
+
+async function restoreVaultTrashItem(id) {
+  if (!S.currentVault) return;
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/trash/${encodeURIComponent(id)}/restore`);
+  if (res?.success) {
+    showToast('Deleted record restored');
+    await loadSecrets();
+  } else {
+    await UI.notify('Restore failed', res?.error || 'Could not restore deleted secret.');
+  }
+}
+
+async function openDeletedHistoryModal(id) {
+  S.currentId = id;
+  await openHistoryModal();
 }
 
 async function purgeTrashItem(id) {
@@ -2188,7 +2240,7 @@ function closeHistoryModal() {
 
 async function openHistoryModal() {
   if (!S.currentId) return;
-  const s = S.secrets.find(x => x.id === S.currentId);
+  const s = S.secrets.find(x => x.id === S.currentId) || S.trashItems.find(x => x.id === S.currentId);
   const title = document.getElementById('history-modal-title');
   if (title) title.innerHTML = `${icon('scroll-text')} History — ${esc(s?.label || S.currentId)}`;
   hide('history-msg');
@@ -2528,10 +2580,47 @@ function bindSocketEvents() {
 }
 
 // ------------------------------------------------------------------
-// .env Import
+// Multi-format Secret Import (#220)
 // ------------------------------------------------------------------
-function openEnvModal() { show('env-backdrop'); }
-function closeEnvModal() { hide('env-backdrop'); S.envFile = null; }
+function _populateVaultScopeSelect(selectId, { writableOnly = false } = {}) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return;
+  const vaults = S.vaults.filter(v => !writableOnly || v.role === 'admin' || v.role === 'editor');
+  const opts = ['<option value="">Personal Store</option>'].concat(
+    vaults.map(v => `<option value="${esc(v.name)}">${esc(v.name)} (${esc(v.role)})</option>`)
+  );
+  sel.innerHTML = opts.join('');
+  if (S.currentVault && vaults.some(v => v.name === S.currentVault)) {
+    sel.value = S.currentVault;
+  } else {
+    sel.value = '';
+  }
+}
+
+function openEnvModal() {
+  _populateVaultScopeSelect('import-target-vault', { writableOnly: true });
+  hide('env-msg');
+  show('env-backdrop');
+  if ((document.getElementById('import-raw-content')?.value || '').trim()) {
+    void previewImportedContent();
+  }
+}
+
+function closeEnvModal() {
+  hide('env-backdrop');
+  S.envFile = null;
+  S.importFilename = '';
+  const raw = document.getElementById('import-raw-content');
+  if (raw) raw.value = '';
+  const fileIn = document.getElementById('env-file-input');
+  if (fileIn) fileIn.value = '';
+  const uploadLbl = document.getElementById('env-upload-label');
+  if (uploadLbl) uploadLbl.innerHTML = `${icon('upload')} Click or drag &amp; drop a <code class="inline-code">.env</code>, <code class="inline-code">.csv</code>, or <code class="inline-code">.json</code> file`;
+  const preview = document.getElementById('env-preview');
+  if (preview) preview.innerHTML = '';
+  hide('env-import-btn');
+  hide('env-msg');
+}
 
 async function onEnvFileSelected(input) {
   if (input.files[0]) await loadEnvFile(input.files[0]);
@@ -2539,45 +2628,82 @@ async function onEnvFileSelected(input) {
 
 async function loadEnvFile(file) {
   S.envFile = file;
-  previewEnvFile(await file.text());
+  S.importFilename = file.name || '';
+  const text = await file.text();
+  const raw = document.getElementById('import-raw-content');
+  if (raw) raw.value = text;
+  const lbl = document.getElementById('env-upload-label');
+  if (lbl) lbl.textContent = `${file.name}`;
+  await previewImportedContent();
 }
 
-function stripWrappingQuotes(value) {
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1);
-  }
-  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
-    return value.slice(1, -1);
-  }
-  return value;
+let _importPreviewTimer = null;
+function onImportRawInput() {
+  S.importFilename = '';
+  clearTimeout(_importPreviewTimer);
+  _importPreviewTimer = setTimeout(() => { void previewImportedContent(); }, 250);
 }
 
-function previewEnvFile(content) {
+function _importActionBadge(action) {
+  if (action === 'new') return '<span class="badge badge-token">new</span>';
+  if (action === 'changed') return '<span class="badge badge-password">changed</span>';
+  return '<span class="badge badge-note">unchanged</span>';
+}
+
+async function previewImportedContent() {
   const preview = document.getElementById('env-preview');
-  const lines = content.split('\n').filter(l => l.trim() && !l.trim().startsWith('#') && l.includes('='));
-  if (!lines.length) {
-    preview.innerHTML = '<p class="env-no-items">No valid KEY=VALUE lines found.</p>';
+  const content = document.getElementById('import-raw-content')?.value || '';
+  hide('env-msg');
+  if (!content.trim()) {
+    if (preview) preview.innerHTML = '';
+    hide('env-import-btn');
     return;
   }
+  const fmt = val('import-format-select') || 'auto';
+  const vaultName = val('import-target-vault') || '';
+  const res = await api('POST', '/api/import/preview', {
+    content,
+    format: fmt,
+    filename: S.importFilename || '',
+    vault_name: vaultName,
+  });
+  if (!res?.success) {
+    if (preview) preview.innerHTML = '';
+    hide('env-import-btn');
+    showMsg('env-msg', 'error', res?.error || 'Could not parse import content.');
+    return;
+  }
+  const items = res.items || [];
+  if (!items.length) {
+    preview.innerHTML = '<p class="env-no-items">No secrets found in the selected input.</p>';
+    hide('env-import-btn');
+    return;
+  }
+  const counts = res.counts || {};
+  const rowsHtml = items.map(item => {
+    const checked = item.action === 'skipped' ? '' : 'checked';
+    const actionBadge = _importActionBadge(item.action);
+    const folderChip = item.folder ? `<span class="badge-meta">${esc(item.folder)}</span>` : '';
+    return `
+      <div class="env-item">
+        <label>
+          <input type="checkbox" class="env-item-check" data-label="${esc(item.label)}" ${checked} />
+          <code class="env-key">${esc(item.label)}</code>
+          <span class="badge badge-${esc(item.type)}">${esc(item.type)}</span>
+          ${folderChip}
+          ${actionBadge}
+        </label>
+      </div>`;
+  }).join('');
   preview.innerHTML = `
-    <p class="env-preview-title">${lines.length} secret(s) found — select which to import:</p>
+    <div class="import-preview-summary">
+      <span>Detected: <strong>${esc(res.format)}</strong> · Target: <strong>${esc(vaultName || 'Personal Store')}</strong></span>
+      <span>${counts.new || 0} new · ${counts.changed || 0} changed · ${counts.skipped || 0} unchanged</span>
+    </div>
     <div class="env-select-all">
       <label><input type="checkbox" id="env-check-all" data-change="toggleAllEnvItems(this)" checked /> Select all</label>
     </div>
-    ${lines.map((line, i) => {
-    const eqIdx = line.indexOf('=');
-    const key = line.slice(0, eqIdx).trim();
-    const val = stripWrappingQuotes(line.slice(eqIdx + 1).trim());
-    return `
-        <div class="env-item">
-          <label>
-            <input type="checkbox" class="env-item-check" data-key="${esc(key)}" data-val="${esc(val)}" checked />
-            <code class="env-key">${esc(key)}</code>
-            <span class="env-val-preview">${esc(val.length > 30 ? val.slice(0, 30) + '…' : val)}</span>
-          </label>
-        </div>`;
-  }).join('')}
-  `;
+    ${rowsHtml}`;
   show('env-import-btn');
 }
 
@@ -2590,26 +2716,47 @@ async function doEnvImport() {
   if (!checks.length) return showMsg('env-msg', 'error', 'No items selected.');
   hide('env-msg');
 
-  let imported = 0, errors = 0;
-  for (const cb of checks) {
-    const key = cb.dataset.key;
-    const secretVal = cb.dataset.val;
-    const res = await api('POST', '/api/secrets', { label: key, type: 'token', secret: secretVal });
-    if (res?.success) imported++;
-    else errors++;
-  }
+  const selectedLabels = Array.from(checks).map(cb => cb.dataset.label).filter(Boolean);
+  const content = document.getElementById('import-raw-content')?.value || '';
+  const fmt = val('import-format-select') || 'auto';
+  const vaultName = val('import-target-vault') || '';
+  const updateExisting = Boolean(document.getElementById('import-update-existing')?.checked);
 
-  const failText = errors ? `, ${errors} failed` : '';
-  showMsg('env-msg', 'success', `${imported} imported${failText}.`);
+  const res = await api('POST', '/api/import/apply', {
+    content,
+    format: fmt,
+    filename: S.importFilename || '',
+    vault_name: vaultName,
+    selected_labels: selectedLabels,
+    update_existing: updateExisting,
+  });
+  if (!res?.success) {
+    return showMsg('env-msg', 'error', res?.error || 'Import failed.');
+  }
+  showMsg('env-msg', 'success', `Imported ${res.imported} new, updated ${res.updated}, skipped ${res.skipped}.`);
   await loadSecrets();
-  setTimeout(() => closeEnvModal(), 2000);
+  setTimeout(() => closeEnvModal(), 1600);
 }
 
 // ------------------------------------------------------------------
-// Backup
+// Backup & Plaintext Export (#221)
 // ------------------------------------------------------------------
-function openBackupModal() { show('backup-backdrop'); }
+function openBackupModal() {
+  _populateVaultScopeSelect('backup-export-vault', { writableOnly: false });
+  _populateVaultScopeSelect('backup-import-vault', { writableOnly: true });
+  _populateVaultScopeSelect('export-data-vault', { writableOnly: false });
+  onExportFormatChange(val('export-data-format') || 'json');
+  hide('backup-export-msg');
+  hide('backup-import-msg');
+  hide('export-data-msg');
+  show('backup-backdrop');
+}
+
 function closeBackupModal() { hide('backup-backdrop'); }
+
+function onExportFormatChange(fmt) {
+  document.getElementById('export-k8s-name-wrap')?.classList.toggle('hidden', fmt !== 'k8s-yaml');
+}
 
 let _relaySsoPollTimer = null;
 
@@ -2888,6 +3035,7 @@ async function rotatePersonalRecoveryKey() {
 
 async function doBackupExport() {
   const pw = val('backup-export-pw'), pw2 = val('backup-export-pw2');
+  const vaultName = val('backup-export-vault') || '';
   if (pw.length < 6) return showMsg('backup-export-msg', 'error', 'Password must be at least 6 characters.');
   if (pw !== pw2) return showMsg('backup-export-msg', 'error', 'Passwords do not match.');
   hide('backup-export-msg');
@@ -2897,7 +3045,7 @@ async function doBackupExport() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ password: pw }),
+      body: JSON.stringify({ password: pw, vault_name: vaultName }),
     });
     if (!resp.ok) {
       const err = await resp.json();
@@ -2907,7 +3055,8 @@ async function doBackupExport() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `sinduk_backup_${new Date().toISOString().slice(0, 10)}.sinduk`;
+    const suffix = vaultName ? `_${vaultName.replace(/[^A-Za-z0-9._-]+/g, '-')}` : '';
+    a.download = `sinduk${suffix}_backup_${new Date().toISOString().slice(0, 10)}.sinduk`;
     a.click();
     URL.revokeObjectURL(url);
     showMsg('backup-export-msg', 'success', 'Backup downloaded! Store it somewhere safe.');
@@ -2928,6 +3077,7 @@ function setBackupFile(file) {
 async function doBackupImport() {
   if (!S.backupFile) return showMsg('backup-import-msg', 'error', 'Please select a backup file.');
   const pw = val('backup-import-pw');
+  const vaultName = val('backup-import-vault') || '';
   if (!pw) return showMsg('backup-import-msg', 'error', 'Backup password is required.');
   const overwrite = document.getElementById('import-overwrite').checked;
   hide('backup-import-msg');
@@ -2936,6 +3086,7 @@ async function doBackupImport() {
   fd.append('file', S.backupFile);
   fd.append('password', pw);
   fd.append('overwrite', overwrite ? 'true' : 'false');
+  if (vaultName) fd.append('vault_name', vaultName);
 
   try {
     const resp = await fetch('/api/backup/import', { method: 'POST', credentials: 'include', body: fd });
@@ -2946,6 +3097,47 @@ async function doBackupImport() {
     await loadSecrets();
   } catch (e) {
     showMsg('backup-import-msg', 'error', 'Import failed: ' + e.message);
+  }
+}
+
+async function doPlaintextExport() {
+  const vaultName = val('export-data-vault') || '';
+  const fmt = val('export-data-format') || 'json';
+  const k8sName = val('export-k8s-name') || 'sinduk-secrets';
+  hide('export-data-msg');
+
+  const scopeLabel = vaultName || 'Personal Store';
+  const confirmed = await UI.confirm({
+    title: 'Export unencrypted secrets?',
+    message: `You are about to download plaintext ${fmt.toUpperCase()} secrets from "${scopeLabel}". Anyone with this file can read your secrets.`,
+    confirmLabel: 'Download Plaintext',
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  try {
+    const resp = await fetch('/api/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ format: fmt, vault_name: vaultName, k8s_name: k8sName }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json();
+      return showMsg('export-data-msg', 'error', err.error || 'Export failed.');
+    }
+    const extMap = { json: '.json', csv: '.csv', env: '.env', 'k8s-yaml': '-k8s.yaml', tfvars: '.tfvars' };
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const stem = vaultName ? vaultName.replace(/[^A-Za-z0-9._-]+/g, '-') : 'personal';
+    a.download = `sinduk_${stem}${extMap[fmt] || '.txt'}`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showMsg('export-data-msg', 'success', 'Plaintext export downloaded. Handle this file securely.');
+  } catch (e) {
+    showMsg('export-data-msg', 'error', 'Export failed: ' + e.message);
   }
 }
 

@@ -89,11 +89,18 @@
         <span class="topbar-count" id="total-count"></span>
         <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
 
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openHealthModal()" title="Vault Health Audit"><i data-icon="shield-check"></i> Health</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openEnvModal()" title="Import .env file"><i data-icon="upload"></i> .env</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openBackupModal()"><i data-icon="archive"></i> Backup</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSecurityModal()" title="Master password, recovery key, passkeys &amp; devices"><i data-icon="lock"></i> Security</button>
-        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSyncModal()" title="Configure sync server"><i data-icon="refresh-cw"></i> Sync</button>
+        <div class="topbar-dropdown topbar-desktop-only" id="topbar-tools-wrap">
+          <button type="button" id="topbar-tools-btn" class="btn btn-ghost btn-sm" data-click="toggleTopbarToolsMenu(event)" aria-haspopup="true" aria-expanded="false">
+            <i data-icon="settings"></i> Tools ▾
+          </button>
+          <div id="topbar-tools-menu" class="topbar-tools-menu hidden" role="menu">
+            <button type="button" class="topbar-tools-item" role="menuitem" data-click="closeTopbarToolsMenu();openHealthModal()"><i data-icon="shield-check"></i> Vault Health</button>
+            <button type="button" class="topbar-tools-item" role="menuitem" data-click="closeTopbarToolsMenu();openEnvModal()"><i data-icon="upload"></i> Import Secrets</button>
+            <button type="button" class="topbar-tools-item" role="menuitem" data-click="closeTopbarToolsMenu();openSecurityModal()"><i data-icon="lock"></i> Security &amp; Devices</button>
+            <button type="button" class="topbar-tools-item" role="menuitem" data-click="closeTopbarToolsMenu();openSyncModal()"><i data-icon="refresh-cw"></i> Sync Server</button>
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openBackupModal()" title="Encrypted backup &amp; plaintext export"><i data-icon="archive"></i> Backup</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSSHModal()"><i data-icon="terminal"></i> SSH</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openIdentityModal()" title="Your Sinduk ID, for joining team vaults"><i data-icon="id-card"></i> My ID</button>
         <button id="topbar-add-btn" class="btn btn-primary btn-sm" data-click="openAddModal()">+ Add</button>
@@ -495,24 +502,55 @@
     </div>
   </div>
 
-  <!-- .env Import modal -->
+  <!-- Multi-format Secret Import modal (#220) -->
   <div id="env-backdrop" class="modal-backdrop hidden">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3><i data-icon="upload"></i> Import from .env File</h3>
+        <h3><i data-icon="upload"></i> Import Secrets</h3>
         <button type="button" class="modal-close" aria-label="Close" data-click="closeEnvModal()"><i data-icon="x"></i></button>
       </div>
       <div class="modal-body">
-        <p class="help-text" style="margin-bottom:1rem">
-          Each <code class="inline-code">KEY=VALUE</code> line will be imported as a <strong>token</strong> secret.
-          Comments (<code class="inline-code">#</code>) are ignored.
+        <p class="help-text" style="margin-bottom:.85rem">
+          Import from <code class="inline-code">.env</code>, 1Password CSV, Bitwarden JSON/CSV, Infisical, Doppler, or HashiCorp Vault KV JSON with a dry-run diff before applying.
         </p>
+        <div class="import-options-grid">
+          <div class="field">
+            <label for="import-format-select">Source format</label>
+            <select id="import-format-select" data-change="previewImportedContent()">
+              <option value="auto">Auto-detect</option>
+              <option value="env">.env (KEY=VALUE)</option>
+              <option value="1password-csv">1Password CSV</option>
+              <option value="bitwarden-csv">Bitwarden CSV</option>
+              <option value="bitwarden-json">Bitwarden JSON</option>
+              <option value="infisical-json">Infisical JSON</option>
+              <option value="doppler-json">Doppler JSON</option>
+              <option value="vault-kv-json">Vault KV JSON</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="import-target-vault">Destination vault</label>
+            <select id="import-target-vault" data-change="previewImportedContent()">
+              <option value="">Personal Store</option>
+            </select>
+          </div>
+        </div>
         <button type="button" class="upload-zone" id="env-upload-zone">
-          <p><i data-icon="upload"></i> Click or drag &amp; drop a <code class="inline-code">.env</code> file</p>
+          <p id="env-upload-label"><i data-icon="upload"></i> Click or drag &amp; drop a <code class="inline-code">.env</code>, <code class="inline-code">.csv</code>, or <code class="inline-code">.json</code> file</p>
         </button>
-        <label for="env-file-input" class="hidden">Choose .env File</label>
-        <input type="file" id="env-file-input" aria-label="Choose .env file" accept=".env,text/plain" class="hidden"
+        <label for="env-file-input" class="hidden">Choose secrets file</label>
+        <input type="file" id="env-file-input" aria-label="Choose secrets file" accept=".env,.txt,.csv,.json,text/plain,text/csv,application/json" class="hidden"
           data-change="onEnvFileSelected(this)" />
+        <div class="field" style="margin-top:.75rem">
+          <label for="import-raw-content">Or paste file content directly</label>
+          <textarea id="import-raw-content" rows="4" placeholder="Paste .env, JSON, or CSV export content…" data-input="onImportRawInput()"></textarea>
+        </div>
+        <div class="import-toolbar-row">
+          <label for="import-update-existing" class="import-check-label">
+            <input type="checkbox" id="import-update-existing" checked />
+            <span>Update existing secrets when values differ</span>
+          </label>
+          <button type="button" id="import-preview-btn" class="btn btn-ghost btn-sm" data-click="previewImportedContent()">Dry-Run Preview</button>
+        </div>
 
         <div id="env-preview" class="env-preview"></div>
         <div id="env-msg" class="alert hidden"></div>
@@ -524,23 +562,29 @@
     </div>
   </div>
 
-  <!-- Backup modal -->
+  <!-- Backup & Export modal (#221) -->
   <div id="backup-backdrop" class="modal-backdrop hidden">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3><i data-icon="archive"></i> Encrypted Backup</h3>
+        <h3><i data-icon="archive"></i> Backup &amp; Export</h3>
         <button type="button" class="modal-close" aria-label="Close" data-click="closeBackupModal()"><i data-icon="x"></i></button>
       </div>
       <div class="modal-body">
         <div class="tabs">
-          <button class="tab-btn active" data-click="switchTab('backup','export',this)">Export</button>
-          <button class="tab-btn" data-click="switchTab('backup','import',this)">Import</button>
+          <button class="tab-btn active" data-click="switchTab('backup','export',this)">Encrypted Backup</button>
+          <button class="tab-btn" data-click="switchTab('backup','import',this)">Restore Backup</button>
+          <button class="tab-btn" data-click="switchTab('backup','plaintext',this)">Export Data</button>
         </div>
         <div id="backup-panel-export" class="tab-panel active">
           <div class="backup-box">
-            <h4>Export encrypted backup</h4>
+            <h4>Export encrypted .sinduk backup</h4>
             <p>Your secrets are encrypted with the backup password before download. Safe to store on Dropbox, Google
               Drive, iCloud, etc.</p>
+            <div class="field"><label for="backup-export-vault">Backup scope</label>
+              <select id="backup-export-vault">
+                <option value="">Personal Store</option>
+              </select>
+            </div>
             <div class="field"><label for="backup-export-pw">Backup password</label>
               <input type="password" id="backup-export-pw" placeholder="Choose a backup password" />
             </div>
@@ -553,11 +597,16 @@
         </div>
         <div id="backup-panel-import" class="tab-panel">
           <div class="backup-box">
-            <h4>Import from backup file</h4>
+            <h4>Import from encrypted backup file</h4>
             <p>Restore secrets from a <code class="inline-code">.sinduk</code> or <code class="inline-code">.pacli</code> backup. Existing secrets are skipped by
               default.</p>
+            <div class="field"><label for="backup-import-vault">Destination vault</label>
+              <select id="backup-import-vault">
+                <option value="">Personal Store</option>
+              </select>
+            </div>
             <button type="button" class="upload-zone" id="upload-zone">
-              <p id="upload-zone-label"><i data-icon="upload"></i> Click to choose a .sinduk / .pacli file, or drag & drop</p>
+              <p id="upload-zone-label"><i data-icon="upload"></i> Click to choose a .sinduk / .pacli file, or drag &amp; drop</p>
             </button>
             <label for="backup-file-input" class="hidden">Choose Backup File</label>
             <input type="file" id="backup-file-input" aria-label="Choose backup file" accept=".sinduk,.pacli" class="hidden" data-change="onFileSelected(this)" />
@@ -571,6 +620,34 @@
             <button class="btn btn-primary" data-click="doBackupImport()"><i data-icon="upload"></i> Import Secrets</button>
           </div>
           <div id="backup-import-msg" class="alert hidden"></div>
+        </div>
+        <div id="backup-panel-plaintext" class="tab-panel">
+          <div class="backup-box">
+            <h4>Export unencrypted data</h4>
+            <p class="export-warning-text">Plaintext exports contain unencrypted secret values. Delete or protect downloaded files carefully after use.</p>
+            <div class="import-options-grid">
+              <div class="field"><label for="export-data-vault">Export scope</label>
+                <select id="export-data-vault">
+                  <option value="">Personal Store</option>
+                </select>
+              </div>
+              <div class="field"><label for="export-data-format">Format</label>
+                <select id="export-data-format" data-change="onExportFormatChange(this.value)">
+                  <option value="json">JSON</option>
+                  <option value="csv">CSV</option>
+                  <option value="env">.env (KEY=VALUE)</option>
+                  <option value="k8s-yaml">Kubernetes Secret YAML</option>
+                  <option value="tfvars">Terraform (.tfvars)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field hidden" id="export-k8s-name-wrap">
+              <label for="export-k8s-name">Kubernetes Secret name</label>
+              <input type="text" id="export-k8s-name" value="sinduk-secrets" placeholder="sinduk-secrets" />
+            </div>
+            <button type="button" class="btn btn-danger" data-click="doPlaintextExport()"><i data-icon="download"></i> Export Plaintext</button>
+          </div>
+          <div id="export-data-msg" class="alert hidden"></div>
         </div>
       </div>
     </div>
@@ -1085,9 +1162,9 @@
       <button type="button" class="modal-close" aria-label="Close" data-click="closeMobileMenu()"><i data-icon="x"></i></button>
     </div>
     <div class="mobile-drawer-body">
-      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openHealthModal()"><i data-icon="shield-check"></i> Health Audit</button>
-      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openEnvModal()"><i data-icon="upload"></i> Import .env</button>
-      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openBackupModal()"><i data-icon="archive"></i> Backup</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openHealthModal()"><i data-icon="shield-check"></i> Vault Health</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openEnvModal()"><i data-icon="upload"></i> Import Secrets</button>
+      <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openBackupModal()"><i data-icon="archive"></i> Backup &amp; Export</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSecurityModal()"><i data-icon="lock"></i> Security</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSyncModal()"><i data-icon="refresh-cw"></i> Sync Server</button>
       <button class="btn btn-ghost mobile-drawer-item" data-click="closeMobileMenu();openSSHModal()"><i data-icon="terminal"></i> SSH</button>
