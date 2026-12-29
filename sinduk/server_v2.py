@@ -1078,7 +1078,13 @@ def _handle_list_join_requests(store: SyncServerV2Store, vault_id: str):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
 
     status_filter = request.args.get("status")
-    return jsonify({"vault_id": safe_vault, "requests": store.list_join_requests(safe_vault, status=status_filter)})
+    rows = store.list_join_requests(safe_vault, status=status_filter)
+    accounts = store.meta.emails_by_sinduk_user() if rows else {}
+    for row in rows:
+        account = accounts.get(row["requester_user_id"]) or {}
+        row["account_email"] = account.get("email") or ""
+        row["account_email_verified"] = bool(account.get("email") and account["verified"])
+    return jsonify({"vault_id": safe_vault, "requests": rows})
 
 
 def _handle_resolve_join_request(store: SyncServerV2Store, vault_id: str, request_id: str):

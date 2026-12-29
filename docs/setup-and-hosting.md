@@ -133,6 +133,8 @@ curl -fsS http://127.0.0.1:8742/api/v2/health
 > **Zero-setup headless bootstrap & Invite-Only Google SSO:**
 > On first startup with an empty DB, setting `SINDUK_OWNER_EMAIL` (plus `SINDUK_OWNER_PASSWORD` if using password login) in `.env` automatically creates the owner principal.
 > To enable invite-only Google login, create an OAuth Web Client in Google Cloud Console with authorized redirect URI `https://relay.example.com/api/v2/auth/oidc/callback`, set `SINDUK_PUBLIC_URL`, `SINDUK_OIDC_CLIENT_ID`, and `SINDUK_OIDC_CLIENT_SECRET` in `.env`, and optionally list `SINDUK_ADMIN_EMAILS`. Unknown Google accounts are always rejected unless pre-invited by an admin.
+>
+> **Letting the identity provider decide who has access:** also set `SINDUK_AUTH_MODES=token,oidc`. Relay passwords and tokens issued by an admin keep working after someone is disabled at the provider; SSO sessions run out within 8 hours. Offboard the person in `/admin` to end everything at once and to ask vault admins to remove them. Nothing can take back secrets already synced to their computer.
 
 ### Option C: Private Tailscale Mesh (Zero Public Ports)
 
@@ -238,8 +240,10 @@ Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/ad
    ```bash
    sinduk join "https://relay.example.com/join/inv_...#..."
    ```
-   This sets up Sinduk if needed, connects him for 30 days (a relay password or SSO renews that), asks for his vaults, and shows his **safety code**.
+   This sets up Sinduk if needed, connects him for 30 days (a relay password renews that), asks for his vaults, and shows his **safety code**.
+   If the relay has SSO and Bob was invited by email, the connection lasts only as long as an SSO session (8 hours, or `SINDUK_TOKEN_TTL_SECONDS`). He renews it with `sinduk login --sso`, so disabling him at the identity provider also ends his relay access.
 3. **Vault Admin** opens `sinduk web`, then the vault's **Team → Request Inbox**, compares the safety code with Bob in person or on a call, and clicks **Approve & Sign**.
+   The request also shows the email of Bob's relay account and whether SSO confirmed it. That is only a hint: whoever opened the invite link first has their key on that account, so always compare the safety code.
 4. **Bob** pulls and uses the vault:
    ```bash
    sinduk sync pull app/prod

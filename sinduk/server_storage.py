@@ -312,7 +312,13 @@ class MetaStore(Protocol):
         """What the holder of a valid invite secret may see."""
         ...
 
-    def redeem_org_invite(self, invite_id: str, secret: str, sinduk_id: str, ident: PublicIdentity) -> dict[str, Any]:
+    def emails_by_sinduk_user(self) -> dict[str, dict[str, Any]]:
+        """The relay account linked to each Sinduk user ID; IDs that several accounts claim are left out."""
+        ...
+
+    def redeem_org_invite(
+        self, invite_id: str, secret: str, sinduk_id: str, ident: PublicIdentity, sso_ttl_seconds: int | None = None
+    ) -> dict[str, Any]:
         """Use an invite once: link the identity, open join requests and issue a token."""
         ...
 
@@ -1558,7 +1564,12 @@ class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
                         (clean_email, principal_id),
                     )
                 else:
-                    conn.execute("UPDATE principals SET email = ? WHERE id = ?", (clean_email, principal_id))
+                    # An address an admin typed is not verified until its owner signs in again
+                    conn.execute(
+                        "UPDATE principals SET idp_verified_email = idp_verified_email AND lower(email) = ?, email = ? "
+                        "WHERE id = ?",
+                        (clean_email, clean_email, principal_id),
+                    )
                 conn.commit()
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"Email already exists: {clean_email}") from exc
@@ -1578,7 +1589,7 @@ class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
             return None
         if not bound["active"]:
             raise PermissionError(_ERR_ACCOUNT_DEACTIVATED)
-        if clean_email != (bound["email"] or "").lower():
+        if clean_email != (bound["email"] or "").lower() or not bound["idp_verified_email"]:
             try:
                 conn.execute(
                     "UPDATE principals SET email = ?, idp_verified_email = 1 WHERE id = ?",
@@ -1985,6 +1996,15 @@ class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
                     (safe_vault,),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def emails_by_sinduk_user(self) -> dict[str, dict[str, Any]]:
+        """The relay account linked to each Sinduk user ID; IDs that several accounts claim are left out."""
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT sinduk_user_id, email, idp_verified_email FROM principals
+                WHERE sinduk_user_id IS NOT NULL AND active = 1 GROUP BY sinduk_user_id HAVING COUNT(*) = 1
+                """).fetchall()
+        return {r["sinduk_user_id"]: {"email": r["email"], "verified": bool(r["idp_verified_email"])} for r in rows}
 
     def get_join_request(self, vault_id: str, request_id: str) -> dict[str, Any] | None:
         safe_vault = validate_vault_id(vault_id)

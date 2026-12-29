@@ -10,7 +10,7 @@ import datetime
 from ..vault import VaultManager, set_user_identity, get_user_identity
 from ..store import SecretStore
 from ..decorators import master_password_required
-from ..relay_requests import check_request_identity
+from ..relay_requests import account_hint, check_request_identity
 from ..log import get_logger
 
 logger = get_logger("sinduk.commands.team")
@@ -598,6 +598,8 @@ def team_requests(vault_name: str, server_url: str | None, token: str | None):
             f"{r['id']}  {ident.name} ({ident.user_id})  safety_code={ident.safety_code}  "
             f"fingerprint={checked['fingerprint']}"
         )
+        if account_hint(r):
+            click.echo(f"   Relay account: {account_hint(r)}. This doesn't replace the safety code.")
         for problem in checked["problems"]:
             click.echo(f"   ⛔ {problem}; don't approve this request")
     click.echo(

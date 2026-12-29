@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -261,3 +262,72 @@ def test_join_explains_an_incomplete_link(computer, link):
 
 def test_join_refuses_plain_http(computer):
     assert "Refusing" in _join("http://relay.example.com/join/inv_1#s").output
+
+
+SSO_ENV = {
+    "SINDUK_OIDC_ISSUER": "https://idp.test",
+    "SINDUK_OIDC_CLIENT_ID": "client",
+    "SINDUK_OIDC_CLIENT_SECRET": "x",
+    "SINDUK_TOKEN_TTL_SECONDS": "3600",
+}
+
+
+@pytest.fixture
+def sso_relay(tmp_path, monkeypatch):
+    for name, value in SSO_ENV.items():
+        monkeypatch.setenv(name, value)
+    return Relay(tmp_path)
+
+
+def _sso_login(relay, email, subject="idp-1"):
+    return relay.meta.resolve_or_bind_oidc_principal("https://idp.test", subject, email, True, "Bob")
+
+
+@pytest.mark.parametrize("email, short", [("bob@example.com", True), ("", False)])
+def test_joining_an_sso_relay_lasts_one_sso_session(sso_relay, email, short):
+    code, res = sso_relay.redeem(sso_relay.invite(email=email)[1]["url"], _make_bob_keys()["sinduk_id"])
+    assert code == 200 and res["sso"] is short
+    lifetime = res["expires_at"] - time.time()
+    assert lifetime <= 3600 if short else lifetime > 29 * 86400
+
+
+def test_reconnecting_an_sso_account_is_short_even_without_an_email(sso_relay):
+    created = sso_relay.invite()[1]
+    _sso_login(sso_relay, "bob@example.com")
+    with sqlite3.connect(sso_relay.path) as conn:
+        conn.execute("UPDATE principals SET email = NULL WHERE idp_subject = 'idp-1'")
+    assert sso_relay.redeem(created["url"], _make_bob_keys()["sinduk_id"])[1]["sso"] is True
+
+
+def test_join_command_points_sso_accounts_to_sso_instead_of_a_password(tmp_path, monkeypatch, request):
+    for name, value in SSO_ENV.items():
+        monkeypatch.setenv(name, value)
+    relay = request.getfixturevalue("relay")
+    request.getfixturevalue("computer")
+    res = _join(relay.invite()[1]["url"], "y\n")
+    assert res.exit_code == 0, res.output
+    assert "sinduk login --sso" in res.output and "password" not in res.output.lower()
+
+
+def test_join_request_says_whether_sso_confirmed_the_email(sso_relay):
+    relay = sso_relay
+    relay.redeem(relay.invite()[1]["url"], _make_bob_keys()["sinduk_id"])
+
+    def shown():
+        (req,) = relay.call("GET", "/api/v2/vaults/app%2Fprod/join-requests", token=relay.owner)[1]["requests"]
+        return req["account_email"], req["account_email_verified"]
+
+    assert shown() == ("bob@example.com", False)
+    person = _sso_login(relay, "bob@example.com")
+    assert shown() == ("bob@example.com", True)
+    # An address typed by an admin is not one the identity provider confirmed
+    relay.meta.bind_principal_email(person["id"], "ceo@example.com")
+    assert shown() == ("ceo@example.com", False)
+    relay.meta.bind_principal_email(person["id"], "bob@example.com")
+    assert shown() == ("bob@example.com", False)
+    _sso_login(relay, "bob@example.com")
+    assert shown() == ("bob@example.com", True)
+    # Two accounts claiming one identity: say nothing rather than guess
+    other = relay.meta.create_principal("person", "Eve", "member", False, email="eve@example.com")["principal"]
+    relay.meta.set_principal_sinduk_user_id(other["id"], relay.meta.get_principal(person["id"])["sinduk_user_id"])
+    assert shown() == ("", False)

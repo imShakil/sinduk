@@ -43,6 +43,17 @@ def check_request_identity(req: dict) -> dict:
     return {"identity": ident, "problems": problems, "fingerprint": fingerprint}
 
 
+def account_hint(req: dict) -> str:
+    """
+    What the relay says about the requester's account. Only a hint: whoever opened the invite link first has
+    their key on that account, so a verified email doesn't show that the key is that person's.
+    """
+    email = str(req.get("account_email") or "")
+    if not email or not email.isprintable():
+        return ""
+    return f"{email} ({'signed in with SSO' if req.get('account_email_verified') is True else 'not confirmed by SSO'})"
+
+
 def _call(method: str, path: str, body: dict | None = None) -> dict[str, Any]:
     server_url, token = resolve_server_params()
     if not server_url or not token:
@@ -89,6 +100,7 @@ def _describe(kind: str, req: dict) -> dict:
         "user_id": "",
         "safety_code": "",
         "fingerprint": "",
+        "account": account_hint(req),
         "problems": [],
     }
     if action == "remove_member":

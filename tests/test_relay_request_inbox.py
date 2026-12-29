@@ -185,3 +185,14 @@ def test_add_request_without_a_sinduk_id_and_relay_trouble(env):
     assert env.web("POST", f"{INBOX}/other/{req['id']}/reject")[0] == 400
     sync_client.clear_sync_token()
     assert env.web("GET", INBOX)[1] == {"requests": [], "members": [], "note": ""}
+
+
+def test_account_hint_reaches_the_inbox_and_ignores_unprintable_text(env):
+    bob = _make_bob_keys()
+    account = env.meta.create_principal("person", "Bob", "member", False, email="bob@example.com")["principal"]
+    env.meta.set_principal_sinduk_user_id(account["id"], bob["user_id"])
+    _join(env, bob["sinduk_id"], bob["user_id"])
+    (req,) = env.web("GET", INBOX)[1]["requests"]
+    assert req["account"] == "bob@example.com (not confirmed by SSO)"
+    assert relay_requests.account_hint({"account_email": "a\x1b[2J@x", "account_email_verified": True}) == ""
+    assert "signed in with SSO" in relay_requests.account_hint({"account_email": "a@x", "account_email_verified": True})

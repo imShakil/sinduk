@@ -158,7 +158,9 @@ def _register_public_routes(app: Flask, store: SyncServerV2Store, settings: Auth
     def join_redeem_route():
         def redeem(invite_id, secret, body):
             sinduk_id = str(body.get("sinduk_id") or "").strip()
-            res = meta.redeem_org_invite(invite_id, secret, sinduk_id, decode_sinduk_id(sinduk_id))
+            sso_ttl = settings.token_ttl_seconds if settings.oidc_enabled else None
+            ident = decode_sinduk_id(sinduk_id)
+            res = meta.redeem_org_invite(invite_id, secret, sinduk_id, ident, sso_ttl_seconds=sso_ttl)
             person = res["principal"]
             store.log_audit(
                 "org.invite.redeem", _ORG_AUDIT_VAULT, f"invite:{person['name']}", person["id"], person["id"]

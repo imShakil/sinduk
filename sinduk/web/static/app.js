@@ -3308,6 +3308,7 @@ function relayRequestRow(r, members) {
       <div>
         <div><strong>${r.kind === 'join' ? 'Wants to join' : removing ? 'Remove' : 'Add'}</strong> · ${esc(r.name)}</div>
         <div class="relay-request-detail">${r.problems.length ? `Don't approve: ${esc(r.problems.join('; '))}.` : detail}</div>
+        ${r.account && !r.problems.length ? `<div class="relay-request-detail">Relay account: ${esc(r.account)}. This doesn't replace the safety code.</div>` : ''}
       </div>
       <div class="relay-request-actions">
         ${r.problems.length ? '' : `
