@@ -339,6 +339,7 @@ async function enterApp() {
   renderEmergencyKitBanner();
   await loadVaults();
   await loadSecrets();
+  refreshSyncStatusPill().catch(console.error);
 }
 
 function renderEmergencyKitBanner() {
@@ -489,23 +490,39 @@ async function syncFromGuide(vaultName) {
   await triggerVaultSync();
 }
 
+function canWriteCurrentStore() {
+  return !S.currentVault || S.myVaultRole === 'editor' || S.myVaultRole === 'admin';
+}
+
+function applyWriteRoleState() {
+  const addBtn = document.getElementById('topbar-add-btn');
+  if (!addBtn) return;
+  const writable = canWriteCurrentStore();
+  addBtn.disabled = !writable;
+  addBtn.title = writable ? 'Add secret' : 'Read-only access (viewer role)';
+}
+
 function updateExplorerVisibility() {
   renderSetupGuide().catch(console.error); // optional extra; never blocks the page
   const folderGrid = document.getElementById('vaults-folder-grid');
   const secretsGrid = document.getElementById('secrets-grid');
+  const globalBox = document.getElementById('global-search-results');
   const sep = document.getElementById('breadcrumb-sep');
   const cur = document.getElementById('breadcrumb-current');
   const actions = document.getElementById('explorer-actions');
   const inboxBtn = document.getElementById('open-inbox-btn');
 
   if (S.view === 'folders') {
-    folderGrid?.classList.remove('hidden');
+    const showGlobal = Boolean(S.query?.trim());
+    folderGrid?.classList.toggle('hidden', showGlobal);
+    globalBox?.classList.toggle('hidden', !showGlobal);
     secretsGrid?.classList.add('hidden');
     sep?.classList.add('hidden');
     cur?.classList.add('hidden');
     actions?.classList.add('hidden');
   } else {
     folderGrid?.classList.add('hidden');
+    globalBox?.classList.add('hidden');
     secretsGrid?.classList.remove('hidden');
     sep?.classList.remove('hidden');
     if (cur) {
@@ -515,6 +532,7 @@ function updateExplorerVisibility() {
     actions?.classList.remove('hidden');
     if (inboxBtn) inboxBtn.classList.toggle('hidden', !S.currentVault);
   }
+  applyWriteRoleState();
 }
 
 function showVaultFolders() {
@@ -553,6 +571,7 @@ function renderVaultSelect() {
     S.myVaultRole = null;
     badgeRow?.classList.add('hidden');
   }
+  applyWriteRoleState();
 }
 
 async function onVaultChange(vaultName) {
@@ -772,6 +791,7 @@ function renderGrid() {
           <tbody>
             ${visible.map(s => {
               const typeIcon = typeIconFor(s.type);
+              const writable = canWriteCurrentStore();
               return `
                 <tr class="secrets-table-row" data-click="openViewModal($id)" data-id="${esc(s.id)}">
                   <td class="secrets-table-name">${esc(s.label)}</td>
@@ -781,8 +801,8 @@ function renderGrid() {
                   <td class="secrets-table-actions" data-click="">
                     <button type="button" class="card-action-btn" title="View" data-click="openViewModal($id)" data-id="${esc(s.id)}">${icon('eye')}</button>
                     <button type="button" class="card-action-btn" title="Copy" data-click="quickCopy($id)" data-id="${esc(s.id)}">${icon('copy')}</button>
-                    <button type="button" class="card-action-btn" title="Edit" data-click="quickEdit($id)" data-id="${esc(s.id)}">${icon('pencil')}</button>
-                    <button type="button" class="card-action-btn" title="Delete" data-click="quickDelete($id)" data-id="${esc(s.id)}">${icon('trash-2')}</button>
+                    ${writable ? `<button type="button" class="card-action-btn" title="Edit" data-click="quickEdit($id)" data-id="${esc(s.id)}">${icon('pencil')}</button>` : ''}
+                    ${writable ? `<button type="button" class="card-action-btn" title="Delete" data-click="quickDelete($id)" data-id="${esc(s.id)}">${icon('trash-2')}</button>` : ''}
                     ${s.type === 'ssh' ? `<button type="button" class="card-action-btn" title="Connect SSH" data-click="quickSSH($id)" data-id="${esc(s.id)}">${icon('terminal')}</button>` : ''}
                   </td>
                 </tr>`;
@@ -819,7 +839,62 @@ function setFilter(f, btn) {
   renderGrid();
 }
 
-function doSearch(q) { S.query = q.toLowerCase(); renderGrid(); }
+let _globalSearchTimer = null;
+
+async function runGlobalSearch(rawQuery) {
+  const q = rawQuery.trim();
+  updateExplorerVisibility();
+  const box = document.getElementById('global-search-results');
+  if (!box || !q) return;
+  box.innerHTML = '<div class="empty-state"><p>Searching across all vaults…</p></div>';
+  const res = await api('GET', `/api/secrets/search?scope=all&q=${encodeURIComponent(q)}`);
+  const items = res?.secrets || [];
+  if (!items.length) {
+    box.innerHTML = `<div class="empty-state"><div class="es-icon">${icon('search')}</div><h3>No matching secrets</h3><p>No secrets matched “${esc(q)}” across Personal Store or team vaults.</p></div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div class="global-search-header">
+      <span><strong>${items.length}</strong> match${items.length === 1 ? '' : 'es'} across all vaults</span>
+    </div>
+    <div class="secrets-grid">
+      ${items.map(s => `
+        <div class="secret-card" data-click="openSearchResult(this)" data-id="${esc(s.id)}" data-vault="${esc(s.vault || '')}">
+          <div class="secret-card-top">
+            <div class="secret-card-label">${esc(s.label)}</div>
+            <span class="badge badge-${esc(s.type)}">${typeIconFor(s.type)} ${esc(s.type)}</span>
+          </div>
+          <div class="meta-pill-row">
+            <span class="badge badge-vault">${esc(s.vault_label || 'Personal Store')}</span>
+            ${s.has_totp ? '<span class="badge-totp">2FA</span>' : ''}
+          </div>
+          <div class="secret-card-meta">Updated ${esc(s.update_date || '—')}</div>
+        </div>
+      `).join('')}
+    </div>`;
+}
+
+async function openSearchResult(node) {
+  const id = node?.dataset?.id;
+  const vault = node?.dataset?.vault || '';
+  if (!id) return;
+  await openVaultFolder(vault);
+  await openViewModal(id);
+}
+
+function doSearch(q) {
+  S.query = q.toLowerCase();
+  if (S.view === 'folders') {
+    clearTimeout(_globalSearchTimer);
+    if (!q.trim()) {
+      updateExplorerVisibility();
+      return;
+    }
+    _globalSearchTimer = setTimeout(() => { runGlobalSearch(q).catch(console.error); }, 180);
+    return;
+  }
+  renderGrid();
+}
 
 async function quickEdit(id) {
   await openViewModal(id);
@@ -932,22 +1007,48 @@ function quickSSH(id) {
 // ------------------------------------------------------------------
 // Password generator
 // ------------------------------------------------------------------
-function generateClientPassword(length = 20) {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}<>?';
+function generateClientPassword(length = 20, opts = {}) {
+  const upper = opts.uppercase !== false ? 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' : '';
+  const lower = opts.lowercase !== false ? 'abcdefghijklmnopqrstuvwxyz' : '';
+  const digits = opts.digits !== false ? '0123456789' : '';
+  const special = opts.special !== false ? '!@#$%^&*()-_=+[]{}<>?' : '';
+  const sets = [upper, lower, digits, special].filter(Boolean);
+  if (!sets.length) return '';
+  const chars = sets.join('');
   const array = new Uint32Array(length);
   window.crypto.getRandomValues(array);
   let pwd = '';
   for (let i = 0; i < length; i++) {
     pwd += chars[array[i] % chars.length];
   }
-  if (!(/[A-Z]/.test(pwd) && /[a-z]/.test(pwd) && /\d/.test(pwd) && /[^A-Za-z0-9]/.test(pwd))) {
-    return generateClientPassword(length);
-  }
   return pwd;
 }
 
-function handleGeneratePassword() {
-  const pwd = generateClientPassword(20);
+function _readPasswordGenOptions() {
+  const len = Number.parseInt(document.getElementById('gen-pw-length')?.value || '20', 10);
+  const length = Number.isFinite(len) ? Math.max(8, Math.min(len, 64)) : 20;
+  const uppercase = document.getElementById('gen-pw-upper')?.checked ?? true;
+  const lowercase = document.getElementById('gen-pw-lower')?.checked ?? true;
+  const digits = document.getElementById('gen-pw-digits')?.checked ?? true;
+  const special = document.getElementById('gen-pw-special')?.checked ?? true;
+  const avoidAmbiguous = document.getElementById('gen-pw-ambig')?.checked ?? false;
+  return { length, uppercase, lowercase, digits, special, avoidAmbiguous };
+}
+
+async function handleGeneratePassword() {
+  const opts = _readPasswordGenOptions();
+  const qs = new URLSearchParams({
+    mode: 'password',
+    length: String(opts.length),
+    uppercase: opts.uppercase ? '1' : '0',
+    lowercase: opts.lowercase ? '1' : '0',
+    digits: opts.digits ? '1' : '0',
+    special: opts.special ? '1' : '0',
+    avoid_ambiguous: opts.avoidAmbiguous ? '1' : '0',
+  });
+  const res = await api('GET', `/api/tools/generate-password?${qs.toString()}`);
+  const pwd = res?.password || (res?.error ? '' : generateClientPassword(opts.length, opts));
+  if (!pwd) return showToast(res?.error || 'Select at least one character type', 'error');
   const input = document.getElementById('edit-password');
   if (input) {
     input.value = pwd;
@@ -960,7 +1061,18 @@ function handleGeneratePassword() {
 }
 
 async function handleGeneratePassphrase() {
-  const res = await api('GET', '/api/tools/generate-password?mode=passphrase&words=5');
+  const words = Number.parseInt(document.getElementById('gen-pp-words')?.value || '5', 10) || 5;
+  const separator = document.getElementById('gen-pp-sep')?.value ?? '-';
+  const capitalize = document.getElementById('gen-pp-cap')?.checked ? '1' : '0';
+  const number = document.getElementById('gen-pp-num')?.checked ? '1' : '0';
+  const qs = new URLSearchParams({
+    mode: 'passphrase',
+    words: String(Math.max(3, Math.min(words, 20))),
+    separator,
+    capitalize,
+    number,
+  });
+  const res = await api('GET', `/api/tools/generate-password?${qs.toString()}`);
   const phrase = res?.password;
   if (!phrase) return showToast('Could not generate passphrase', 'error');
   const input = document.getElementById('edit-password');
@@ -1215,6 +1327,23 @@ function renderPasswordTypeForm(container, existingValue) {
             data-input="updateStrength(this.value)" autocomplete="new-password" />
           <button type="button" class="pw-toggle" data-click="togglePwVisibility('edit-password', this)">${icon('eye')}</button>
         </div>
+        <details class="pw-gen-options">
+          <summary>Generator options</summary>
+          <div class="pw-gen-grid">
+            <label for="gen-pw-length">Len <input type="number" id="gen-pw-length" min="8" max="64" value="20" /></label>
+            <label><input type="checkbox" id="gen-pw-upper" checked /> A-Z</label>
+            <label><input type="checkbox" id="gen-pw-lower" checked /> a-z</label>
+            <label><input type="checkbox" id="gen-pw-digits" checked /> 0-9</label>
+            <label><input type="checkbox" id="gen-pw-special" checked /> !@#$</label>
+            <label><input type="checkbox" id="gen-pw-ambig" /> No ambiguous</label>
+          </div>
+          <div class="pw-gen-grid">
+            <label for="gen-pp-words">Words <input type="number" id="gen-pp-words" min="3" max="12" value="5" /></label>
+            <label for="gen-pp-sep">Sep <select id="gen-pp-sep"><option value="-">-</option><option value="_">_</option><option value=".">.</option><option value=" ">space</option></select></label>
+            <label><input type="checkbox" id="gen-pp-cap" /> Capitalize</label>
+            <label><input type="checkbox" id="gen-pp-num" /> Number</label>
+          </div>
+        </details>
         <div id="strength-bar-wrap" class="strength-wrap">
           <div id="strength-bar" class="strength-bar"></div>
         </div>
@@ -1640,6 +1769,10 @@ async function openViewModal(id) {
   const domainBtn = document.getElementById('copy-domain-btn');
   if (domainBtn) domainBtn.style.display = 'none';
 
+  const writable = canWriteCurrentStore();
+  document.getElementById('view-edit-btn')?.classList.toggle('hidden', !writable);
+  document.getElementById('view-delete-btn')?.classList.toggle('hidden', !writable);
+
   setRevealMasked();
   hide('view-msg');
   show('view-backdrop');
@@ -2011,6 +2144,7 @@ async function openHistoryModal() {
     if (container) container.innerHTML = '<div class="empty-state"><p>No revision history recorded yet.</p></div>';
     return;
   }
+  const writable = canWriteCurrentStore();
   if (container) {
     container.innerHTML = revs.map((r, idx) => `
       <div class="history-row">
@@ -2019,7 +2153,7 @@ async function openHistoryModal() {
           <span class="muted"> · ${esc(r.created_date || '—')} · ${esc(r.actor || 'local')}</span>
           ${r.deleted ? '<span class="badge badge-ssh">deleted</span>' : ''}
         </div>
-        ${idx > 0 && !r.deleted ? `<button type="button" class="btn btn-ghost btn-xs" data-click="rollbackToVersion($id)" data-id="${esc(String(r.version))}">Restore v${esc(String(r.version))}</button>` : '<span class="badge badge-note">Current</span>'}
+        ${idx > 0 && !r.deleted && writable ? `<button type="button" class="btn btn-ghost btn-xs" data-click="rollbackToVersion($id)" data-id="${esc(String(r.version))}">Restore v${esc(String(r.version))}</button>` : (idx === 0 ? '<span class="badge badge-note">Current</span>' : '')}
       </div>
     `).join('');
   }
@@ -2143,7 +2277,7 @@ function buildStoredSSHPayload(errId) {
     showMsg(errId, 'error', 'Select a stored SSH server.');
     return { ok: false, payload: null };
   }
-  return { ok: true, payload: { key_id: keyId } };
+  return { ok: true, payload: { key_id: keyId, vault_name: S.currentVault || '' } };
 }
 
 async function buildManualSSHPayload(errId) {
@@ -2178,7 +2312,10 @@ async function buildManualSSHPayload(errId) {
 async function resolveSSHKeyFromInput(errId) {
   const keyId = document.getElementById('ssh-key-select').value;
   if (keyId) {
-    const revealed = await api('GET', `/api/secrets/${keyId}/reveal`);
+    const endpoint = S.currentVault
+      ? `/api/vaults/${encodeURIComponent(S.currentVault)}/secrets/${encodeURIComponent(keyId)}/reveal`
+      : `/api/secrets/${encodeURIComponent(keyId)}/reveal`;
+    const revealed = await api('GET', endpoint);
     if (!revealed?.secret) {
       showMsg(errId, 'error', 'Could not retrieve SSH key.');
       return null;
@@ -2803,11 +2940,31 @@ async function loadTeamDetails() {
   const isAdmin = S.myIdentity?.role === 'admin';
   const addBtn = document.getElementById('add-member-toggle-btn');
   if (addBtn) addBtn.style.display = isAdmin ? 'inline-flex' : 'none';
+  document.getElementById('team-rotate-key-btn')?.classList.toggle('hidden', !isAdmin);
   const recBanner = document.getElementById('team-recovery-banner');
   if (recBanner) recBanner.classList.toggle('hidden', !(isAdmin && res?.needs_recovery));
 
   renderTeamMembers(members);
   await loadVaultSyncStatus();
+}
+
+async function rotateCurrentVaultKey() {
+  if (!S.currentVault) return;
+  const vault = S.currentVault;
+  const confirmed = await UI.confirm({
+    title: `Rotate key for ${vault}?`,
+    message: 'Generates a fresh ChaCha20-Poly1305 vault key, re-encrypts every secret, and updates member key wraps.',
+    confirmLabel: 'Rotate Vault Key',
+  });
+  if (!confirmed) return;
+  hide('team-msg');
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(vault)}/rotate-key`, {});
+  if (!res?.success) return showMsg('team-msg', 'error', res?.error || 'Failed to rotate vault key.');
+  const epoch = res?.details?.key_epoch ?? '?';
+  showMsg('team-msg', 'success', `Rotated vault key to epoch ${epoch}.`);
+  showToast(`Vault key rotated (epoch ${epoch})`);
+  await loadTeamDetails();
+  await loadSecrets();
 }
 
 async function createVaultRecoveryKey() {
@@ -3020,12 +3177,36 @@ function closeSyncModal() {
   return renderSetupGuide();
 }
 
+async function refreshSyncStatusPill() {
+  const pill = document.getElementById('topbar-sync-pill');
+  if (!pill) return null;
+  const res = await api('GET', '/api/sync/config');
+  if (!res) {
+    pill.className = 'relay-status-pill hidden';
+    return null;
+  }
+  if (res.connected) {
+    pill.className = 'relay-status-pill is-ok';
+    pill.textContent = 'Relay Connected';
+    pill.title = `Connected to ${res.server_url}`;
+  } else if (res.server_url) {
+    pill.className = 'relay-status-pill is-warn';
+    pill.textContent = res.token_valid === false ? 'Token Invalid' : 'Relay Issue';
+    pill.title = res.error || `Cannot verify ${res.server_url}`;
+  } else {
+    pill.className = 'relay-status-pill';
+    pill.textContent = 'Local Only';
+    pill.title = 'No sync relay configured';
+  }
+  return res;
+}
+
 async function loadSyncSettings() {
   const ind = document.getElementById('sync-server-status-indicator');
   const banner = document.getElementById('sync-server-status-banner');
   if (ind) ind.textContent = 'Checking connection…';
 
-  const res = await api('GET', '/api/sync/config');
+  const res = await refreshSyncStatusPill();
   if (res) {
     document.getElementById('sync-server-url').value = res.server_url || '';
     document.getElementById('sync-server-token').value = '';
@@ -3038,7 +3219,7 @@ async function loadSyncSettings() {
       if (ind) ind.textContent = `Connected to sync server (${res.server_url})`;
     } else if (res.server_url) {
       if (banner) banner.className = 'alert alert-warning';
-      if (ind) ind.textContent = `Configured but server unreachable (${res.server_url})`;
+      if (ind) ind.textContent = res.error || `Configured but server unreachable (${res.server_url})`;
     } else {
       if (banner) banner.className = 'alert alert-info';
       if (ind) ind.textContent = 'No sync server configured yet.';

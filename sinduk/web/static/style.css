@@ -2438,3 +2438,107 @@
     font-family: inherit;
     margin: 0;
 }
+
+.relay-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    padding: .25rem .65rem;
+    border-radius: 999px;
+    border: 1px solid var(--border2);
+    background: var(--surface2);
+    color: var(--muted2);
+    font-family: var(--font-mono);
+    font-size: .72rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.relay-status-pill::before {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+}
+
+.relay-status-pill.is-ok {
+    color: var(--accent);
+    border-color: var(--border2);
+}
+
+.relay-status-pill.is-ok::before {
+    background: var(--accent);
+}
+
+.relay-status-pill.is-warn {
+    color: var(--yellow);
+    border-color: rgba(251, 191, 36, .35);
+}
+
+.relay-status-pill.is-warn::before {
+    background: var(--yellow);
+}
+
+.pw-gen-options {
+    margin-top: .45rem;
+    border: 1px solid var(--border2);
+    border-radius: var(--radius);
+    background: var(--surface2);
+    padding: .45rem .7rem;
+}
+
+.pw-gen-options summary {
+    cursor: pointer;
+    font-size: .76rem;
+    font-weight: 600;
+    color: var(--muted2);
+}
+
+.pw-gen-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .65rem 1rem;
+    align-items: center;
+    margin-top: .55rem;
+    font-size: .78rem;
+}
+
+.pw-gen-grid label {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    margin: 0;
+    text-transform: none;
+    letter-spacing: 0;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.pw-gen-grid input[type="checkbox"] {
+    width: auto;
+    margin: 0;
+}
+
+.pw-gen-grid input[type="number"],
+.pw-gen-grid select {
+    width: 68px;
+    padding: .25rem .4rem;
+    font-size: .78rem;
+}
+
+.global-search-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: .9rem;
+    color: var(--muted2);
+    font-size: .86rem;
+}
+
+#topbar-add-btn:disabled {
+    opacity: .45;
+    cursor: not-allowed;
+    transform: none;
+    box-shadow: none;
+}

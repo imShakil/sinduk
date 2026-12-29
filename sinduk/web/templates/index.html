@@ -85,6 +85,7 @@
     <header class="topbar">
       <div class="topbar-brand"><span><i data-icon="sinduk"></i></span> Sinduk</div>
       <div class="topbar-actions">
+        <button type="button" id="topbar-sync-pill" class="relay-status-pill hidden" data-click="openSyncModal()" title="Relay sync status"></button>
         <span class="topbar-count" id="total-count"></span>
         <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
 
@@ -94,7 +95,7 @@
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSyncModal()" title="Configure sync server"><i data-icon="refresh-cw"></i> Sync</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openSSHModal()"><i data-icon="terminal"></i> SSH</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="openIdentityModal()" title="Your Sinduk ID, for joining team vaults"><i data-icon="id-card"></i> My ID</button>
-        <button class="btn btn-primary btn-sm" data-click="openAddModal()">+ Add</button>
+        <button id="topbar-add-btn" class="btn btn-primary btn-sm" data-click="openAddModal()">+ Add</button>
         <button class="btn btn-ghost btn-sm topbar-desktop-only" data-click="doLogout()">Sign out</button>
 
         <!-- Mobile hamburger -->
@@ -197,6 +198,7 @@
           </div>
         </section>
         <section id="setup-guide" class="setup-guide hidden" aria-label="Getting started"></section>
+        <div id="global-search-results" class="hidden"></div>
         <div id="vaults-folder-grid" class="vaults-folder-grid"></div>
         <div id="secrets-grid" class="secrets-grid hidden"></div>
       </main>
@@ -370,13 +372,13 @@
         <div id="view-msg" class="alert hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-danger btn-sm" data-click="deleteSecret()"><i data-icon="trash-2"></i> Delete</button>
+        <button id="view-delete-btn" class="btn btn-danger btn-sm" data-click="deleteSecret()"><i data-icon="trash-2"></i> Delete</button>
         <button id="view-ssh-btn" class="btn btn-ghost btn-sm" data-click="openSSHFromView()" style="display:none"><i data-icon="terminal"></i>
           Connect</button>
         <button type="button" id="view-send-btn" class="btn btn-ghost btn-sm" data-click="shareSecretOnce()"><i data-icon="globe"></i> Share</button>
         <button type="button" id="view-history-btn" class="btn btn-ghost btn-sm" data-click="openHistoryModal()"><i data-icon="scroll-text"></i> History</button>
         <button class="btn btn-ghost" data-click="closeViewModal()">Close</button>
-        <button class="btn btn-primary" data-click="openEditFromView()"><i data-icon="pencil"></i> Edit</button>
+        <button id="view-edit-btn" class="btn btn-primary" data-click="openEditFromView()"><i data-icon="pencil"></i> Edit</button>
       </div>
     </div>
   </div>
@@ -719,6 +721,7 @@
         <div id="team-msg" class="alert hidden" style="margin-top:.75rem"></div>
       </div>
       <div class="modal-footer">
+        <button type="button" id="team-rotate-key-btn" class="btn btn-ghost btn-sm hidden" data-click="rotateCurrentVaultKey()" title="Generate a fresh vault key and re-encrypt all records"><i data-icon="key-round"></i> Rotate Key</button>
         <button type="button" class="btn btn-danger btn-sm" data-click="removeCurrentVault()"><i data-icon="trash-2"></i> Remove from this computer</button>
         <button class="btn btn-ghost" data-click="closeTeamModal()">Close</button>
       </div>

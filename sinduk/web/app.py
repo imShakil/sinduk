@@ -125,8 +125,8 @@ def create_app():
     _register_secret_routes(app, store, require_auth)
     _register_backup_routes(app, store, require_auth)
     _register_send_routes(app, store, vault_manager, require_auth)
-    _register_ssh_rest_routes(app, store, ssh_manager, require_auth)
-    _register_socket_handlers(socketio, store, ssh_manager)
+    _register_ssh_rest_routes(app, store, ssh_manager, require_auth, vault_manager)
+    _register_socket_handlers(socketio, store, ssh_manager, vault_manager)
     _register_vault_routes(app, store, vault_manager, require_auth)
     _register_sync_routes(app, store, vault_manager, require_auth)
 
@@ -497,6 +497,13 @@ def _register_secret_routes(app, store, require_auth):
     _register_health_route(app, store, require_auth)
 
 
+def _parse_bool_query_arg(name: str, default: bool) -> bool:
+    raw = request.args.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _register_generate_password_route(app, require_auth):
     @app.route("/api/tools/generate-password", methods=["GET"])
     @require_auth
@@ -517,8 +524,17 @@ def _register_generate_password_route(app, require_auth):
                 return jsonify({"password": phrase, "mode": "passphrase"})
             length = request.args.get("length", 20, type=int)
             length = max(8, min(length, 128))
-            pwd = generate_secure_password(length)
+            pwd = generate_secure_password(
+                length,
+                uppercase=_parse_bool_query_arg("uppercase", True),
+                lowercase=_parse_bool_query_arg("lowercase", True),
+                digits=_parse_bool_query_arg("digits", True),
+                special=_parse_bool_query_arg("special", True),
+                avoid_ambiguous=_parse_bool_query_arg("avoid_ambiguous", False),
+            )
             return jsonify({"password": pwd, "mode": "password"})
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
         except Exception as e:
             logger.error(f"Error generating password: {e}")
             return jsonify({"error": str(e)}), 500
@@ -875,14 +891,64 @@ def _register_health_route(app, store, require_auth):
             return jsonify({"error": str(e)}), 500
 
 
+def _search_personal_rows(store, query: str) -> list[dict]:
+    dec_map = _collect_store_decrypted_map(store)
+    results = []
+    for row in store.list_secrets():
+        if query not in row[1].lower():
+            continue
+        dec = dec_map.get(row[0])
+        meta = _safe_secret_metadata(dec["secret"], dec["type"]) if dec else None
+        item = _serialize_secret_row(row, meta=meta)
+        item["vault"] = ""
+        item["vault_label"] = "Personal Store"
+        results.append(item)
+    return results
+
+
+def _search_vault_rows(store, vault_manager, query: str) -> list[dict]:
+    if vault_manager is None:
+        return []
+    fernet = getattr(store, "fernet", None)
+    results = []
+    for v in vault_manager.list_vaults():
+        vname = v["name"]
+        try:
+            rows = vault_manager.list_secrets(vname)
+        except (PermissionError, ValueError):
+            continue
+        for s in rows:
+            if query not in s[1].lower():
+                continue
+            meta = None
+            if fernet is not None:
+                try:
+                    rec = vault_manager.get_secret_by_id(vname, s[0], fernet)
+                    if rec:
+                        meta = _safe_secret_metadata(rec.get("secret"), rec.get("type", s[2]))
+                except Exception:
+                    meta = None
+            item = _serialize_vault_secret_row(s, meta=meta)
+            item["vault"] = vname
+            item["vault_label"] = vname
+            item["role"] = v.get("role", "viewer")
+            results.append(item)
+    return results
+
+
 def _register_search_secrets_route(app, store, require_auth):
     @app.route("/api/secrets/search", methods=["GET"])
     @require_auth
     def search_secrets():
         try:
-            query = request.args.get("q", "").lower()
+            query = request.args.get("q", "").strip().lower()
             if not query:
                 return jsonify({"secrets": []})
+            scope = request.args.get("scope", "personal").strip().lower()
+            if scope == "all":
+                vm = app.config.get("SINDUK_VAULT_MANAGER")
+                results = _search_personal_rows(store, query) + _search_vault_rows(store, vm, query)
+                return jsonify({"secrets": results})
             secrets = store.list_secrets()
             filtered = [_serialize_secret_row(s) for s in secrets if query in s[1].lower()]
             return jsonify({"secrets": filtered})
@@ -934,23 +1000,24 @@ def _register_backup_routes(app, store, require_auth):
             return jsonify({"error": str(e)}), 500
 
 
-def _register_ssh_rest_routes(app, store, ssh_manager, require_auth):
-    _register_ssh_connect_route(app, store, ssh_manager, require_auth)
+def _register_ssh_rest_routes(app, store, ssh_manager, require_auth, vault_manager=None):
+    _register_ssh_connect_route(app, store, ssh_manager, require_auth, vault_manager)
     _register_ssh_disconnect_route(app, ssh_manager, require_auth)
     _register_ssh_execute_route(app, ssh_manager, require_auth)
     _register_ssh_output_route(app, ssh_manager, require_auth)
 
 
-def _register_ssh_connect_route(app, store, ssh_manager, require_auth):
+def _register_ssh_connect_route(app, store, ssh_manager, require_auth, vault_manager=None):
     @app.route("/api/ssh/connect", methods=["POST"])
     @require_auth
     def ssh_connect():
         try:
-            data = request.get_json()
+            data = request.get_json() or {}
             hostname, username, port, password, key_id, ssh_key = _extract_ssh_params(data)
+            vault_name = (data.get("vault_name") or "").strip() or None
 
             if key_id and not hostname:
-                result = _resolve_stored_ssh(store, key_id)
+                result = _resolve_stored_ssh(store, key_id, vault_manager=vault_manager, vault_name=vault_name)
                 if isinstance(result, str) and result.startswith("error:"):
                     return jsonify({"error": result[6:]}), 400
                 # Unpack host details from the stored secret.
@@ -961,7 +1028,7 @@ def _register_ssh_connect_route(app, store, ssh_manager, require_auth):
             if not hostname or not username:
                 return jsonify({"error": "Hostname and username are required"}), 400
 
-            key_filename = _resolve_key(store, ssh_key, key_id)
+            key_filename = _resolve_key(store, ssh_key, key_id, vault_manager=vault_manager, vault_name=vault_name)
 
             connection_id = str(uuid.uuid4())
             success = ssh_manager.create_connection(connection_id, hostname, username, port, password, key_filename)
@@ -1051,10 +1118,10 @@ def _register_ssh_output_route(app, ssh_manager, require_auth):
             return jsonify({"output": "", "disconnected": True, "error": str(e)})
 
 
-def _register_socket_handlers(socketio, store, ssh_manager):
+def _register_socket_handlers(socketio, store, ssh_manager, vault_manager=None):
     _register_socket_connect_handler(socketio)
     _register_socket_disconnect_handler(socketio)
-    _register_socket_ssh_connect_handler(socketio, store, ssh_manager)
+    _register_socket_ssh_connect_handler(socketio, store, ssh_manager, vault_manager)
     _register_socket_ssh_command_handler(socketio, ssh_manager)
     _register_socket_ssh_disconnect_handler(socketio, ssh_manager)
 
@@ -1071,7 +1138,7 @@ def _register_socket_disconnect_handler(socketio):
         logger.info("WebSocket client disconnected")
 
 
-def _register_socket_ssh_connect_handler(socketio, store, ssh_manager):
+def _register_socket_ssh_connect_handler(socketio, store, ssh_manager, vault_manager=None):
     @socketio.on("ssh_connect")
     def handle_ssh_connect(data):
         if "authenticated" not in session:
@@ -1088,9 +1155,10 @@ def _register_socket_ssh_connect_handler(socketio, store, ssh_manager):
             password = data.get("password")
             key_id = data.get("key_id")
             ssh_key = data.get("ssh_key")
+            vault_name = (data.get("vault_name") or "").strip() or None
 
             if key_id and not hostname:
-                result = _resolve_stored_ssh(store, key_id)
+                result = _resolve_stored_ssh(store, key_id, vault_manager=vault_manager, vault_name=vault_name)
                 if isinstance(result, str) and result.startswith("error:"):
                     emit("error", {"message": result[6:]})
                     return
@@ -1101,7 +1169,13 @@ def _register_socket_ssh_connect_handler(socketio, store, ssh_manager):
                 emit("error", {"message": "Hostname and username required"})
                 return
 
-            key_filename = _resolve_key(store, ssh_key, None)
+            key_filename = _resolve_key(
+                store,
+                ssh_key,
+                key_id if ssh_key is None and key_id else None,
+                vault_manager=vault_manager,
+                vault_name=vault_name,
+            )
             connection_id = str(uuid.uuid4())
 
             if ssh_manager.create_connection(connection_id, hostname, username, port, password, key_filename):
@@ -1183,12 +1257,18 @@ def _extract_ssh_params(data):
     return hostname, username, port, password, key_id, ssh_key
 
 
-def _resolve_stored_ssh(store, key_id):
+def _lookup_secret_for_web(store, vault_manager, key_id: str, vault_name: str | None = None):
+    if vault_name and vault_manager is not None:
+        return vault_manager.get_secret_by_id(vault_name, key_id, getattr(store, "fernet", None))
+    return store.get_secret_by_id(key_id)
+
+
+def _resolve_stored_ssh(store, key_id, vault_manager=None, vault_name: str | None = None):
     """
     Parse a stored SSH secret into (username, hostname, port).
     Returns error string on failure.
     """
-    secret = store.get_secret_by_id(key_id)
+    secret = _lookup_secret_for_web(store, vault_manager, key_id, vault_name=vault_name)
     if not secret:
         return "error:SSH server not found"
 
@@ -1209,30 +1289,42 @@ def _resolve_stored_ssh(store, key_id):
     return username, hostname, port
 
 
-def _resolve_key(store, ssh_key_text, key_id):
-    """Normalize and store SSH key safely."""
+def _write_temp_pem(key_text: str) -> str:
     import tempfile
-    import os
 
-    key_text = None
+    normalized = key_text.strip().replace("\r\n", "\n") + "\n"
+    with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".pem") as f:
+        f.write(normalized)
+        path = f.name
+    os.chmod(path, 0o600)
+    return path
 
+
+def _resolve_key(store, ssh_key_text, key_id, vault_manager=None, vault_name: str | None = None):
+    """Normalize and store SSH key safely."""
     if ssh_key_text:
-        key_text = ssh_key_text.strip() + "\n"
-        key_text = key_text.replace("\r\n", "\n")
+        return _write_temp_pem(ssh_key_text)
 
-    elif key_id:
-        secret = store.get_secret_by_id(key_id)
-        if secret:
-            key_text = secret.get("secret", "").strip() + "\n"
+    if not key_id:
+        return None
 
-    if key_text:
-        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".pem") as f:
-            f.write(key_text)
-            path = f.name
-        os.chmod(path, 0o600)
-        return path
+    secret = _lookup_secret_for_web(store, vault_manager, key_id, vault_name=vault_name)
+    if not secret:
+        return None
 
-    return None
+    raw_text = str(secret.get("secret") or "").strip()
+    if not raw_text:
+        return None
+    if "-----BEGIN" in raw_text or ":" not in raw_text:
+        return _write_temp_pem(raw_text)
+
+    parsed = parse_secret_payload(raw_text, "ssh")
+    key_ref = str(parsed.get("key") or "").strip()
+    if not key_ref:
+        return None
+    if "-----BEGIN" in key_ref:
+        return _write_temp_pem(key_ref)
+    return os.path.expanduser(key_ref)
 
 
 def _start_output_streaming(socketio, ssh_manager, connection_id):
@@ -1857,19 +1949,6 @@ def _register_vault_audit_routes(app, vault_manager, require_auth):
     _register_vault_identity_route(app, vault_manager, require_auth)
 
 
-def _check_server_health(server_url):
-    """Check if the sync server health endpoint is responding."""
-    if not server_url:
-        return False
-    try:
-        import requests
-
-        r = requests.get(f"{server_url}/health", timeout=2)
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
 def _mask_token(token):
     """Return a masked representation of a bearer token."""
     if not token:
@@ -1883,16 +1962,30 @@ def _register_get_sync_config_route(app, require_auth):
     @app.route("/api/sync/config", methods=["GET"])
     @require_auth
     def get_sync_config_route():
-        from ..sync_client import resolve_server_params
+        from ..sync_client import resolve_server_params, validate_sync_server
 
         server_url, token = resolve_server_params()
-        connected = _check_server_health(server_url) if (server_url and token) else False
+        if not server_url:
+            return jsonify(
+                {
+                    "server_url": "",
+                    "has_token": False,
+                    "token_masked": "",
+                    "connected": False,
+                    "token_valid": None,
+                    "error": None,
+                }
+            )
+        check = validate_sync_server(server_url, token, timeout=2)
+        connected = bool(check.get("ok")) and (check.get("token_valid") is not False)
         return jsonify(
             {
                 "server_url": server_url or "",
                 "has_token": bool(token),
                 "token_masked": _mask_token(token),
                 "connected": connected,
+                "token_valid": check.get("token_valid"),
+                "error": check.get("error"),
             }
         )
 
