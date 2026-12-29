@@ -71,6 +71,15 @@ const { start, ok, done, C, R, HOME } = require('./lib'); const fs=require('fs')
   ok(await p.locator('dialog button:has-text("Remove anyway")').isDisabled(), 'the only copy needs its name typed'); await p.fill('dialog input', 'only-here'); await p.click('dialog button:has-text("Remove anyway")');
   await p.waitForFunction(() => document.querySelectorAll('.vault-remove-btn').length === 1); ok(true, 'and is then removed');
   await p.click('.topbar >> text=SSH'); await p.click('text=Stored Servers'); ok(await p.locator('#ssh-panel-stored.active').count() === 1, 'tabs work'); await p.keyboard.press('Escape');
+  // sidebar minimize/expand + persistence across reload
+  const fullW = await p.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width);
+  await p.click('#sidebar-collapse-btn'); await p.waitForTimeout(260);
+  const slimW = await p.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width);
+  ok(fullW > 200 && slimW < 70, 'sidebar minimizes cleanly');
+  await p.reload(); await p.waitForSelector('.vault-folder-card');
+  ok(await p.locator('.sidebar.collapsed').count() === 1, 'sidebar collapsed state is remembered');
+  await p.click('#sidebar-collapse-btn'); await p.waitForTimeout(260);
+  ok(await p.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width) > 200, 'sidebar expands back');
   await p.click('.topbar >> text=Sign out'); await p.waitForSelector('#login-overlay:not(.hidden)'); await p.fill('#login-pw', 'Correct-Horse-9!x'); await p.keyboard.press('Enter'); await p.waitForSelector('.vault-folder-card'); ok(true, 'vaults load right after signing in');
   for (const [n, s] of [['admin', a], ['client', c]]) { ok(!s.bad.length, `${n}: no script/CSP errors ${s.bad.slice(0,4).join(' | ')}`); ok(!s.ext.length, `${n}: no outside requests ${s.ext[0]||''}`); await s.b.close(); }
   done();

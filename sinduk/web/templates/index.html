@@ -108,7 +108,13 @@
       <aside class="sidebar">
         <!-- Vault switcher -->
         <div class="sidebar-vault-box">
-          <label for="vault-select" class="sidebar-section-title">Vault</label>
+          <div class="sidebar-head-row">
+            <label for="vault-select" class="sidebar-section-title">Vault</label>
+            <button type="button" id="sidebar-collapse-btn" class="btn btn-ghost btn-xs sidebar-collapse-btn"
+              data-click="toggleSidebarCollapsed()" title="Minimize sidebar" aria-label="Minimize sidebar">
+              <i data-icon="panel-left-close"></i>
+            </button>
+          </div>
           <div class="vault-select-row">
             <select id="vault-select" class="vault-select" aria-label="Select Vault" data-change="onVaultChange(this.value)">
               <option value="">Personal Store</option>

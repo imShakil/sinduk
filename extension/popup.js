@@ -17,11 +17,14 @@ function installHostCommand() {
   return `sinduk browser install-host --chrome --extension-id ${chrome.runtime.id}`;
 }
 
+let msgTimer = null;
+
 function showMsg(text, isError = false) {
   const el = document.getElementById("msgBanner");
   el.textContent = text;
   el.className = isError ? "banner error" : "banner";
-  setTimeout(() => { el.classList.add("hidden"); }, 3500);
+  if (msgTimer) clearTimeout(msgTimer);
+  msgTimer = setTimeout(() => { el.classList.add("hidden"); }, isError ? 6500 : 3500);
 }
 
 async function copyText(val, label = "Copied") {
