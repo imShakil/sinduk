@@ -37,6 +37,7 @@ services:
       SINDUK_OIDC_CLIENT_ID: "${SINDUK_OIDC_CLIENT_ID:-}"
       SINDUK_OIDC_CLIENT_SECRET: "${SINDUK_OIDC_CLIENT_SECRET:-}"
       SINDUK_OIDC_REDIRECT_URI: "${SINDUK_OIDC_REDIRECT_URI:-}"
+      SINDUK_OIDC_SCOPES: "${SINDUK_OIDC_SCOPES:-openid email profile}"
     volumes:
       - sinduk_server_data:/data
     healthcheck:
@@ -66,10 +67,12 @@ services:
       - "--no-browser"
       - "--i-know-this-is-exposed"
     environment:
-      SINDUK_WEB_TRUST_PROXY: "1"
-      SINDUK_WEB_ALLOWED_HOSTS: "${SINDUK_DOMAIN:-sinduk.mhosen.com}"
+      SINDUK_WEB_TRUST_PROXY: "${SINDUK_WEB_TRUST_PROXY:-1}"
+      SINDUK_WEB_ALLOWED_HOSTS: "${SINDUK_WEB_ALLOWED_HOSTS:-${SINDUK_DOMAIN:-sinduk.mhosen.com}}"
       SINDUK_WEB_INACTIVITY_MINUTES: "${SINDUK_WEB_INACTIVITY_MINUTES:-15}"
       SINDUK_WEB_SESSION_COOKIE_SECURE: "${SINDUK_WEB_SESSION_COOKIE_SECURE:-1}"
+      SINDUK_SYNC_SERVER: "${SINDUK_SYNC_SERVER:-}"
+      SINDUK_ALLOW_HTTP: "${SINDUK_ALLOW_HTTP:-}"
     ports:
       - "127.0.0.1:58371:58371"
     volumes:

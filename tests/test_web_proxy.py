@@ -42,3 +42,20 @@ def test_web_app_session_cookie_secure_env(monkeypatch, tmp_path):
     monkeypatch.setenv("SINDUK_WEB_SESSION_COOKIE_SECURE", "1")
     app_secure, _ = create_app()
     assert app_secure.config["SESSION_COOKIE_SECURE"] is True
+
+
+def test_web_app_normalizes_allowed_host_urls_and_default_ports(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SINDUK_WEB_HOST", "0.0.0.0")
+    monkeypatch.setenv("SINDUK_WEB_PORT", "58371")
+    monkeypatch.setenv("SINDUK_WEB_ALLOWED_HOSTS", "https://sinduk.example.com/, api.example.com:8443")
+    monkeypatch.setenv("SINDUK_WEB_TRUST_PROXY", "1")
+
+    app, _ = create_app()
+    client = app.test_client()
+
+    assert client.get("/", headers={"Host": "sinduk.example.com"}).status_code == 200
+    assert client.get("/", headers={"Host": "sinduk.example.com:443"}).status_code == 200
+    assert client.get("/", headers={"Host": "api.example.com:8443"}).status_code == 200
+    assert client.get("/", headers={"Host": "127.0.0.1"}).status_code == 200
+    assert client.get("/", headers={"Host": "api.example.com"}).status_code == 403
