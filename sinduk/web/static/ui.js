@@ -110,12 +110,12 @@ const UI = (() => {
   }
 
   /** Show a value that can't be retrieved again. Stays open until the user says it is saved. */
-  function showOnce({ title, message, value }) {
+  function showOnce({ title, message, value, copyLabel = 'Copy', closeLabel = "I've saved it" }) {
     return openDialog(close => {
       const field = el('input', { type: 'text', readOnly: true, value, className: 'ui-secret' });
       field.setAttribute('aria-label', title);
       field.addEventListener('focus', () => field.select());
-      const copyBtn = button('Copy', 'btn-primary', async () => {
+      const copyBtn = button(copyLabel, 'btn-primary', async () => {
         if (await copy(value)) copyBtn.textContent = 'Copied';
         else { field.focus(); copyBtn.textContent = 'Press ⌘/Ctrl+C'; }
       });
@@ -123,7 +123,7 @@ const UI = (() => {
         el('h2', { textContent: title }),
         el('p', { textContent: message }),
         el('div', { className: 'ui-secret-row' }, field, copyBtn),
-        el('div', { className: 'ui-dialog-actions' }, button("I've saved it", 'btn-ghost', () => close(true))),
+        el('div', { className: 'ui-dialog-actions' }, button(closeLabel, 'btn-ghost', () => close(true))),
       ];
     }, { dismissable: false });
   }

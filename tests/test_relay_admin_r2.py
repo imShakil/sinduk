@@ -201,3 +201,27 @@ def test_invite_and_join_request_for_vault_with_slash(relay_ctx):
     r_res = client.post(f"{base}/join-requests/{request_id}/resolve", headers=owner_h, json={"status": "approved"})
     assert r_res.status_code == 200
     assert r_res.get_json()["request"]["status"] == "approved"
+
+
+def test_audit_total_and_complete_export(relay_ctx):
+    client, meta, owner = relay_ctx
+    headers = {"Authorization": f"Bearer {owner['token']}"}
+    before = client.get("/api/v2/org/audit", headers=headers).get_json()["total"]
+    for i in range(1200):
+        meta.log_audit("bulk.entry" if i % 2 else "bulk.other", "v", "t")
+    page = client.get("/api/v2/org/audit?limit=100", headers=headers).get_json()
+    assert (len(page["audit"]), page["total"]) == (100, before + 1200)
+    assert client.get("/api/v2/org/audit?action=bulk.entry", headers=headers).get_json()["total"] == 600
+    exported = client.get("/api/v2/org/audit/export?format=json&action=bulk", headers=headers).get_json()
+    assert exported["count"] == 1200
+    assert client.get("/api/v2/org/audit/export?format=json&limit=5", headers=headers).get_json()["count"] == 5
+
+
+def test_sinduk_user_id_can_be_cleared(relay_ctx):
+    client, _meta, owner = relay_ctx
+    headers = {"Authorization": f"Bearer {owner['token']}"}
+    path = f"/api/v2/org/principals/{owner['principal']['id']}"
+    for value, stored in (("sdk_a", "sdk_a"), ("", None)):
+        res = client.patch(path, headers=headers, json={"sinduk_user_id": value})
+        assert res.status_code == 200 and res.get_json()["principal"]["sinduk_user_id"] == stored
+    assert client.patch(path, headers=headers, json={"sinduk_user_id": "x"}).status_code == 400

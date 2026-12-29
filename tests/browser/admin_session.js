@@ -28,8 +28,8 @@ const { start, ok, done, R, HOME } = require('./lib'); const fs = require('fs');
   await post(V + '/join-requests', { invite_id: invite, secret, user_id: 'sdk_carol', name: 'Carol', sinduk_id: 'sinduk_id_carol', safety_code: '1234' });
   await p.click('#refreshBtn'); await p.click('[data-tab=requests]'); const carol = p.locator('#requestsBody tr', { hasText: 'Carol' }), removal = p.locator('#requestsBody tr', { hasText: 'Remove member' });
   await carol.waitFor(); ok(!(await p.isVisible('#banner')), 'a successful refresh clears an old error'); ok((await carol.locator('button').allTextContents()).join() === 'Reject', 'a join request can only be rejected here'); await a.shot('4-requests');
-  await removal.locator('text=Mark done').click(); await p.waitForSelector('#bannerMsg >> text=This does not change the vault'); ok(true, 'marking a member request done says the vault is unchanged');
-  await carol.locator('text=Reject').click(); await p.waitForSelector('#bannerMsg >> text=Request rejected.'); ok(await carol.locator('text=rejected').count() === 1, 'a join request can be rejected');
+  await removal.locator('text=Mark done').click(); await p.click('dialog button:has-text("Mark done")'); await p.waitForSelector('#bannerMsg >> text=This does not change the vault'); ok(true, 'marking a member request done says the vault is unchanged');
+  await carol.locator('text=Reject').click(); await p.click('dialog button:has-text("Reject")'); await p.waitForSelector('#bannerMsg >> text=Request rejected.'); ok(await carol.locator('text=rejected').count() === 1, 'a join request can be rejected');
   // an action reloads only what it changed
   let calls = 0; p.on('request', r => { if (/\/api\/v2\//.test(r.url())) calls++; });
   await p.click('[data-tab=acls]'); await p.fill('#aVault', 'app/prod'); await p.selectOption('#aPrincipal', { label: 'Olivia Owner' }); await p.click('#grantAclBtn'); await p.waitForSelector('#bannerMsg >> text=Access granted.');

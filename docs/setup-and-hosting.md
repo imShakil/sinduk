@@ -232,13 +232,8 @@ Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/ad
 
 ### Onboarding a Teammate (Bob)
 
-1. **Org Admin** creates an invite with Bob's name, role and vaults, and sends him the link. It works once and expires after 7 days unless you choose otherwise:
-   ```bash
-   curl -X POST https://relay.example.com/api/v2/org/invites \
-     -H "Authorization: Bearer $SINDUK_SYNC_TOKEN" -H "Content-Type: application/json" \
-     -d '{"name": "Bob", "email": "bob@example.com", "org_role": "member", "vaults": [{"vault_id": "app/prod", "perm": "write"}]}'
-   ```
-   Bob can also sign in with SSO using that email. Set `SINDUK_PUBLIC_URL` on the relay so links use its public address.
+1. **Org Admin** opens `/admin`, clicks **Invite person**, enters Bob's name, role and vaults, and sends him the link. It works once and expires after 7 days unless you choose otherwise. With an email address Bob can also sign in with SSO. Set `SINDUK_PUBLIC_URL` on the relay so links use its public address.
+   The **People** list then shows how far Bob is: *Invited*, *Waiting for vault approval* or *Ready*. **New link** replaces a lost or expired link, and **Cancel invite** withdraws one he has not used.
 2. **Bob** opens the link, installs Sinduk, and runs the command it shows:
    ```bash
    sinduk join "https://relay.example.com/join/inv_...#..."

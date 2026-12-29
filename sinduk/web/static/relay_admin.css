@@ -520,3 +520,52 @@ legend {
         padding: 1rem;
     }
 }
+
+.th-sort {
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.th-sort:hover {
+    color: var(--text);
+}
+
+th[aria-sort="ascending"] .th-sort::after {
+    content: " ↑";
+}
+
+th[aria-sort="descending"] .th-sort::after {
+    content: " ↓";
+}
+
+.vault-picker {
+    max-height: 13rem;
+    overflow-y: auto;
+}
+
+.access-row {
+    align-items: center;
+}
+
+.access-row .check-row {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-transform: none;
+    letter-spacing: 0;
+    font-weight: 400;
+}
+
+.advanced {
+    margin-bottom: 1rem;
+}
+
+.advanced summary {
+    margin-bottom: .6rem;
+    font-size: .88rem;
+    color: var(--muted2);
+    cursor: pointer;
+}
