@@ -59,13 +59,16 @@ body {
 }
 
 .banner {
+  position: sticky;
+  top: 8px;
+  z-index: 20;
   margin: 8px 12px 0;
   padding: 7px 10px;
   border-radius: 7px;
   font-size: 12px;
-  background: rgba(52, 211, 153, 0.14);
+  background: rgba(17, 25, 23, 0.96);
   color: #e2f0eb;
-  border: 1px solid rgba(52, 211, 153, 0.3);
+  border: 1px solid rgba(52, 211, 153, 0.4);
 }
 
 .banner.error {

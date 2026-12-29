@@ -530,21 +530,57 @@ document.getElementById("useGenBtn").addEventListener("click", () => {
   openItemForm(null, val);
 });
 
-document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
-  const mins = Math.max(1, Number(document.getElementById("sAutoLock").value || 15));
+function readGeneralSettingsFromUI() {
+  const rawMins = Number(document.getElementById("sAutoLock").value);
+  const mins = Number.isFinite(rawMins) && rawMins >= 1 ? Math.min(480, Math.round(rawMins)) : 15;
   const ignored = document.getElementById("sIgnoredDomains").value
     .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-  currentSettings = await saveSettings({
+  const selectedVault = document.getElementById("sDefaultVault").value;
+  return {
     autoLockMinutes: mins,
     autoCopyTotp: document.getElementById("sAutoTotp").checked,
     tokenDetectionEnabled: document.getElementById("sTokenDetect").checked,
-    autoSaveMode: document.getElementById("sAutoSaveMode").value,
-    defaultVault: document.getElementById("sDefaultVault").value || "personal",
+    autoSaveMode: document.getElementById("sAutoSaveMode").value || "prompt",
+    defaultVault: selectedVault || currentSettings.defaultVault || "personal",
     webUiUrl: document.getElementById("sWebUiUrl").value.trim() || "http://127.0.0.1:58371",
     ignoredDomains: ignored,
+  };
+}
+
+async function persistGeneralSettings({ notify = false, syncIdle = false } = {}) {
+  try {
+    const patch = readGeneralSettingsFromUI();
+    currentSettings = await saveSettings(patch);
+    if (syncIdle) {
+      await sendHost("set_idle_timeout", { seconds: patch.autoLockMinutes * 60 }).catch(() => {});
+    }
+    if (notify) {
+      const btn = document.getElementById("saveSettingsBtn");
+      btn.textContent = "Saved ✓";
+      setTimeout(() => { btn.textContent = "Save settings"; }, 1800);
+      showMsg("Settings saved.");
+    }
+  } catch (e) {
+    showMsg(e.message || "Failed to save settings.", true);
+  }
+}
+
+for (const settingId of [
+  "sAutoLock",
+  "sAutoTotp",
+  "sTokenDetect",
+  "sAutoSaveMode",
+  "sDefaultVault",
+  "sWebUiUrl",
+  "sIgnoredDomains",
+]) {
+  document.getElementById(settingId).addEventListener("change", () => {
+    void persistGeneralSettings({ syncIdle: settingId === "sAutoLock" });
   });
-  await sendHost("set_idle_timeout", { seconds: mins * 60 }).catch(() => {});
-  showMsg("Settings saved.");
+}
+
+document.getElementById("saveSettingsBtn").addEventListener("click", () => {
+  void persistGeneralSettings({ notify: true, syncIdle: true });
 });
 
 queueMicrotask(() => { void initPopup(); });

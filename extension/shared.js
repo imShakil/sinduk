@@ -34,8 +34,54 @@ const HIGH_CONFIDENCE_TOKEN_PATTERNS = [
   /\bsinduk_tok_[A-Za-z0-9_-]{20,}\b/,
 ];
 
+function storageGet(key) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (val, err) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val || {});
+    };
+    try {
+      const maybePromise = chrome.storage.local.get(key, (res) => {
+        const err = chrome.runtime?.lastError;
+        done(res, err ? new Error(err.message || "Storage read failed") : null);
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then((res) => done(res, null), (err) => done(null, err));
+      }
+    } catch (e) {
+      done(null, e);
+    }
+  });
+}
+
+function storageSet(items) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve();
+    };
+    try {
+      const maybePromise = chrome.storage.local.set(items, () => {
+        const err = chrome.runtime?.lastError;
+        done(err ? new Error(err.message || "Storage write failed") : null);
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(() => done(null), (err) => done(err));
+      }
+    } catch (e) {
+      done(e);
+    }
+  });
+}
+
 async function loadSettings() {
-  const res = await chrome.storage.local.get("sindukSettings");
+  const res = await storageGet("sindukSettings");
   const saved = res?.sindukSettings || {};
   return {
     ...DEFAULT_SETTINGS,
@@ -51,7 +97,7 @@ async function saveSettings(patch) {
     ...patch,
     generator: { ...current.generator, ...(patch.generator || {}) },
   };
-  await chrome.storage.local.set({ sindukSettings: next });
+  await storageSet({ sindukSettings: next });
   return next;
 }
 

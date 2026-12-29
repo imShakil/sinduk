@@ -90,8 +90,8 @@ def copy_to_clipboard(secret, clear_after: int | None = None):
         click.echo(f"❌ Failed to copy to clipboard: {e}")
 
 
-_PASSWORD_SPECIAL_CHARS = "!@#$%^&*()-_=+[]{}<>?"
-_AMBIGUOUS_PASSWORD_CHARS = frozenset("O0oIl1|")
+_GEN_SPECIAL_CHARS = "!@#$%^&*()-_=+[]{}<>?"
+_GEN_AMBIGUOUS_CHARS = frozenset("O0oIl1|")
 
 
 def generate_secure_password(
@@ -112,14 +112,14 @@ def generate_secure_password(
             (lowercase, string.ascii_lowercase),
             (uppercase, string.ascii_uppercase),
             (digits, string.digits),
-            (special, _PASSWORD_SPECIAL_CHARS),
+            (special, _GEN_SPECIAL_CHARS),
         )
         if enabled
     ]
     if not groups:
         raise ValueError("Select at least one character type (uppercase, lowercase, digits, or special).")
     if avoid_ambiguous:
-        groups = ["".join(ch for ch in g if ch not in _AMBIGUOUS_PASSWORD_CHARS) for g in groups]
+        groups = ["".join(ch for ch in g if ch not in _GEN_AMBIGUOUS_CHARS) for g in groups]
     alphabet = "".join(groups)
     chars = [secrets.choice(g) for g in groups]
     chars.extend(secrets.choice(alphabet) for _ in range(length - len(chars)))
