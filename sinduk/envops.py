@@ -11,7 +11,7 @@ from .exporters import _safe_env_key
 from .helpers import extract_secret_metadata
 from .importers import ImportedEntry, parse_env
 
-_INTERP_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_INTERP_PATTERN = re.compile(r"\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}")
 
 
 def extract_injectable_value(raw: Any, item_type: str | None = None) -> str:

@@ -952,7 +952,8 @@
             <button type="button" class="btn btn-ghost btn-sm" data-click="copyEnvTemplate()"><i data-icon="copy"></i> Copy</button>
             <button type="button" class="btn btn-ghost btn-sm" data-click="downloadEnvTemplate()"><i data-icon="download"></i> Download .env.example</button>
           </div>
-          <textarea id="env-tpl-output" rows="7" readonly placeholder="Click Generate Template to preview .env.example…"></textarea>
+          <label for="env-tpl-output" class="hidden">Generated .env.example template</label>
+          <textarea id="env-tpl-output" aria-label="Generated .env.example template" rows="7" readonly placeholder="Click Generate Template to preview .env.example…"></textarea>
         </div>
 
         <div id="env-tools-msg" class="alert hidden" style="margin-top:.75rem"></div>

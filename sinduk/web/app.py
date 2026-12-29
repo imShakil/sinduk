@@ -909,6 +909,18 @@ def _search_personal_rows(store, query: str) -> list[dict]:
     return results
 
 
+def _extract_vault_secret_meta(vault_manager, vname: str, secret_id: str, fallback_type: str, fernet):
+    if fernet is None:
+        return None
+    try:
+        rec = vault_manager.get_secret_by_id(vname, secret_id, fernet)
+        if rec:
+            return _safe_secret_metadata(rec.get("secret"), rec.get("type", fallback_type))
+    except Exception:
+        return None
+    return None
+
+
 def _search_vault_rows(store, vault_manager, query: str) -> list[dict]:
     if vault_manager is None:
         return []
@@ -923,14 +935,7 @@ def _search_vault_rows(store, vault_manager, query: str) -> list[dict]:
         for s in rows:
             if query not in s[1].lower():
                 continue
-            meta = None
-            if fernet is not None:
-                try:
-                    rec = vault_manager.get_secret_by_id(vname, s[0], fernet)
-                    if rec:
-                        meta = _safe_secret_metadata(rec.get("secret"), rec.get("type", s[2]))
-                except Exception:
-                    meta = None
+            meta = _extract_vault_secret_meta(vault_manager, vname, s[0], s[2], fernet)
             item = _serialize_vault_secret_row(s, meta=meta)
             item["vault"] = vname
             item["vault_label"] = vname
@@ -1141,6 +1146,21 @@ def _register_socket_disconnect_handler(socketio):
         logger.info("WebSocket client disconnected")
 
 
+def _resolve_ws_ssh_params(store, vault_manager, data: dict):
+    hostname, username, port, password, key_id, ssh_key = _extract_ssh_params(data)
+    vault_name = (data.get("vault_name") or "").strip() or None
+    if key_id and not hostname:
+        result = _resolve_stored_ssh(store, key_id, vault_manager=vault_manager, vault_name=vault_name)
+        if isinstance(result, str) and result.startswith("error:"):
+            raise ValueError(result[6:])
+        username, hostname, port = result
+    if not hostname or not username:
+        raise ValueError("Hostname and username required")
+    ws_key_id = key_id if (ssh_key is None and key_id) else None
+    key_filename = _resolve_key(store, ssh_key, ws_key_id, vault_manager=vault_manager, vault_name=vault_name)
+    return hostname, username, port, password, key_filename
+
+
 def _register_socket_ssh_connect_handler(socketio, store, ssh_manager, vault_manager=None):
     @socketio.on("ssh_connect")
     def handle_ssh_connect(data):
@@ -1152,35 +1172,8 @@ def _register_socket_ssh_connect_handler(socketio, store, ssh_manager, vault_man
             emit("error", {"message": "Session expired. Please sign in again."})
             return
         try:
-            hostname = data.get("hostname")
-            username = data.get("username")
-            port = data.get("port", 22)
-            password = data.get("password")
-            key_id = data.get("key_id")
-            ssh_key = data.get("ssh_key")
-            vault_name = (data.get("vault_name") or "").strip() or None
-
-            if key_id and not hostname:
-                result = _resolve_stored_ssh(store, key_id, vault_manager=vault_manager, vault_name=vault_name)
-                if isinstance(result, str) and result.startswith("error:"):
-                    emit("error", {"message": result[6:]})
-                    return
-                # Preserve the password the user typed — fix for Bug 1 (WS path).
-                username, hostname, port = result
-
-            if not hostname or not username:
-                emit("error", {"message": "Hostname and username required"})
-                return
-
-            key_filename = _resolve_key(
-                store,
-                ssh_key,
-                key_id if ssh_key is None and key_id else None,
-                vault_manager=vault_manager,
-                vault_name=vault_name,
-            )
+            hostname, username, port, password, key_filename = _resolve_ws_ssh_params(store, vault_manager, data or {})
             connection_id = str(uuid.uuid4())
-
             if ssh_manager.create_connection(connection_id, hostname, username, port, password, key_filename):
                 join_room(connection_id)
                 emit(
@@ -1191,11 +1184,10 @@ def _register_socket_ssh_connect_handler(socketio, store, ssh_manager, vault_man
                     },
                 )
                 _start_output_streaming(socketio, ssh_manager, connection_id)
-            else:
-                emit(
-                    "error",
-                    {"message": "SSH connection failed. Check credentials and host."},
-                )
+                return
+            emit("error", {"message": "SSH connection failed. Check credentials and host."})
+        except ValueError as ve:
+            emit("error", {"message": str(ve)})
         except Exception as e:
             logger.error(f"WS SSH connect error: {e}")
             emit("error", {"message": str(e)})

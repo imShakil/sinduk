@@ -2206,16 +2206,23 @@ async function openHistoryModal() {
   }
   const writable = canWriteCurrentStore();
   if (container) {
-    container.innerHTML = revs.map((r, idx) => `
+    container.innerHTML = revs.map((r, idx) => {
+      let actionHtml = '';
+      if (idx > 0 && !r.deleted && writable) {
+        actionHtml = `<button type="button" class="btn btn-ghost btn-xs" data-click="rollbackToVersion($id)" data-id="${esc(String(r.version))}">Restore v${esc(String(r.version))}</button>`;
+      } else if (idx === 0) {
+        actionHtml = '<span class="badge badge-note">Current</span>';
+      }
+      return `
       <div class="history-row">
         <div>
           <strong>v${esc(String(r.version))}</strong>
           <span class="muted"> · ${esc(r.created_date || '—')} · ${esc(r.actor || 'local')}</span>
           ${r.deleted ? '<span class="badge badge-ssh">deleted</span>' : ''}
         </div>
-        ${idx > 0 && !r.deleted && writable ? `<button type="button" class="btn btn-ghost btn-xs" data-click="rollbackToVersion($id)" data-id="${esc(String(r.version))}">Restore v${esc(String(r.version))}</button>` : (idx === 0 ? '<span class="badge badge-note">Current</span>' : '')}
-      </div>
-    `).join('');
+        ${actionHtml}
+      </div>`;
+    }).join('');
   }
 }
 
@@ -3492,7 +3499,10 @@ function _populateEnvToolSelects(defaultVaultA = '', defaultVaultB = '') {
 }
 
 function openEnvToolsModalForProject(projectName) {
-  const envs = S.vaults.filter(v => v.name.startsWith(`${projectName}/`)).map(v => v.name).sort();
+  const envs = S.vaults
+    .filter(v => v.name.startsWith(`${projectName}/`))
+    .map(v => v.name)
+    .sort((a, b) => a.localeCompare(b));
   return openEnvToolsModal(envs[0] || '', envs[1] || '');
 }
 
@@ -3568,9 +3578,10 @@ async function runEnvClone(dryRun) {
   const rows = (res.actions || [])
     .map(a => `<li><code>${esc(a.action.toUpperCase())}</code> ${esc(a.label)}</li>`)
     .join('');
+  const rowsHtml = rows ? `<ul class="env-diff-list" style="margin-top:.5rem">${rows}</ul>` : '';
   document.getElementById('env-clone-result').innerHTML = `
     <div class="alert alert-info">${esc(summary)}</div>
-    ${rows ? `<ul class="env-diff-list" style="margin-top:.5rem">${rows}</ul>` : ''}`;
+    ${rowsHtml}`;
 
   if (!dryRun) {
     showToast(summary);
