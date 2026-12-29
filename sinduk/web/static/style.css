@@ -204,6 +204,43 @@
     flex-direction: column;
     gap: 1.5rem;
     overflow-y: auto;
+    transition: width .18s ease, padding .18s ease;
+}
+
+.sidebar-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    margin-bottom: .5rem;
+}
+
+.sidebar-head-row .sidebar-section-title {
+    margin-bottom: 0;
+}
+
+.sidebar-collapse-btn {
+    padding: .2rem .35rem;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.sidebar.collapsed:not(.mobile-open) {
+    width: 52px;
+    padding: .9rem .45rem;
+    align-items: center;
+    overflow: hidden;
+}
+
+.sidebar.collapsed:not(.mobile-open) > :not(.sidebar-vault-box),
+.sidebar.collapsed:not(.mobile-open) .sidebar-vault-box > :not(.sidebar-head-row),
+.sidebar.collapsed:not(.mobile-open) .sidebar-head-row .sidebar-section-title {
+    display: none;
+}
+
+.sidebar.collapsed:not(.mobile-open) .sidebar-head-row {
+    justify-content: center;
+    margin-bottom: 0;
 }
 
 .sidebar-section-title {

@@ -2036,6 +2036,51 @@ def _resolve_send_secret_text(store, vault_manager, data: dict) -> tuple[str, st
     return val, title or str(item.get("label") or "")
 
 
+def _post_send_to_relay(
+    clean_url: str,
+    token: str,
+    enc: dict[str, str],
+    ttl_seconds: int,
+    max_views: int,
+):
+    from ..sync_client import summarize_http_response
+
+    try:
+        resp = http_requests.post(
+            f"{clean_url}/api/v2/sends",
+            json={
+                "ciphertext": enc["ciphertext"],
+                "nonce": enc["nonce"],
+                "ttl_seconds": ttl_seconds,
+                "max_views": max_views,
+            },
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+    except Exception as exc:
+        return jsonify({"error": f"Could not reach relay server ({clean_url}): {exc}"}), 502
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return jsonify({"error": f"Relay error (HTTP {resp.status_code}): {summarize_http_response(resp)}"}), 502
+
+    if resp.status_code >= 400:
+        err_msg = payload.get("error") if isinstance(payload, dict) else None
+        return jsonify({"error": err_msg or f"Relay HTTP {resp.status_code}"}), resp.status_code
+    return (
+        jsonify(
+            {
+                "id": payload["id"],
+                "url": build_send_url(clean_url, payload["id"], enc["key_b64"]),
+                "expires_at": payload["expires_at"],
+                "max_views": payload["max_views"],
+            }
+        ),
+        201,
+    )
+
+
 def _register_send_routes(app, store, vault_manager, require_auth):
     @app.route("/api/send", methods=["POST"])
     @require_auth
@@ -2045,7 +2090,15 @@ def _register_send_routes(app, store, vault_manager, require_auth):
         data = request.get_json() or {}
         server_url, token = resolve_server_params(data.get("server_url"), data.get("token"))
         if not server_url or not token:
-            return jsonify({"error": "Configure a Sync Relay server & token first."}), 400
+            return (
+                jsonify(
+                    {
+                        "error": "No sync relay server configured. Add one in Sync settings first.",
+                        "reason": "no_config",
+                    }
+                ),
+                400,
+            )
         clean_url, err = _normalize_and_validate_server_url(server_url)
         if err or not clean_url:
             return jsonify({"error": err or "Invalid sync server URL."}), 400
@@ -2060,34 +2113,7 @@ def _register_send_routes(app, store, vault_manager, require_auth):
         except (TypeError, ValueError) as exc:
             return jsonify({"error": str(exc)}), 400
 
-        try:
-            resp = http_requests.post(
-                f"{clean_url}/api/v2/sends",
-                json={
-                    "ciphertext": enc["ciphertext"],
-                    "nonce": enc["nonce"],
-                    "ttl_seconds": ttl_seconds,
-                    "max_views": max_views,
-                },
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=15,
-            )
-            payload = resp.json()
-        except Exception as exc:
-            return jsonify({"error": f"Relay error: {exc}"}), 502
-        if resp.status_code >= 400:
-            return jsonify({"error": payload.get("error") or f"Relay HTTP {resp.status_code}"}), resp.status_code
-        return (
-            jsonify(
-                {
-                    "id": payload["id"],
-                    "url": build_send_url(clean_url, payload["id"], enc["key_b64"]),
-                    "expires_at": payload["expires_at"],
-                    "max_views": payload["max_views"],
-                }
-            ),
-            201,
-        )
+        return _post_send_to_relay(clean_url, token, enc, ttl_seconds, max_views)
 
 
 def _verify_unwrapped_master_key(store, raw_key: bytes) -> bool:

@@ -39,6 +39,7 @@ const S = {
 document.addEventListener('DOMContentLoaded', async () => {
   UI.renderIcons();
   UI.initTheme();
+  initSidebarState();
   UI.bindActions();
   bindBackdrops();
   bindDropZone('env-upload-zone', 'env-file-input', loadEnvFile);
@@ -107,7 +108,32 @@ function closeMobileMenu() {
   document.body.style.overflow = '';
 }
 
-// Mobile sidebar/filter sheet
+// Mobile sidebar/filter sheet & desktop collapse toggle
+function applySidebarCollapsed(collapsed) {
+  const sidebar = document.querySelector('.sidebar');
+  const btn = document.getElementById('sidebar-collapse-btn');
+  if (!sidebar) return;
+  sidebar.classList.toggle('collapsed', collapsed);
+  if (btn) {
+    const label = collapsed ? 'Expand sidebar' : 'Minimize sidebar';
+    btn.innerHTML = icon(collapsed ? 'panel-left-open' : 'panel-left-close');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+}
+
+function initSidebarState() {
+  applySidebarCollapsed(localStorage.getItem('sinduk.sidebarCollapsed') === '1');
+}
+
+function toggleSidebarCollapsed() {
+  const sidebar = document.querySelector('.sidebar');
+  if (!sidebar) return;
+  const next = !sidebar.classList.contains('collapsed');
+  localStorage.setItem('sinduk.sidebarCollapsed', next ? '1' : '0');
+  applySidebarCollapsed(next);
+}
+
 function toggleMobileSidebar() {
   const sidebar = document.querySelector('.sidebar');
   if (!sidebar) return;
@@ -2445,6 +2471,13 @@ async function registerPasskey() {
 
 async function shareSecretOnce() {
   if (!S.currentId) return;
+  const syncCfg = await api('GET', '/api/sync/config');
+  if (!syncCfg?.server_url || !syncCfg?.has_token) {
+    closeViewModal();
+    await openSyncModal();
+    showMsg('sync-settings-msg', 'info', 'Add your sync server and access token to create ephemeral Share links.');
+    return;
+  }
   const form = await UI.openDialog((close) => {
     const ttl = UI.el(
       'select',
@@ -2475,6 +2508,12 @@ async function shareSecretOnce() {
     ttl_seconds: form.ttl,
     max_views: form.views,
   });
+  if (res?.reason === 'no_config') {
+    closeViewModal();
+    await openSyncModal();
+    showMsg('sync-settings-msg', 'info', 'Add your sync server and access token to create ephemeral Share links.');
+    return;
+  }
   if (!res?.url) return showMsg('view-msg', 'error', res?.error || 'Failed to create ephemeral Send link.');
   await UI.showOnce({
     title: 'Ephemeral Send link ready',

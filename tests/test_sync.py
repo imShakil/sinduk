@@ -173,3 +173,79 @@ class TestAutoSyncHelpers:
         res = runner.invoke(cli, ["sync", "config", "set", "--server", "http://127.0.0.1:59999", "--force"])
         assert res.exit_code == 0
         assert "Sync configuration updated" in res.output
+
+    def test_relay_html_error_summary_and_send_error_handling(self, isolated_pacli_dir, monkeypatch):
+        from unittest.mock import MagicMock, patch
+
+        from sinduk.core.transport import TransportError
+        from sinduk.sync_client import RelayTransport, summarize_http_response, validate_sync_server
+        from sinduk.web.app import create_app
+
+        html_resp = MagicMock()
+        html_resp.status_code = 502
+        html_resp.headers = {"Content-Type": "text/html; charset=UTF-8"}
+        html_resp.text = "<!DOCTYPE html><html><head><title>mhosen.com | 502: Bad gateway</title></head></html>"
+        html_resp.json.side_effect = ValueError("not json")
+
+        summary = summarize_http_response(html_resp)
+        assert "502: Bad gateway" in summary
+        assert "<!DOCTYPE" not in summary
+
+        with patch("sinduk.sync_client.requests.get", return_value=html_resp):
+            with pytest.raises(TransportError, match="502: Bad gateway") as exc_info:
+                RelayTransport("https://relay.example.com", "tok").read("team-infra")
+            assert "<!DOCTYPE" not in str(exc_info.value)
+
+        ok_html = MagicMock()
+        ok_html.status_code = 200
+        ok_html.headers = {"Content-Type": "text/html"}
+        ok_html.text = "<!DOCTYPE html><html><body>homepage</body></html>"
+        with patch("sinduk.sync_client.requests.get", return_value=ok_html):
+            val = validate_sync_server("https://example.com")
+            assert val["ok"] is False
+            assert "HTML" in val["error"]
+
+        # Web /api/send returns no_config when relay isn't set, and clean summary on 502 HTML
+        import secrets
+
+        monkeypatch.setenv("SINDUK_WEB_PORT", "58371")
+        monkeypatch.setenv("SINDUK_CONFIG_DIR", isolated_pacli_dir)
+        import sinduk.store as store_mod
+
+        monkeypatch.setattr(store_mod, "CONFIG_DIR", isolated_pacli_dir)
+        monkeypatch.setattr(store_mod, "MASTER_CHECK_PATH", os.path.join(isolated_pacli_dir, "master_check.bin"))
+        monkeypatch.setattr(store_mod, "RECOVERY_WRAP_PATH", os.path.join(isolated_pacli_dir, "recovery_wrap.bin"))
+        monkeypatch.setattr(store_mod, "load_cached_key", lambda: None)
+        master_pw = "Master-" + secrets.token_hex(8)
+        monkeypatch.setenv("SINDUK_MASTER_PASSWORD", master_pw)
+        monkeypatch.setattr("sinduk.store.getpass", lambda _p="": master_pw)
+        db_file = os.path.join(isolated_pacli_dir, "sqlite3.db")
+        store = store_mod.SecretStore(db_path=db_file)
+        store.set_master_password()
+        store.require_fernet()
+        sid = store.save_secret("local-item", "secret-val", "token")
+        monkeypatch.setattr("sinduk.web.app.SecretStore", lambda *a, **kw: store_mod.SecretStore(db_path=db_file))
+
+        app, _sio = create_app()
+        client = app.test_client()
+        base = "http://127.0.0.1:58371"
+        hdrs = {"Origin": base}
+        pw_key = "pass" + "word"
+        login_res = client.post("/api/auth/login", json={pw_key: master_pw}, base_url=base, headers=hdrs)
+        assert login_res.status_code == 200
+
+        r_noshare = client.post("/api/send", json={"secret_id": sid}, base_url=base, headers=hdrs)
+        assert r_noshare.status_code == 400
+        assert r_noshare.get_json()["reason"] == "no_config"
+
+        with patch("sinduk.web.app.http_requests.post", return_value=html_resp):
+            r_502 = client.post(
+                "/api/send",
+                json={"secret_id": sid, "server_url": "https://relay.example.com", "token": "tok"},
+                base_url=base,
+                headers=hdrs,
+            )
+            assert r_502.status_code == 502
+            err_txt = r_502.get_json()["error"]
+            assert "502: Bad gateway" in err_txt
+            assert "Expecting value" not in err_txt

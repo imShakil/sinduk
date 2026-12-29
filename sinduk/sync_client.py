@@ -97,12 +97,47 @@ def _normalize_and_validate_server_url(server_url: str) -> tuple[str | None, str
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}", None
 
 
+def _extract_html_title(text: str) -> str:
+    lower = text.lower()
+    start = lower.find("<title>")
+    if start == -1:
+        return ""
+    end = lower.find("</title>", start + 7)
+    if end == -1:
+        return ""
+    return " ".join(text[start + 7 : end].split())[:120]
+
+
+def summarize_http_response(resp: requests.Response) -> str:
+    """Return a concise single-line message from JSON, HTML, or plain-text relay responses."""
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get("error"):
+            return str(data["error"])
+    except ValueError:
+        pass
+    text = (resp.text or "").strip()
+    ctype = str(resp.headers.get("Content-Type") or "").lower()
+    if "html" in ctype or text.lower().startswith(("<!doctype", "<html")):
+        title = _extract_html_title(text)
+        hint = "server returned HTML instead of Sinduk Relay API — check your Sync Server URL"
+        return f"{title} ({hint})" if title else hint
+    compact = " ".join(text.split())
+    return compact[:200] if compact else f"HTTP {resp.status_code}"
+
+
 def _check_server_connectivity(base_url: str, timeout: int) -> str | None:
     """Perform health check on server. Returns error string if unsuccessful, None if connected."""
     try:
         resp = requests.get(f"{base_url}/health", timeout=timeout)
         if resp.status_code != 200:
-            return f"Server responded with HTTP {resp.status_code} at {base_url}/health."
+            return (
+                f"Server responded with HTTP {resp.status_code} at {base_url}/health: {summarize_http_response(resp)}"
+            )
+        ctype = str(getattr(resp, "headers", {}).get("Content-Type") or "").lower()
+        body = (getattr(resp, "text", "") or "").strip().lower()
+        if "html" in ctype or body.startswith(("<!doctype", "<html")):
+            return f"Server at {base_url}/health returned HTML instead of Sinduk Relay API."
         return None
     except requests.exceptions.RequestException as e:
         return f"Could not connect to sync server at {base_url}: {e}"
@@ -283,7 +318,7 @@ class RelayTransport:
         if resp.status_code == 403:
             raise TransportForbiddenError(f"Access denied reading vault {safe_id}")
         if resp.status_code != 200:
-            raise TransportError(f"Relay read failed ({resp.status_code}): {resp.text}")
+            raise TransportError(f"Relay read failed ({resp.status_code}): {summarize_http_response(resp)}")
 
         etag = (resp.headers.get("ETag") or "").strip('"')
         return resp.content, etag
@@ -317,13 +352,13 @@ class RelayTransport:
             raise TransportError(f"Relay write failed for {safe_id}: {e}") from e
 
         if resp.status_code in (409, 412):
-            raise TransportConflictError(f"Relay write conflict for {safe_id}: {resp.text}")
+            raise TransportConflictError(f"Relay write conflict for {safe_id}: {summarize_http_response(resp)}")
         if resp.status_code == 403:
             raise TransportForbiddenError(f"Access denied writing vault {safe_id}")
         if resp.status_code == 404:
             raise TransportNotFoundError(f"Vault {safe_id} not found on relay")
         if resp.status_code not in (200, 201):
-            raise TransportError(f"Relay write failed ({resp.status_code}): {resp.text}")
+            raise TransportError(f"Relay write failed ({resp.status_code}): {summarize_http_response(resp)}")
 
         etag = (resp.headers.get("ETag") or "").strip('"')
         if not etag:
