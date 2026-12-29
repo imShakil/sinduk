@@ -34,6 +34,10 @@ Versions follow [Semantic Versioning](https://semver.org).
 - Relay `/admin` offers "Complete without proof" only when a signed removal is missing, not after any error.
 - Relay `/admin` no longer offers **Approve** on join requests: it added nobody and used up the invite. A vault admin
   approves them with `sinduk team approve`. For add/remove member requests the button is now **Mark done**.
+- `sinduk web` shows the relay's join and add/remove member requests in the **Request Inbox**. **Approve & Sign** checks
+  the identity locally, signs the change, syncs it, and only then marks the request approved (`#237`).
+- `sinduk team invite`, `requests` and `approve` use the vault's name on the relay, like sync and vault access do, instead
+  of an internal ID that had no access rules. Invites created by an older version need to be made again.
 - Vault invites and join requests work for vault names containing a slash, such as `app/prod`.
 
 ## 3.2.0 (unreleased)

@@ -1632,6 +1632,7 @@ def _register_vault_routes(app, store, vault_manager, require_auth):
     _register_vault_secrets_routes(app, store, vault_manager, require_auth)
     _register_vault_members_routes(app, store, vault_manager, require_auth)
     _register_vault_inbox_routes(app, store, vault_manager, require_auth)
+    _register_relay_requests_routes(app, store, vault_manager, require_auth)
     _register_vault_audit_routes(app, vault_manager, require_auth)
 
 
@@ -2537,6 +2538,54 @@ def _register_vault_inbox_routes(app, store, vault_manager, require_auth):
             res = vault_manager.reject_vault_request(vault_name, request_id)
             return jsonify({"request": res}), 200
         except (ValueError, PermissionError) as e:
+            return jsonify({"error": str(e)}), 400
+
+
+def _register_relay_requests_routes(app, store, vault_manager, require_auth):
+    """Join and membership requests waiting on the relay, signed and synced from this computer."""
+    from ..relay_requests import (
+        RelayRequestError,
+        approve_relay_request,
+        list_relay_requests,
+        reject_relay_request,
+        removable_members,
+    )
+
+    @app.route("/api/vaults/<path:vault_name>/relay-requests", methods=["GET"])
+    @require_auth
+    def list_relay_requests_route(vault_name):
+        try:
+            reqs = list_relay_requests(vault_name)
+        except RelayRequestError as e:
+            return jsonify({"requests": [], "members": [], "note": str(e)})
+        return jsonify({"requests": reqs, "members": removable_members(vault_manager, vault_name), "note": ""})
+
+    @app.route("/api/vaults/<path:vault_name>/relay-requests/<kind>/<request_id>/approve", methods=["POST"])
+    @require_auth
+    def approve_relay_request_route(vault_name, kind, request_id):
+        data = request.get_json(silent=True) or {}
+        try:
+            res = approve_relay_request(
+                vault_manager,
+                vault_name,
+                kind,
+                request_id,
+                store.require_fernet(),
+                fingerprint=str(data.get("fingerprint", "")),
+                role=str(data.get("role") or "viewer"),
+                member_id=str(data.get("member_id", "")),
+            )
+            return jsonify({"request": res})
+        except (ValueError, PermissionError, RuntimeError) as e:
+            return jsonify({"error": str(e)}), 400
+
+    @app.route("/api/vaults/<path:vault_name>/relay-requests/<kind>/<request_id>/reject", methods=["POST"])
+    @require_auth
+    def reject_relay_request_route(vault_name, kind, request_id):
+        try:
+            reject_relay_request(vault_name, kind, request_id)
+            return jsonify({"success": True})
+        except RelayRequestError as e:
             return jsonify({"error": str(e)}), 400
 
 

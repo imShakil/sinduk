@@ -2708,3 +2708,30 @@
     font-size: .84rem;
     margin-bottom: .85rem;
 }
+
+/* Requests waiting on the relay, in the Team dialog */
+.relay-request {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    padding: .6rem 0;
+    border-bottom: 1px solid var(--border);
+}
+
+.relay-request-detail {
+    font-size: .78rem;
+    color: var(--muted2);
+}
+
+.relay-request-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .4rem;
+}
+
+.relay-request-actions select {
+    width: auto;
+    padding: .35rem .6rem;
+}
