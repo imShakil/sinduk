@@ -75,6 +75,11 @@ def _ensure_identity(ctx: click.Context, name: str) -> dict[str, Any]:
     return identity
 
 
+def _explain_sso(res: dict[str, Any]) -> None:
+    until = datetime.fromtimestamp(res["expires_at"]).strftime("%Y-%m-%d %H:%M")
+    click.echo(f"\nYou stay connected until {until}. After that, sign in again with: sinduk login --sso")
+
+
 def _offer_password(base: str, res: dict[str, Any]) -> None:
     until = datetime.fromtimestamp(res["expires_at"]).strftime("%Y-%m-%d")
     click.echo(f"\nYou stay connected until {until}. A relay password lets you sign in again after that.")
@@ -105,7 +110,9 @@ def join(ctx: click.Context, link: str, yes: bool):
     sync_client.set_sync_config(server_url=base, token=res["token"])
 
     click.echo(f"\n✅ Connected to {base} as {res['principal']['name']}.")
-    if info.get("password_login") and not yes:
+    if res.get("sso"):
+        _explain_sso(res)
+    elif info.get("password_login") and not yes:
         _offer_password(base, res)
     if res["join_requests"]:
         names = [r["vault_id"] for r in res["join_requests"]]

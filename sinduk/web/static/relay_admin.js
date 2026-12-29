@@ -161,7 +161,7 @@ function principalNameCell(x) {
   td.append(UI.el("div", { textContent: x.name || "" }));
   const bits = [];
   if (x.email) bits.push(x.email);
-  if (x.idp_issuer) {
+  if (x.idp_issuer && x.idp_verified_email) {
     bits.push(String(x.idp_issuer).includes("accounts.google.com") ? "Google verified" : "SSO verified");
   }
   if (x.sinduk_user_id) {

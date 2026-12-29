@@ -209,8 +209,15 @@ class OrgInvitesMixin:
                 "vaults": [v["vault_id"] for v in json.loads(row["vaults"])],
             }
 
-    def redeem_org_invite(self, invite_id: str, secret: str, sinduk_id: str, ident: PublicIdentity) -> dict[str, Any]:
-        """Link the person's identity, open a join request per vault and issue a token, all or nothing."""
+    def redeem_org_invite(
+        self, invite_id: str, secret: str, sinduk_id: str, ident: PublicIdentity, sso_ttl_seconds: int | None = None
+    ) -> dict[str, Any]:
+        """
+        Link the person's identity, open a join request per vault and issue a token, all or nothing.
+
+        ``sso_ttl_seconds`` is set when the relay has SSO. Someone who can sign in with it gets a token no longer
+        than an SSO session, so that disabling them at the identity provider also ends their relay access.
+        """
         now = int(time.time())
         opened = []
         with self._conn() as conn:  # type: ignore[attr-defined]
@@ -256,18 +263,20 @@ class OrgInvitesMixin:
                     ),
                 )
                 opened.append({"id": request_id, "vault_id": vault_id})
+            uses_sso = bool(sso_ttl_seconds and (person["email"] or person["idp_subject"]))
             token, expires_at, _ = self._insert_token(  # type: ignore[attr-defined]
                 conn,
                 principal_id=person["id"],
                 label=f"invite:{person['name']}",
                 role=person["org_role"],
-                ttl_seconds=INVITE_TOKEN_TTL_SECONDS,
+                ttl_seconds=sso_ttl_seconds if uses_sso else INVITE_TOKEN_TTL_SECONDS,
                 auth_method="invite",
             )
             conn.commit()
         return {
             "token": token,
             "expires_at": expires_at,
+            "sso": uses_sso,
             "principal": {"id": person["id"], "name": person["name"], "org_role": person["org_role"]},
             "vaults": sorted(perms),
             "join_requests": opened,

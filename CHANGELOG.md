@@ -10,8 +10,17 @@ Versions follow [Semantic Versioning](https://semver.org).
   new version is submitted to the Chrome Web Store, Firefox Add-ons and Edge Add-ons once each store has credentials. The
   extension's version now comes from the release tag. See `docs/extension-releases.md`.
 
+- Join requests show the email of the requester's relay account, and whether SSO confirmed it, next to the safety code in
+  the Request Inbox and `sinduk team requests` (`#120`).
+
+### Changed
+
+- On a relay with SSO, `sinduk join` connects people invited by email for one SSO session instead of 30 days, and
+  `sinduk login --sso` renews it. Someone disabled at the identity provider no longer keeps access for weeks (`#120`).
+
 ### Fixed
 
+- An email changed by an admin no longer counts as verified until its owner signs in with SSO again.
 - In Edge, the extension popup shows the `install-host --edge` command instead of the one for Chrome.
 
 ## 3.3.0 (unreleased)
