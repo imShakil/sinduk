@@ -26,6 +26,9 @@ Versions follow [Semantic Versioning](https://semver.org).
   - Optional FIDO2/WebAuthn ES256 passkey quick-unlock for local `sinduk web` (`sinduk/webauthn.py`,
     `Backup → Passkey` + lock screen button), removed deprecated `short` (`linklyhq.py`) & `ai` commands, added header
     `vault_id` check in `sinduk/core/bundle.py`, and documented crypto readiness in `docs/CRYPTO_REVIEW.md`.
+- **Invite links (`#238`, `#239`):** one expiring, single-use link connects a new member. The relay creates the account with
+  its role and vault access (`/api/v2/org/invites`), the link opens a page with the steps, and `sinduk join "<link>"` sets up
+  the computer, connects it and requests the vaults. A vault admin still compares the safety code and signs.
 
 ### Fixed
 

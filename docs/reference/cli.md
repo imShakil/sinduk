@@ -53,6 +53,7 @@ Run `sinduk <command> --help` for full option details. Most secret commands acce
 |---|---|
 | `sinduk web [start\|stop\|status\|serve]` | Run or manage the Local Web UI (`127.0.0.1:58371`) |
 | `sinduk browser install-host\|uninstall-host\|status` | Configure Chrome/Firefox Native Messaging host (`sinduk-nm`) |
+| `sinduk join "<invite link>"` | Accept an invite: set up this computer, connect it, and request your vaults |
 | `sinduk login [--sso]` / `logout` | Authenticate to Relay v2 via password or OIDC SSO |
 | `sinduk sync config\|push\|pull\|status` | Sync encrypted Bundle v2 with Relay, Shared Folder, or `--s3` |
 | `sinduk server start\|stop\|status\|token` | Run self-hosted Relay v2 (`sinduk-server`) |

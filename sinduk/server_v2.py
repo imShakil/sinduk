@@ -2361,5 +2361,8 @@ def register_v2_routes(
     _register_acl_v2_routes(app, store, require_auth)
     _register_invite_v2_routes(app, store, require_auth)
     _register_org_v2_routes(app, store, require_auth)
+    from .server_invites import register_org_invite_routes  # uses the helpers above
+
+    register_org_invite_routes(app, store, require_auth, settings)
     _register_sends_v2_routes(app, store, require_auth)
     return store

@@ -17,7 +17,9 @@ from contextlib import contextmanager
 from typing import Any, Protocol, runtime_checkable
 
 from .core.bundle import BUNDLE_V2_MAGIC
+from .core.identity import PublicIdentity
 from .core.transport import validate_vault_id
+from .invite_storage import OrgInvitesMixin
 
 PRINCIPAL_KINDS = ("person", "machine")
 ORG_ROLES = ("owner", "org_admin", "member", "auditor", "machine")
@@ -276,6 +278,42 @@ class MetaStore(Protocol):
         safety_code: str,
     ) -> dict[str, Any]:
         """Consume a one-time invite and record a pending join request."""
+        ...
+
+    def create_org_invite(
+        self,
+        name: str,
+        email: str | None,
+        org_role: str,
+        vaults: list[dict[str, str]],
+        created_by: str,
+        ttl_seconds: int,
+    ) -> dict[str, Any]:
+        """Create a person's account and a one-time link secret for it: {"invite", "secret"}."""
+        ...
+
+    def list_org_invites(self) -> list[dict[str, Any]]:
+        """List person invites with their progress, without secrets."""
+        ...
+
+    def get_org_invite(self, invite_id: str) -> dict[str, Any] | None:
+        """One person invite with its progress."""
+        ...
+
+    def resend_org_invite(self, invite_id: str, ttl_seconds: int) -> dict[str, Any]:
+        """Replace an invite's secret and expiry: {"invite", "secret"}."""
+        ...
+
+    def cancel_org_invite(self, invite_id: str) -> dict[str, Any]:
+        """Cancel an unused invite."""
+        ...
+
+    def describe_org_invite(self, invite_id: str, secret: str) -> dict[str, Any]:
+        """What the holder of a valid invite secret may see."""
+        ...
+
+    def redeem_org_invite(self, invite_id: str, secret: str, sinduk_id: str, ident: PublicIdentity) -> dict[str, Any]:
+        """Use an invite once: link the identity, open join requests and issue a token."""
         ...
 
     def list_join_requests(self, vault_id: str, status: str | None = None) -> list[dict[str, Any]]:
@@ -636,7 +674,7 @@ class SQLiteBlobStore(_SQLiteConnMixin):
             return [dict(r) for r in rows]
 
 
-class SQLiteMetaStore(_SQLiteConnMixin):
+class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
     """Default SQLite-backed MetaStore for Relay v2."""
 
     def init_schema(self) -> None:
@@ -846,6 +884,7 @@ class SQLiteMetaStore(_SQLiteConnMixin):
                 # signed removal + rotation for the subject was seen in the vault's bundle.
                 conn.execute("ALTER TABLE vault_requests ADD COLUMN genesis_hash TEXT NOT NULL DEFAULT ''")
                 conn.execute("ALTER TABLE vault_requests ADD COLUMN removal_verified_at INTEGER")
+            self._init_org_invites_schema(conn)
             conn.commit()
 
     def _normalize_email(self, email: str | None) -> str | None:
