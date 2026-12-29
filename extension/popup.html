@@ -123,6 +123,26 @@
             <span id="genLenLabel">Length: 20</span>
             <input id="genLength" type="range" min="8" max="64" value="20" />
           </label>
+          <div id="genPasswordOpts" class="gen-grid">
+            <label class="check"><input id="genUpper" type="checkbox" checked /> Uppercase (A–Z)</label>
+            <label class="check"><input id="genLower" type="checkbox" checked /> Lowercase (a–z)</label>
+            <label class="check"><input id="genDigits" type="checkbox" checked /> Numbers (0–9)</label>
+            <label class="check"><input id="genSpecial" type="checkbox" checked /> Special (!@#$)</label>
+            <label class="check gen-span-2"><input id="genNoAmbiguous" type="checkbox" /> Avoid ambiguous (0/O, 1/l/I)</label>
+          </div>
+          <div id="genPassphraseOpts" class="gen-grid hidden">
+            <label class="check"><input id="genPhraseCap" type="checkbox" checked /> Capitalize words</label>
+            <label class="check"><input id="genPhraseNum" type="checkbox" checked /> Include number</label>
+            <label class="field gen-span-2">
+              <span>Word separator</span>
+              <select id="genPhraseSep">
+                <option value="-">Hyphen (-)</option>
+                <option value="_">Underscore (_)</option>
+                <option value=".">Period (.)</option>
+                <option value=" ">Space ( )</option>
+              </select>
+            </label>
+          </div>
         </div>
         <div class="row-actions">
           <button id="regenBtn" type="button" class="btn btn-ghost btn-sm">Regenerate</button>

@@ -90,19 +90,43 @@ def copy_to_clipboard(secret, clear_after: int | None = None):
         click.echo(f"❌ Failed to copy to clipboard: {e}")
 
 
-def generate_secure_password(length: int = 20) -> str:
-    """Generate a cryptographically secure random password with mixed characters."""
+_GEN_SPECIAL_CHARS = "!@#$%^&*()-_=+[]{}<>?"
+_GEN_AMBIGUOUS_CHARS = frozenset("O0oIl1|")
+
+
+def generate_secure_password(
+    length: int = 20,
+    *,
+    uppercase: bool = True,
+    lowercase: bool = True,
+    digits: bool = True,
+    special: bool = True,
+    avoid_ambiguous: bool = False,
+) -> str:
+    """Generate a cryptographically secure random password matching enabled character sets."""
     if length < 8:
         length = 8
-    alphabet = string.ascii_letters + string.digits + "!@#$%^&*()-_=+[]{}<>?"
-    while True:
-        pwd = "".join(secrets.choice(alphabet) for _ in range(length))
-        has_lower = any(c.islower() for c in pwd)
-        has_upper = any(c.isupper() for c in pwd)
-        has_digit = any(c.isdigit() for c in pwd)
-        has_sym = any(c in "!@#$%^&*()-_=+[]{}<>?" for c in pwd)
-        if has_lower and has_upper and has_digit and has_sym:
-            return pwd
+    groups = [
+        charset
+        for enabled, charset in (
+            (lowercase, string.ascii_lowercase),
+            (uppercase, string.ascii_uppercase),
+            (digits, string.digits),
+            (special, _GEN_SPECIAL_CHARS),
+        )
+        if enabled
+    ]
+    if not groups:
+        raise ValueError("Select at least one character type (uppercase, lowercase, digits, or special).")
+    if avoid_ambiguous:
+        groups = ["".join(ch for ch in g if ch not in _GEN_AMBIGUOUS_CHARS) for g in groups]
+    alphabet = "".join(groups)
+    chars = [secrets.choice(g) for g in groups]
+    chars.extend(secrets.choice(alphabet) for _ in range(length - len(chars)))
+    for i in range(len(chars) - 1, 0, -1):
+        j = secrets.randbelow(i + 1)
+        chars[i], chars[j] = chars[j], chars[i]
+    return "".join(chars)
 
 
 def _parse_legacy_password(raw_str: str) -> dict:

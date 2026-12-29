@@ -313,11 +313,67 @@ async function refreshUnlockedData() {
   await refreshVaultList();
 }
 
-async function regenerateValue() {
+function readGeneratorOptions() {
   const passphrase = document.getElementById("genPassphrase").checked;
   const val = Number(document.getElementById("genLength").value);
-  document.getElementById("genLenLabel").textContent = passphrase ? `Words: ${val}` : `Length: ${val}`;
-  const res = await sendHost("generate_password", passphrase ? { passphrase: true, words: val } : { length: val });
+  return {
+    passphrase,
+    length: passphrase ? (currentSettings.generator?.length || 20) : val,
+    words: passphrase ? val : (currentSettings.generator?.words || 4),
+    uppercase: document.getElementById("genUpper").checked,
+    lowercase: document.getElementById("genLower").checked,
+    digits: document.getElementById("genDigits").checked,
+    special: document.getElementById("genSpecial").checked,
+    avoidAmbiguous: document.getElementById("genNoAmbiguous").checked,
+    capitalize: document.getElementById("genPhraseCap").checked,
+    includeNumber: document.getElementById("genPhraseNum").checked,
+    separator: document.getElementById("genPhraseSep").value,
+  };
+}
+
+function syncGeneratorControlsUI() {
+  const gen = currentSettings.generator || DEFAULT_SETTINGS.generator;
+  const isPhrase = Boolean(gen.passphrase);
+  document.getElementById("genPassphrase").checked = isPhrase;
+  document.getElementById("genUpper").checked = gen.uppercase !== false;
+  document.getElementById("genLower").checked = gen.lowercase !== false;
+  document.getElementById("genDigits").checked = gen.digits !== false;
+  document.getElementById("genSpecial").checked = gen.special !== false;
+  document.getElementById("genNoAmbiguous").checked = Boolean(gen.avoidAmbiguous);
+  document.getElementById("genPhraseCap").checked = gen.capitalize !== false;
+  document.getElementById("genPhraseNum").checked = gen.includeNumber !== false;
+  document.getElementById("genPhraseSep").value = gen.separator ?? "-";
+
+  const slider = document.getElementById("genLength");
+  slider.min = isPhrase ? "3" : "8";
+  slider.max = isPhrase ? "12" : "64";
+  slider.value = String(isPhrase ? (gen.words || 4) : (gen.length || 20));
+  document.getElementById("genPasswordOpts").classList.toggle("hidden", isPhrase);
+  document.getElementById("genPassphraseOpts").classList.toggle("hidden", !isPhrase);
+}
+
+async function regenerateValue() {
+  const opts = readGeneratorOptions();
+  document.getElementById("genLenLabel").textContent = opts.passphrase
+    ? `Words: ${opts.words}`
+    : `Length: ${opts.length}`;
+  const payload = opts.passphrase
+    ? {
+        passphrase: true,
+        words: opts.words,
+        capitalize: opts.capitalize,
+        include_number: opts.includeNumber,
+        separator: opts.separator,
+      }
+    : {
+        length: opts.length,
+        uppercase: opts.uppercase,
+        lowercase: opts.lowercase,
+        digits: opts.digits,
+        special: opts.special,
+        avoid_ambiguous: opts.avoidAmbiguous,
+      };
+  const res = await sendHost("generate_password", payload);
   document.getElementById("genValue").textContent = res.value;
 }
 
@@ -328,6 +384,7 @@ function populateSettingsUI() {
   document.getElementById("sAutoSaveMode").value = currentSettings.autoSaveMode || "prompt";
   document.getElementById("sWebUiUrl").value = currentSettings.webUiUrl || "http://127.0.0.1:58371";
   document.getElementById("sIgnoredDomains").value = (currentSettings.ignoredDomains || []).join(", ");
+  syncGeneratorControlsUI();
 }
 
 async function initPopup() {
@@ -430,15 +487,39 @@ for (const id of ["vaultSearch", "vaultFilter", "typeFilter"]) {
   document.getElementById(id).addEventListener("input", () => { void refreshVaultList(); });
 }
 
-document.getElementById("genPassphrase").addEventListener("change", () => {
-  const slider = document.getElementById("genLength");
+async function handleGeneratorOptionChange() {
+  const opts = readGeneratorOptions();
+  currentSettings = await saveSettings({ generator: opts });
+  await regenerateValue();
+}
+
+document.getElementById("genPassphrase").addEventListener("change", async () => {
   const isPhrase = document.getElementById("genPassphrase").checked;
-  slider.min = isPhrase ? "3" : "8";
-  slider.max = isPhrase ? "12" : "64";
-  slider.value = isPhrase ? "4" : "20";
-  void regenerateValue();
+  currentSettings = await saveSettings({ generator: { passphrase: isPhrase } });
+  syncGeneratorControlsUI();
+  await regenerateValue();
 });
+
+for (const poolId of ["genUpper", "genLower", "genDigits", "genSpecial"]) {
+  document.getElementById(poolId).addEventListener("change", (e) => {
+    const anyChecked = ["genUpper", "genLower", "genDigits", "genSpecial"].some(
+      (id) => document.getElementById(id).checked
+    );
+    if (!anyChecked) {
+      e.target.checked = true;
+      showMsg("Keep at least one character type enabled.", true);
+      return;
+    }
+    void handleGeneratorOptionChange();
+  });
+}
+
+for (const optId of ["genNoAmbiguous", "genPhraseCap", "genPhraseNum", "genPhraseSep"]) {
+  document.getElementById(optId).addEventListener("change", () => { void handleGeneratorOptionChange(); });
+}
+
 document.getElementById("genLength").addEventListener("input", () => { void regenerateValue(); });
+document.getElementById("genLength").addEventListener("change", () => { void handleGeneratorOptionChange(); });
 document.getElementById("regenBtn").addEventListener("click", () => { void regenerateValue(); });
 document.getElementById("copyGenBtn").addEventListener("click", () => {
   void copyText(document.getElementById("genValue").textContent, "Generated secret");
@@ -449,21 +530,57 @@ document.getElementById("useGenBtn").addEventListener("click", () => {
   openItemForm(null, val);
 });
 
-document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
-  const mins = Math.max(1, Number(document.getElementById("sAutoLock").value || 15));
+function readGeneralSettingsFromUI() {
+  const rawMins = Number(document.getElementById("sAutoLock").value);
+  const mins = Number.isFinite(rawMins) && rawMins >= 1 ? Math.min(480, Math.round(rawMins)) : 15;
   const ignored = document.getElementById("sIgnoredDomains").value
     .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-  currentSettings = await saveSettings({
+  const selectedVault = document.getElementById("sDefaultVault").value;
+  return {
     autoLockMinutes: mins,
     autoCopyTotp: document.getElementById("sAutoTotp").checked,
     tokenDetectionEnabled: document.getElementById("sTokenDetect").checked,
-    autoSaveMode: document.getElementById("sAutoSaveMode").value,
-    defaultVault: document.getElementById("sDefaultVault").value || "personal",
+    autoSaveMode: document.getElementById("sAutoSaveMode").value || "prompt",
+    defaultVault: selectedVault || currentSettings.defaultVault || "personal",
     webUiUrl: document.getElementById("sWebUiUrl").value.trim() || "http://127.0.0.1:58371",
     ignoredDomains: ignored,
+  };
+}
+
+async function persistGeneralSettings({ notify = false, syncIdle = false } = {}) {
+  try {
+    const patch = readGeneralSettingsFromUI();
+    currentSettings = await saveSettings(patch);
+    if (syncIdle) {
+      await sendHost("set_idle_timeout", { seconds: patch.autoLockMinutes * 60 }).catch(() => {});
+    }
+    if (notify) {
+      const btn = document.getElementById("saveSettingsBtn");
+      btn.textContent = "Saved ✓";
+      setTimeout(() => { btn.textContent = "Save settings"; }, 1800);
+      showMsg("Settings saved.");
+    }
+  } catch (e) {
+    showMsg(e.message || "Failed to save settings.", true);
+  }
+}
+
+for (const settingId of [
+  "sAutoLock",
+  "sAutoTotp",
+  "sTokenDetect",
+  "sAutoSaveMode",
+  "sDefaultVault",
+  "sWebUiUrl",
+  "sIgnoredDomains",
+]) {
+  document.getElementById(settingId).addEventListener("change", () => {
+    void persistGeneralSettings({ syncIdle: settingId === "sAutoLock" });
   });
-  await sendHost("set_idle_timeout", { seconds: mins * 60 }).catch(() => {});
-  showMsg("Settings saved.");
+}
+
+document.getElementById("saveSettingsBtn").addEventListener("click", () => {
+  void persistGeneralSettings({ notify: true, syncIdle: true });
 });
 
 queueMicrotask(() => { void initPopup(); });

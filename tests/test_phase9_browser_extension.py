@@ -407,6 +407,43 @@ def test_start_web_ui_action(tmp_path, monkeypatch):
         assert slow_res["running"] is False
 
 
+def test_browser_host_generator_options():
+    host = BrowserHost()
+
+    # Alphanumeric mixed case (no special characters, avoid ambiguous)
+    alnum = host.handle_request(
+        {
+            "action": "generate_password",
+            "length": 24,
+            "uppercase": True,
+            "lowercase": True,
+            "digits": True,
+            "special": False,
+            "avoid_ambiguous": True,
+        }
+    )
+    assert alnum["ok"] is True and alnum["kind"] == "password"
+    assert len(alnum["value"]) == 24
+    assert alnum["value"].isalnum()
+    assert not any(c in "O0oIl1|" for c in alnum["value"])
+
+    # Passphrase with custom separator & no capitalization/digits
+    phrase = host.handle_request(
+        {
+            "action": "generate_password",
+            "passphrase": True,
+            "words": 5,
+            "separator": "_",
+            "capitalize": False,
+            "include_number": False,
+        }
+    )
+    assert phrase["ok"] is True and phrase["kind"] == "passphrase"
+    parts = phrase["value"].split("_")
+    assert len(parts) == 5
+    assert all(p.islower() and p.isalpha() for p in parts)
+
+
 def test_phase9_modules_import_without_flask():
     code = (
         "import sys; sys.modules['flask'] = None; "
