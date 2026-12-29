@@ -1,6 +1,49 @@
 /* Service worker for Sinduk MV3 extension: badge matching, autofill shortcut, context menu, and save/auto-save orchestration. */
 
-importScripts("shared.js");
+// Firefox runs this as an event page, where the manifest loads shared.js first and importScripts is undefined.
+if (typeof importScripts === "function") importScripts("shared.js");
+
+// The unlocked key lives only in the sinduk-nm process, so every request must share one long-lived host.
+// (sendNativeMessage would start a fresh, locked process each time.) The open port also keeps this context alive.
+let hostPort = null;
+let nextRequestId = 1;
+const pendingRequests = new Map();
+
+function connectHost() {
+  const port = chrome.runtime.connectNative(SINDUK_HOST);
+  port.onMessage.addListener((resp) => {
+    const pending = pendingRequests.get(resp?.request_id);
+    if (!pending) return;
+    pendingRequests.delete(resp.request_id);
+    if (resp.ok) pending.resolve(resp);
+    else pending.reject(new Error(resp.error || "Host request failed"));
+  });
+  port.onDisconnect.addListener(() => {
+    // Chrome reports the reason in lastError, Firefox in port.error.
+    const reason = chrome.runtime.lastError?.message || port.error?.message || "Native host unavailable";
+    if (hostPort === port) hostPort = null;
+    for (const [id, pending] of pendingRequests) {
+      if (pending.port !== port) continue;
+      pendingRequests.delete(id);
+      pending.reject(new Error(reason));
+    }
+  });
+  return port;
+}
+
+function sendHost(action, payload = {}) {
+  return new Promise((resolve, reject) => {
+    const requestId = nextRequestId++;
+    try {
+      hostPort ??= connectHost();
+      pendingRequests.set(requestId, { resolve, reject, port: hostPort });
+      hostPort.postMessage({ ...payload, action, request_id: requestId });
+    } catch (e) {
+      pendingRequests.delete(requestId);
+      reject(e);
+    }
+  });
+}
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
@@ -242,6 +285,14 @@ async function handleUndoSave(msg) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabId = sender?.tab?.id;
+  if (msg?.type === "SINDUK_HOST_REQUEST") {
+    // Only the popup may issue raw host requests; content scripts run inside untrusted pages.
+    if (sender?.id !== chrome.runtime.id || sender.url?.split(/[?#]/)[0] !== chrome.runtime.getURL("popup.html")) {
+      return false;
+    }
+    sendHost(msg.action, msg.payload).then(sendResponse).catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
   if (msg?.type === "SINDUK_FORM_SUBMIT" && tabId) {
     void handleFormSubmit(msg, tabId);
     return false;

@@ -5,6 +5,18 @@ let cachedVaults = [];
 let editingItem = null;
 let currentSettings = { ...DEFAULT_SETTINGS };
 
+async function sendHost(action, payload = {}) {
+  // Routed through the background script, which owns the single host connection.
+  const resp = await chrome.runtime.sendMessage({ type: "SINDUK_HOST_REQUEST", action, payload });
+  if (!resp?.ok) throw new Error(resp?.error || "Native host unavailable");
+  return resp;
+}
+
+function installHostCommand() {
+  if (chrome.runtime.getURL("").startsWith("moz-extension:")) return "sinduk browser install-host --firefox";
+  return `sinduk browser install-host --chrome --extension-id ${chrome.runtime.id}`;
+}
+
 function showMsg(text, isError = false) {
   const el = document.getElementById("msgBanner");
   el.textContent = text;
@@ -35,7 +47,7 @@ function setLockedUI(masterSet = true, hostError = "") {
   document.getElementById("unlockedView").classList.add("hidden");
   const hint = document.getElementById("hostHint");
   if (hostError) {
-    document.getElementById("installCmd").textContent = `sinduk browser install-host --chrome --extension-id ${chrome.runtime.id}`;
+    document.getElementById("installCmd").textContent = installHostCommand();
     hint.classList.remove("hidden");
   } else if (!masterSet) {
     document.getElementById("installCmd").textContent = "sinduk init";
@@ -357,8 +369,22 @@ document.getElementById("lockBtn").addEventListener("click", async () => {
   setLockedUI(true);
 });
 
-document.getElementById("openWebBtn").addEventListener("click", () => {
-  void chrome.tabs.create({ url: currentSettings.webUiUrl || "http://127.0.0.1:58371" });
+document.getElementById("openWebBtn").addEventListener("click", async () => {
+  const btn = document.getElementById("openWebBtn");
+  const targetUrl = currentSettings.webUiUrl || "http://127.0.0.1:58371";
+  btn.disabled = true;
+  try {
+    const res = await sendHost("start_web_ui", { url: targetUrl });
+    await chrome.tabs.create({ url: res.url || targetUrl });
+  } catch (e) {
+    if (/unavailable|not found/i.test(e.message)) {
+      await chrome.tabs.create({ url: targetUrl });
+    } else {
+      showMsg(e.message, true);
+    }
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 document.getElementById("copyInstallCmdBtn").addEventListener("click", () => {

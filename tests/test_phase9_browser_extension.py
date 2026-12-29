@@ -268,6 +268,13 @@ def test_browser_cli_install_uninstall_and_extension_manifest(tmp_path):
         assert "127.0.0.1:58371" in txt
         assert "127.0.0.1:5000" not in txt
 
+    # Unlock state lives in the host process: background owns one connection and the popup routes through it.
+    scripts = {n: (ext_dir / n).read_text(encoding="utf-8") for n in ("shared.js", "background.js", "popup.js")}
+    assert "chrome.runtime.connectNative(" in scripts["background.js"]
+    assert all("chrome.runtime.sendNativeMessage(" not in txt for txt in scripts.values())
+    assert "connectNative(" not in scripts["popup.js"]
+    assert "sinduk browser install-host --firefox" in scripts["popup.js"]
+
     # Verify extension packager builds clean Chrome (no Gecko keys) & Firefox zips
     import importlib.util
     import zipfile
@@ -289,12 +296,115 @@ def test_browser_cli_install_uninstall_and_extension_manifest(tmp_path):
         c_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert "browser_specific_settings" not in c_manifest
         assert "key" not in c_manifest
+        assert c_manifest["background"] == {"service_worker": "background.js"}
         assert "icons/icon128.png" in zf.namelist()
         assert "logo.svg" not in zf.namelist()
 
     with zipfile.ZipFile(firefox_zip) as zf:
         f_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        assert "browser_specific_settings" in f_manifest
+        gecko = f_manifest["browser_specific_settings"]["gecko"]
+        assert gecko["data_collection_permissions"] == {"required": ["none"]}
+        # Firefox does not support background.service_worker; shared.js must load first.
+        assert f_manifest["background"] == {"scripts": ["shared.js", "background.js"]}
+
+
+def test_start_web_ui_action(tmp_path, monkeypatch):
+    import socket
+
+    from sinduk.browser_host import _is_tcp_port_open
+    from sinduk.commands import web as web_cmd
+
+    # 0. Real TCP loopback probe (bound socket -> True, closed ephemeral port -> False)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        open_port = srv.getsockname()[1]
+        assert _is_tcp_port_open("127.0.0.1", open_port) is True
+    assert _is_tcp_port_open("127.0.0.1", open_port) is False
+
+    host = BrowserHost()
+
+    # 1. External / non-loopback URL never spawns a local process
+    ext_res = host.handle_request({"action": "start_web_ui", "url": "https://vault.example.com"})
+    assert ext_res["ok"] is True
+    assert ext_res["started"] is False
+    assert ext_res["reason"] == "external_url"
+
+    # 2. Already running loopback port returns immediately
+    with patch("sinduk.browser_host._is_tcp_port_open", return_value=True):
+        already = host.handle_request({"action": "start_web_ui", "url": "http://127.0.0.1:58371"})
+        assert already["ok"] is True
+        assert already["started"] is False
+        assert already["running"] is True
+
+    # 3. Missing [web] extra surfaces clear install error
+    monkeypatch.setattr(web_cmd, "create_app", None)
+    with patch("sinduk.browser_host._is_tcp_port_open", return_value=False):
+        no_web = host.handle_request({"action": "start_web_ui"})
+        assert no_web["ok"] is False
+        assert "sinduk[web]" in no_web["error"]
+
+    # 4. When not running and [web] installed, spawns daemon & waits until port opens
+    monkeypatch.setattr(web_cmd, "create_app", lambda: None)
+    monkeypatch.setattr(web_cmd, "WEB_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(web_cmd, "WEB_PID_PATH", str(tmp_path / "webui.pid"))
+    monkeypatch.setattr(web_cmd, "WEB_STATE_PATH", str(tmp_path / "webui_state.json"))
+    monkeypatch.setattr(web_cmd, "WEB_LOG_PATH", str(tmp_path / "webui.log"))
+
+    class _FakeProc:
+        pid = 4242
+
+        @staticmethod
+        def poll():
+            return None
+
+    calls = [0]
+
+    def _port_sequence(_h, _p, timeout=0.25):
+        calls[0] += 1
+        return calls[0] >= 2
+
+    with (
+        patch("sinduk.browser_host._is_tcp_port_open", side_effect=_port_sequence),
+        patch("sinduk.browser_host.subprocess.Popen", return_value=_FakeProc()) as mock_popen,
+    ):
+        started = host.handle_request({"action": "start_web_ui"})
+        assert started["ok"] is True
+        assert started["started"] is True
+        assert started["running"] is True
+        assert started["pid"] == 4242
+        assert started["url"] == f"http://127.0.0.1:{web_cmd.WEB_DEFAULT_PORT}"
+        mock_popen.assert_called_once()
+
+    # 5. Exited-early child raises clear RuntimeError & clears state files
+    class _DeadProc:
+        pid = 4343
+
+        @staticmethod
+        def poll():
+            return 1
+
+    with (
+        patch("sinduk.browser_host._is_tcp_port_open", return_value=False),
+        patch("sinduk.browser_host.subprocess.Popen", return_value=_DeadProc()),
+        patch("sinduk.browser_host.time.sleep"),
+    ):
+        dead_res = host.handle_request({"action": "start_web_ui"})
+        assert dead_res["ok"] is False
+        assert "exited early" in dead_res["error"]
+
+    # 6. Slow-starting child that doesn't open port within 3s returns started=True, running=False
+    ticks = iter([100.0, 101.0, 104.0])
+    slow_host = BrowserHost(clock=lambda: next(ticks))
+    with (
+        patch("sinduk.browser_host._is_tcp_port_open", return_value=False),
+        patch("sinduk.browser_host.subprocess.Popen", return_value=_FakeProc()),
+        patch("sinduk.browser_host.time.sleep"),
+    ):
+        slow_res = slow_host.handle_request({"action": "start_web_ui"})
+        assert slow_res["ok"] is True
+        assert slow_res["started"] is True
+        assert slow_res["running"] is False
 
 
 def test_phase9_modules_import_without_flask():

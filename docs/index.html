@@ -788,35 +788,39 @@
   <div class="nav-logo"><img src="logo.svg" alt="Sinduk" width="24" height="24" style="border-radius:6px"> <span>~/</span>sinduk</div>
   <ul class="nav-links">
     <li><a href="#features">Features</a></li>
+    <li><a href="#extension">Extension</a></li>
     <li><a href="#commands">Commands</a></li>
     <li><a href="#webui">Web UI</a></li>
     <li><a href="#install">Install</a></li>
     <li><a href="#setup">Setup &amp; Hosting</a></li>
     <li><img alt="hits" src="https://hitscounter.dev/api/hit?url=https%3A%2F%2Fmhosen.com%2Fsinduk&label=&icon=cloud-check-fill&color=%23000&message=&style=social&tz=UTC"></li>
   </ul>
-  <a href="https://github.com/imShakil/sinduk" target="_blank" class="nav-cta">GitHub ↗</a>
+  <a href="https://github.com/imShakil/sinduk" target="_blank" rel="noopener" class="nav-cta">GitHub ↗</a>
 </nav>
 
 <!-- HERO -->
 <section class="hero">
-  <div class="hero-badge">v3 beta — Formerly pacli</div>
+  <a id="releaseBadge" class="hero-badge" href="https://github.com/imShakil/sinduk/releases" target="_blank" rel="noopener" style="text-decoration:none;color:inherit;"><span data-latest-release>v3.2.0</span> — Local-First Zero-Knowledge Secrets</a>
   <h1 class="hero-title">
     <span class="line1">Secrets. Local.</span>
     <span class="line2">Encrypted.</span>
   </h1>
   <p class="hero-sub">
-    sinduk (formerly pacli) is a secure, local-first CLI secrets manager.
-    Store passwords, API keys &amp; SSH credentials with
-    AES encryption — zero cloud, zero trust required.
+    sinduk (formerly pacli) is a local-first secrets manager for solo developers and teams.
+    Passwords, API tokens, TOTP &amp; SSH protected with Argon2id + ChaCha20-Poly1305 AEAD —
+    now with a zero-knowledge Chrome &amp; Firefox extension.
   </p>
   <div class="hero-actions">
     <a href="#install" class="btn-primary">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/><path d="M9 18H5a2 2 0 01-2-2V8a2 2 0 012-2h4"/></svg>
-      pip install sinduk
+      pipx install "sinduk[web]"
     </a>
-    <a href="https://github.com/imShakil/sinduk" target="_blank" class="btn-ghost">
+    <a href="#extension" class="btn-ghost">
+      Browser Extension
+    </a>
+    <a href="https://github.com/imShakil/sinduk" target="_blank" rel="noopener" class="btn-ghost">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12c0 4.42 2.87 8.17 6.84 9.5.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.52 2.34 1.08 2.91.83.09-.65.35-1.08.63-1.33-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02A9.56 9.56 0 0112 6.8c.85.004 1.7.115 2.5.337 1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10.01 10.01 0 0022 12c0-5.52-4.48-10-10-10z"/></svg>
-      View on GitHub
+      View on GitHub <span data-latest-release style="color:var(--accent);margin-left:4px;">v3.2.0</span>
     </a>
   </div>
 
@@ -852,20 +856,20 @@
   <div class="container">
     <div class="stats-row">
       <div class="stat">
-        <span class="stat-num">0</span>
-        <div class="stat-label">Cloud dependencies</div>
+        <span class="stat-num" data-latest-release>v3.2.0</span>
+        <div class="stat-label">Latest Release</div>
       </div>
       <div class="stat">
-        <span class="stat-num">18+</span>
+        <span class="stat-num">25+</span>
         <div class="stat-label">CLI Commands</div>
       </div>
       <div class="stat">
-        <span class="stat-num">MIT</span>
-        <div class="stat-label">License</div>
+        <span class="stat-num">4</span>
+        <div class="stat-label">Secret Types</div>
       </div>
       <div class="stat">
-        <span class="stat-num">3+</span>
-        <div class="stat-label">Secret Types</div>
+        <span class="stat-num">MIT</span>
+        <div class="stat-label">Open Source</div>
       </div>
     </div>
   </div>
@@ -880,43 +884,98 @@
     <div class="features-grid">
       <div class="feature-card">
         <span class="feature-icon">🔒</span>
-        <div class="feature-name">AES Encryption</div>
-        <p class="feature-desc">All secrets are encrypted at rest with AES and protected by a master password. Your data never leaves your device unencrypted.</p>
+        <div class="feature-name">Argon2id &amp; AEAD Vaults</div>
+        <p class="feature-desc">Personal stores use Argon2id + Fernet; team vaults use ChaCha20-Poly1305 AEAD, per-member key wrapping, and Ed25519 signed bundles.</p>
+      </div>
+      <div class="feature-card">
+        <span class="feature-icon">🧩</span>
+        <div class="feature-name">Browser Extension (MV3)</div>
+        <p class="feature-desc">Autofill Chrome &amp; Firefox forms with <code>Ctrl/Cmd+Shift+L</code>, auto-copy TOTP, prompt to save credentials, and auto-launch the local Web UI via <code>sinduk-nm</code>.</p>
+      </div>
+      <div class="feature-card">
+        <span class="feature-icon">🛡️</span>
+        <div class="feature-name">TOTP, Generator &amp; Doctor</div>
+        <p class="feature-desc">Generate Diceware passphrases or strong passwords (<code>sinduk generate</code>), compute live 2FA codes (<code>--totp</code>), and run local Vault Health audits (<code>sinduk doctor</code>).</p>
+      </div>
+      <div class="feature-card">
+        <span class="feature-icon">🔥</span>
+        <div class="feature-name">Ephemeral Send &amp; Leak Scan</div>
+        <p class="feature-desc">Share one-time AES-256-GCM secrets with keys locked in URL <code>#fragment</code> via <code>sinduk send</code>, and catch leaks before commit using <code>sinduk scan</code>.</p>
+      </div>
+      <div class="feature-card">
+        <span class="feature-icon">⚡</span>
+        <div class="feature-name">EnvOps, Watcher, K8s &amp; SDK</div>
+        <p class="feature-desc">Resolve <code>${VAR}</code> &amp; <code>--base-vault</code> inheritance, restart processes with <code>sinduk run --watch</code>, pipe <code>sinduk k8s sync</code>, export <code>tfvars</code>, or call <code>sinduk.sdk</code>.</p>
       </div>
       <div class="feature-card">
         <span class="feature-icon">👥</span>
-        <div class="feature-name">Team Vaults &amp; RBAC</div>
-        <p class="feature-desc">Share isolated vaults with teammates using granular roles (viewer, editor, admin) and per-user wrapped cryptographic keys.</p>
-      </div>
-      <div class="feature-card">
-        <span class="feature-icon">🔄</span>
-        <div class="feature-name">Zero-Knowledge Sync</div>
-        <p class="feature-desc">Push and pull encrypted vaults using a shared folder (Dropbox, Git, NAS) or a self-hosted zero-knowledge relay server.</p>
+        <div class="feature-name">Team Relay, SSO &amp; RBAC</div>
+        <p class="feature-desc">Viewer/editor/admin roles with signed membership logs, invite-only Gmail/OIDC <code>--sso</code> login, scoped token TTLs, CIDR allowlists &amp; audit exports.</p>
       </div>
       <div class="feature-card">
         <span class="feature-icon">🖥️</span>
-        <div class="feature-name">Web UI Included</div>
-        <p class="feature-desc">Launch a local web interface with <code>sinduk web</code> featuring vault switcher, member management, and audit log inspection.</p>
+        <div class="feature-name">Web UI + Passkey Unlock</div>
+        <p class="feature-desc">Local dashboard on <code>127.0.0.1:58371</code> featuring WebAuthn Passkeys, live TOTP timers, folders, tags, soft-trash recovery, and in-browser SSH.</p>
       </div>
       <div class="feature-card">
-        <span class="feature-icon">📋</span>
-        <div class="feature-name">Clipboard &amp; Pipelines</div>
-        <p class="feature-desc">Retrieve any secret directly to your clipboard with <code>--clip</code>. Pipe any command output with <code>sinduk cc</code>.</p>
+        <span class="feature-icon">🛟</span>
+        <div class="feature-name">3-Layer Offline Recovery</div>
+        <p class="feature-desc">Recover personal vaults (<code>sinduk recover</code>), team admins (<code>sinduk recovery</code>), or relay owners without any server-side key escrow.</p>
       </div>
-      <div class="feature-card">
-        <span class="feature-icon">🔑</span>
-        <div class="feature-name">SSH Management</div>
-        <p class="feature-desc">Store SSH connections with host, user, and key file. Connect instantly with <code>sinduk ssh &lt;label&gt;</code> or in-browser terminal.</p>
+    </div>
+  </div>
+</section>
+
+<!-- BROWSER EXTENSION -->
+<section id="extension" class="webui-section">
+  <div class="container">
+    <div class="webui-layout">
+      <div>
+        <div class="section-label">Browser Extension</div>
+        <h2 class="section-title">Autofill in Chrome.<br>Zero browser keys.</h2>
+        <p style="font-family: var(--mono); font-size: 0.82rem; color: var(--muted); line-height: 1.9; margin-top: 1rem;">
+          The Sinduk MV3 extension bridges Chrome, Edge, Brave, and Firefox to your local vault over Native Messaging
+          (<code style="color: var(--accent);">sinduk-nm</code>). Keys stay strictly in host memory—never in browser storage.
+        </p>
+        <ul class="webui-features">
+          <li>Exact &amp; eTLD+1 matching with HTTPS downgrade protection</li>
+          <li>1-click fill or <code style="color:var(--accent2)">Ctrl/Cmd+Shift+L</code> with TOTP auto-copy</li>
+          <li>Manual Add/Edit/Trash for Passwords, Tokens, SSH &amp; Notes</li>
+          <li>Save/update prompt on submit + opt-in auto-save &amp; Undo</li>
+          <li>Click <strong>Web UI</strong> in the popup to auto-start <code style="color:var(--accent2)">sinduk web</code></li>
+          <li><a href="privacy.html" style="color:var(--accent);">Privacy Policy</a> · Register with <code style="color:var(--accent2)">sinduk browser install-host</code></li>
+        </ul>
       </div>
-      <div class="feature-card">
-        <span class="feature-icon">📦</span>
-        <div class="feature-name">Encrypted Backups</div>
-        <p class="feature-desc">Export and import full encrypted vault backups with master password verification for disaster recovery.</p>
-      </div>
-      <div class="feature-card">
-        <span class="feature-icon">🔗</span>
-        <div class="feature-name">URL Shortener</div>
-        <p class="feature-desc">Shorten URLs via LinklyHQ directly from the CLI. Copy shortened links to clipboard with one flag.</p>
+      <div>
+        <div class="browser-mock">
+          <div class="browser-bar">
+            <div class="dots">
+              <div class="dot dot-r"></div>
+              <div class="dot dot-y"></div>
+              <div class="dot dot-g"></div>
+            </div>
+            <div class="browser-url">chrome-extension://sinduk · com.sinduk.host</div>
+          </div>
+          <div class="browser-content">
+            <div class="mock-header">
+              <span class="mock-title">🛡️ Sinduk <span class="mock-badge badge-pass" style="margin-left:6px;">Unlocked</span></span>
+              <button class="mock-add-btn">Web UI</button>
+            </div>
+            <div class="mock-search">github.com — 2 matching logins</div>
+            <div class="mock-row">
+              <span class="mock-row-label">github-work <span style="color:var(--muted)">(eng/prod)</span></span>
+              <span class="mock-badge badge-pass">Fill · TOTP 482915</span>
+            </div>
+            <div class="mock-row">
+              <span class="mock-row-label">stripe-live-api</span>
+              <span class="mock-badge badge-token">TOKEN · AUTO-DETECT</span>
+            </div>
+            <div class="mock-row">
+              <span class="mock-row-label">prod-bastion</span>
+              <span class="mock-badge badge-ssh">SSH · COPY CMD</span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -970,6 +1029,22 @@
             <span class="cmd-name">export</span>
             <span class="cmd-desc">Export vault to JSON or CSV</span>
           </div>
+          <div class="cmd-item" data-code="browser">
+            <span class="cmd-name">browser</span>
+            <span class="cmd-desc">Install Chrome/Firefox Native Messaging host</span>
+          </div>
+          <div class="cmd-item" data-code="send">
+            <span class="cmd-name">send</span>
+            <span class="cmd-desc">Zero-knowledge ephemeral share links</span>
+          </div>
+          <div class="cmd-item" data-code="run">
+            <span class="cmd-name">run / k8s</span>
+            <span class="cmd-desc">Inject secrets, --watch, &amp; Kubernetes sync</span>
+          </div>
+          <div class="cmd-item" data-code="doctor">
+            <span class="cmd-name">doctor / scan</span>
+            <span class="cmd-desc">Audit vault health &amp; scan staged git diffs</span>
+          </div>
           <div class="cmd-item" data-code="web">
             <span class="cmd-name">web</span>
             <span class="cmd-desc">Launch the Web UI</span>
@@ -1002,14 +1077,13 @@
           Manage all your secrets visually without giving up local-first security.
         </p>
         <ul class="webui-features">
-          <li>Master password authentication</li>
-          <li>Sidebar Vault Switcher (Personal &amp; Team Vaults)</li>
-          <li>Team Management Modal (invite &amp; manage roles)</li>
-          <li>Real-time Audit Log Viewer</li>
+          <li>Master password &amp; optional WebAuthn Passkey quick unlock</li>
+          <li>Personal &amp; Team Vault sidebar + Folders, Tags &amp; Trash</li>
+          <li>Live 30s TOTP 2FA timers &amp; Vault Health dashboard</li>
+          <li>One-time Share dialog (<code style="color:var(--accent2)">sinduk send</code>)</li>
+          <li>Team Request Inbox, audit log &amp; offline Recovery flow</li>
           <li>In-browser interactive SSH Terminal</li>
-          <li>Search and filter by secret type</li>
-          <li>Toggle secret visibility &amp; copy to clipboard</li>
-          <li>Run in background with <code style="color:var(--accent2)">sinduk web start</code></li>
+          <li>Auto-starts via Extension popup or <code style="color:var(--accent2)">sinduk web start</code></li>
         </ul>
       </div>
       <div>
@@ -1061,12 +1135,13 @@
     <div class="section-label">Get Started</div>
     <h2 class="section-title">One command away.</h2>
     <p style="font-family: var(--mono); font-size: 0.82rem; color: var(--muted); margin-top: 0.5rem;">
-      Supports Python 3.8+. Tested on Linux, macOS, and Windows.
+      Supports Python 3.10+. Tested on Linux, macOS, and Windows. Latest release: <strong style="color:var(--accent);" data-latest-release>v3.2.0</strong>.
     </p>
 
     <div class="install-tabs">
       <button class="tab-btn active" onclick="switchTab('pipx', this)">pipx (recommended)</button>
       <button class="tab-btn" onclick="switchTab('pip', this)">pip</button>
+      <button class="tab-btn" onclick="switchTab('extension', this)">browser extension</button>
       <button class="tab-btn" onclick="switchTab('source', this)">from source</button>
     </div>
 
@@ -1076,19 +1151,27 @@
       <span class="install-cmd">pip install pipx</span><br>
       <span class="install-cmd">pipx ensurepath</span><br>
       <br>
-      <span class="install-comment"># Install sinduk</span><br>
-      <span class="install-cmd">pipx install sinduk</span><br>
+      <span class="install-comment"># Install sinduk with Web UI &amp; CLI</span><br>
+      <span class="install-cmd">pipx install "sinduk[web]"</span><br>
       <br>
       <span class="install-comment"># Verify</span><br>
-      <span class="install-cmd">sinduk version</span>
+      <span class="install-cmd">sinduk --version</span>
     </div>
 
     <div class="install-block" id="tab-pip">
       <button class="copy-btn" onclick="copyCode('tab-pip')">copy</button>
-      <span class="install-cmd">pip install sinduk</span><br>
+      <span class="install-cmd">pip install "sinduk[web]"</span><br>
       <br>
       <span class="install-comment"># Then initialize</span><br>
       <span class="install-cmd">sinduk init</span>
+    </div>
+
+    <div class="install-block" id="tab-extension">
+      <button class="copy-btn" onclick="copyCode('tab-extension')">copy</button>
+      <span class="install-comment"># 1. Load extension/ in Chrome/Edge or install from Chrome Web Store</span><br>
+      <span class="install-comment"># 2. Register Native Messaging bridge (auto-starts Web UI on click)</span><br>
+      <span class="install-cmd">sinduk browser install-host --chrome --extension-id &lt;EXTENSION_ID&gt;</span><br>
+      <span class="install-cmd">sinduk browser install-host --firefox</span>
     </div>
 
     <div class="install-block" id="tab-source">
@@ -1137,7 +1220,7 @@ sinduk web</pre>
       <div class="feature-card">
         <div class="feature-icon">⚡</div>
         <h3>4. CI/CD with SINDUK_IDENTITY</h3>
-        <p>Create a scoped machine identity and inject secrets in memory via <code>imShakil/sinduk-action@v1</code> — zero <code>.env</code> files on disk.</p>
+        <p>Create a scoped machine identity and inject secrets in memory via <code>imShakil/sinduk@v3.2.0</code> or <code>sinduk.sdk</code> — zero <code>.env</code> files on disk.</p>
         <pre style="margin-top:1rem;font-family:var(--mono);font-size:0.75rem;color:var(--green);overflow-x:auto;">sinduk identity create --machine ci-prod --project app --env prod
 sinduk run --project app --env prod -- pytest</pre>
       </div>
@@ -1179,12 +1262,14 @@ sinduk run --project app --env prod -- pytest</pre>
 
 <!-- FOOTER -->
 <footer>
-  <div class="footer-logo">🔐 sinduk</div>
+  <div class="footer-logo">🔐 sinduk <span data-latest-release style="font-weight:400;color:var(--muted);">v3.2.0</span></div>
   <ul class="footer-links">
-    <li><a href="https://github.com/imShakil/sinduk" target="_blank">GitHub</a></li>
-    <li><a href="https://pypi.org/project/sinduk/" target="_blank">PyPI</a></li>
-    <li><a href="https://github.com/imShakil/sinduk/blob/main/docs/setup-and-hosting.md" target="_blank">Setup Guide</a></li>
-    <li><a href="https://github.com/imShakil/sinduk/blob/main/LICENSE" target="_blank">MIT License</a></li>
+    <li><a href="https://github.com/imShakil/sinduk" target="_blank" rel="noopener">GitHub</a></li>
+    <li><a href="https://github.com/imShakil/sinduk/releases" target="_blank" rel="noopener">Releases</a></li>
+    <li><a href="https://pypi.org/project/sinduk/" target="_blank" rel="noopener">PyPI</a></li>
+    <li><a href="privacy.html">Extension Privacy</a></li>
+    <li><a href="https://github.com/imShakil/sinduk/blob/main/docs/setup-and-hosting.md" target="_blank" rel="noopener">Setup Guide</a></li>
+    <li><a href="https://github.com/imShakil/sinduk/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a></li>
   </ul>
   <span class="footer-copy">Built with ❤️ by imShakil</span>
 </footer>
@@ -1291,6 +1376,27 @@ sinduk run --project app --env prod -- pytest</pre>
 <span class="c"># Also CSV:</span><br>
 <span class="p">$</span> sinduk <span class="f">export</span> <span class="f">--format</span> <span class="v">csv</span> <span class="f">--output</span> <span class="v">backup.csv</span>`,
 
+    browser: `<span class="c"># Register Native Messaging host for Chrome / Firefox:</span><br>
+<span class="p">$</span> sinduk <span class="f">browser install-host</span> <span class="f">--chrome --extension-id</span> <span class="v">&lt;id&gt;</span><br>
+<span class="s">✓ Installed chrome host manifest (com.sinduk.host)</span><br><br>
+<span class="c"># Check host status:</span><br>
+<span class="p">$</span> sinduk <span class="f">browser status</span>`,
+
+    send: `<span class="c"># Encrypt locally; decryption key stays in URL #fragment:</span><br>
+<span class="p">$</span> sinduk <span class="f">send create</span> <span class="f">--secret</span> <span class="v">prod-db-pass</span> <span class="f">--ttl</span> <span class="v">1h</span> <span class="f">--max-views</span> <span class="v">1</span><br>
+<span class="s">✓ Share URL: https://relay.example.com/send/snd_9xK2#b7...</span>`,
+
+    run: `<span class="c"># Inject layered env &amp; restart on vault changes:</span><br>
+<span class="p">$</span> sinduk <span class="f">run</span> <span class="f">--project</span> <span class="v">app</span> <span class="f">--env</span> <span class="v">prod</span> <span class="f">--watch --</span> <span class="v">python app.py</span><br><br>
+<span class="c"># Or sync Kubernetes Secret directly over stdin:</span><br>
+<span class="p">$</span> sinduk <span class="f">k8s sync</span> <span class="f">--name</span> <span class="v">app-secrets</span> <span class="f">--project</span> <span class="v">app</span> <span class="f">--env</span> <span class="v">prod</span>`,
+
+    doctor: `<span class="c"># Audit weak, reused, expired &amp; stale secrets:</span><br>
+<span class="p">$</span> sinduk <span class="f">doctor</span><br>
+<span class="s">✓ Scanned 24 secrets across 3 vaults.</span><br><br>
+<span class="c"># Guard staged git diffs against secret leaks:</span><br>
+<span class="p">$</span> sinduk <span class="f">scan</span> <span class="f">--staged</span>`,
+
     web: `<span class="p">$</span> sinduk <span class="f">web</span><br><br>
 <span class="s">✓ Starting sinduk Web UI...</span><br>
 <span class="s">✓ Opening http://localhost:58371</span><br><br>
@@ -1317,6 +1423,28 @@ sinduk run --project app --env prod -- pytest</pre>
       demo.style.transform = 'translateY(0)';
     }, 150);
   });
+
+  // Fetch latest release tag dynamically from GitHub Releases API (fallback: v3.2.0)
+  (async function loadLatestRelease() {
+    try {
+      const resp = await fetch('https://api.github.com/repos/imShakil/sinduk/releases/latest', {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const tag = typeof data?.tag_name === 'string' ? data.tag_name.trim() : '';
+      if (!tag) return;
+      document.querySelectorAll('[data-latest-release]').forEach((el) => {
+        el.textContent = tag;
+      });
+      const badge = document.getElementById('releaseBadge');
+      if (badge && typeof data?.html_url === 'string' && data.html_url.startsWith('https://github.com/imShakil/sinduk/releases')) {
+        badge.href = data.html_url;
+      }
+    } catch {
+      // Keep static fallback version offline or on API rate limits
+    }
+  })();
 </script>
 </body>
 </html>

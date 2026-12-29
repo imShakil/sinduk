@@ -13,8 +13,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_EXTENSION_DIR = ROOT_DIR / "extension"
 DEFAULT_DIST_DIR = ROOT_DIR / "dist"
 
+MANIFEST_NAME = "manifest.json"
 REQUIRED_FILES = (
-    "manifest.json",
+    MANIFEST_NAME,
     "background.js",
     "content.js",
     "shared.js",
@@ -55,12 +56,12 @@ def validate_extension_dir(extension_dir: Path = DEFAULT_EXTENSION_DIR) -> dict[
         if rel in ICON_DIMENSIONS:
             _validate_png_size(fpath, ICON_DIMENSIONS[rel])
 
-    manifest = json.loads((extension_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((extension_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
     if manifest.get("manifest_version") != 3:
-        raise ValueError("manifest.json must specify manifest_version = 3")
+        raise ValueError(f"{MANIFEST_NAME} must specify manifest_version = 3")
     version = str(manifest.get("version") or "").strip()
     if not version:
-        raise ValueError("manifest.json version must be non-empty")
+        raise ValueError(f"{MANIFEST_NAME} version must be non-empty")
     return manifest
 
 
@@ -70,6 +71,9 @@ def _manifest_for_target(manifest: dict[str, object], target: str) -> bytes:
         # Chrome shows warnings for Gecko keys and CWS rejects pre-populated public keys.
         cleaned.pop("browser_specific_settings", None)
         cleaned.pop("key", None)
+    elif target == "firefox":
+        # Firefox has no extension service workers; it runs MV3 backgrounds as event pages.
+        cleaned["background"] = {"scripts": ["shared.js", "background.js"]}
     return (json.dumps(cleaned, indent=2) + "\n").encode("utf-8")
 
 
@@ -80,7 +84,7 @@ def _iter_runtime_files(extension_dir: Path) -> list[Path]:
             continue
         if path.name in EXCLUDED_NAMES or path.name.startswith(".") or "__pycache__" in path.parts:
             continue
-        if path.name == "manifest.json" and path.parent == extension_dir:
+        if path.name == MANIFEST_NAME and path.parent == extension_dir:
             continue
         files.append(path)
     return files
@@ -106,7 +110,7 @@ def package_extension(
     fixed_ts = (2026, 1, 1, 0, 0, 0)
 
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        m_info = zipfile.ZipInfo("manifest.json", date_time=fixed_ts)
+        m_info = zipfile.ZipInfo(MANIFEST_NAME, date_time=fixed_ts)
         m_info.external_attr = 0o644 << 16
         zf.writestr(m_info, manifest_bytes)
 
@@ -119,7 +123,7 @@ def package_extension(
     return archive_path
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Package Sinduk browser extension for Chrome/Firefox.")
     parser.add_argument("--target", choices=[*SUPPORTED_TARGETS, "all"], default="chrome")
     parser.add_argument("--extension-dir", type=Path, default=DEFAULT_EXTENSION_DIR)
@@ -130,14 +134,13 @@ def main(argv: list[str] | None = None) -> int:
     manifest = validate_extension_dir(args.extension_dir)
     if args.verify_only:
         print(f"Verified Sinduk extension v{manifest['version']} ({args.extension_dir})")
-        return 0
+        return
 
     targets = list(SUPPORTED_TARGETS) if args.target == "all" else [args.target]
     for t in targets:
         built = package_extension(t, extension_dir=args.extension_dir, output_dir=args.output_dir)
         print(f"Built {built} ({built.stat().st_size} bytes)")
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
