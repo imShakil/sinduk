@@ -180,7 +180,7 @@ docker run --rm --user 0 -v sinduk_server_data:/data imshakil/sinduk-server chow
 Once the relay is running behind HTTPS (or locally at `http://127.0.0.1:58380/admin`):
 
 1. Open **`https://relay.example.com/admin`** in your browser.
-2. Sign in using your relay email + password, click **Sign in with Google** (if OIDC is configured), or paste an org owner/admin bearer token (`sinduk_tok_...`) into the top bar and click **Connect**.
+2. Sign in using your relay email + password, click **Sign in with Google** (if OIDC is configured), or paste an org owner/admin bearer token (`sinduk_tok_...`) under **or use an admin token** and click **Connect**.
 3. From the sidebar tabs you can manage:
    - **People:** Add/invite human (`person`, optionally by email/password without static tokens) or CI (`machine`) principals, update relay passwords, or click **Offboard** to immediately revoke a user's relay tokens.
    - **Offboarding:** Track `offboarding pending` status until vault admins have signed `remove_member` + key rotation in all affected vaults.

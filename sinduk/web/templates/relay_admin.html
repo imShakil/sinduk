@@ -9,7 +9,35 @@
   <link rel="stylesheet" href="/admin/assets/relay_admin.css" />
 </head>
 <body>
-  <div class="layout">
+  <div id="authScreen" class="auth-screen">
+    <button type="button" class="btn btn-ghost btn-icon auth-theme" data-theme-toggle></button>
+    <main id="authCard" class="card auth-card">
+      <div class="brand">
+        <i data-icon="sinduk"></i>
+        <div>
+          <h1 class="brand-title">Sinduk Relay</h1>
+          <div class="brand-sub">Admin console</div>
+        </div>
+      </div>
+      <p id="authSubtitle">Sign in as an owner, org admin or auditor.</p>
+      <div id="authMsg" class="alert hidden" role="alert"></div>
+      <div id="ssoAuthBox" class="hidden">
+        <button id="ssoLoginBtn" type="button" class="btn btn-ghost btn-block">Sign in with Google</button>
+      </div>
+      <div id="passwordAuthBox" class="auth-fields">
+        <input id="loginIdentifier" type="text" aria-label="Email or username" placeholder="Email or username" autocomplete="username" />
+        <input id="loginPassword" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" />
+        <button id="passwordLoginBtn" type="button" class="btn btn-primary btn-block">Sign in</button>
+      </div>
+      <div id="authDivider" class="auth-divider">or use an admin token</div>
+      <div class="auth-token">
+        <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="sinduk_tok_…" autocomplete="off" data-enter="connect()" />
+        <button id="connectBtn" type="button" class="btn btn-ghost">Connect</button>
+      </div>
+    </main>
+  </div>
+
+  <div id="console" class="layout hidden">
     <aside>
       <div class="brand">
         <i data-icon="sinduk"></i>
@@ -55,13 +83,11 @@
     <div class="main-col">
       <header>
         <div class="conn">
-          <span id="connBadge" class="badge badge-warn">Not connected</span>
-          <span id="statusText">Enter an org admin token to connect</span>
+          <span id="connBadge" class="badge badge-ok">Connected</span>
+          <span id="statusText"></span>
         </div>
         <div class="auth-bar">
-          <input id="tokenInput" type="password" aria-label="Bearer token" placeholder="Admin token (sinduk_tok_…)" autocomplete="off" data-enter="connect()" />
-          <button id="connectBtn" type="button" class="btn btn-primary btn-sm">Connect</button>
-          <button id="logoutBtn" type="button" class="btn btn-ghost btn-sm hidden">Sign out</button>
+          <button id="logoutBtn" type="button" class="btn btn-ghost btn-sm">Sign out</button>
           <button id="refreshBtn" type="button" class="btn btn-ghost btn-icon" title="Refresh" aria-label="Refresh"><i data-icon="refresh-cw"></i></button>
           <button type="button" class="btn btn-ghost btn-icon" data-theme-toggle></button>
         </div>
@@ -72,23 +98,6 @@
           <div id="bannerMsg"></div>
           <button id="bannerClose" type="button" class="btn btn-ghost btn-xs">Dismiss</button>
         </output>
-
-        <section id="authCard" class="card auth-card" aria-label="Sign in">
-          <div class="card-head">
-            <div>
-              <h2>Sign in to relay console</h2>
-              <p id="authSubtitle">Sign in with your relay email/password, SSO, or paste an admin bearer token above.</p>
-            </div>
-            <div id="ssoAuthBox" class="auth-sso hidden">
-              <button id="ssoLoginBtn" type="button" class="btn btn-ghost btn-sm">Sign in with Google</button>
-            </div>
-          </div>
-          <div id="passwordAuthBox" class="auth-row">
-            <input id="loginIdentifier" type="text" aria-label="Email or username" placeholder="Email or username" autocomplete="username" />
-            <input id="loginPassword" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" />
-            <button id="passwordLoginBtn" type="button" class="btn btn-primary btn-sm">Sign in</button>
-          </div>
-        </section>
 
         <section class="stats" aria-label="Organization summary">
           <div class="stat-card"><div class="stat-label">Active people and machines</div><div id="statPrincipals" class="stat-val">—</div></div>
@@ -195,7 +204,7 @@
 
         <section id="panel-requests" class="card panel">
           <div class="card-head">
-            <div><h2>Vault requests</h2><p>Pending join requests and organization add/remove member requests.</p></div>
+            <div><h2>Vault requests</h2><p>Only a vault admin can change who is in a vault. For join requests they run <code>sinduk team requests &lt;vault&gt;</code>, then <code>sinduk team approve</code>.</p></div>
             <button id="queueReqBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Queue request</button>
           </div>
           <div class="table-wrap">
@@ -269,9 +278,9 @@
               <input id="auditActionFilter" aria-label="Filter by audit action" placeholder="Action (e.g. acl.grant)" />
               <input id="auditVaultFilter" list="knownVaults" aria-label="Filter by audit vault" placeholder="Vault (exact)" />
               <input id="auditFilter" aria-label="Search loaded audit log" placeholder="Quick search…" />
-              <button id="applyAuditFilterBtn" type="button" class="btn btn-ghost btn-sm" disabled>Filter</button>
-              <button id="exportAuditCsvBtn" type="button" class="btn btn-ghost btn-sm" disabled>Export CSV</button>
-              <button id="exportAuditJsonBtn" type="button" class="btn btn-ghost btn-sm" disabled>Export JSON</button>
+              <button id="applyAuditFilterBtn" type="button" class="btn btn-ghost btn-sm">Filter</button>
+              <button id="exportAuditCsvBtn" type="button" class="btn btn-ghost btn-sm">Export CSV</button>
+              <button id="exportAuditJsonBtn" type="button" class="btn btn-ghost btn-sm">Export JSON</button>
             </div>
           </div>
           <div class="table-wrap">

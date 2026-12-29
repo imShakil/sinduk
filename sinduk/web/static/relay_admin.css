@@ -109,20 +109,13 @@ header {
     gap: .5rem;
 }
 
-.auth-bar input {
-    flex: 0 1 280px;
-    min-width: 0;
-}
-
-header input,
-header select,
 main input,
 main select {
     padding: .5rem .8rem;
     font-size: .88rem;
 }
 
-main {
+.main-col > main {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     align-content: start;
@@ -316,37 +309,77 @@ legend {
     color: var(--muted);
 }
 
-.hidden,
-.auth-card.hidden,
-.auth-row.hidden,
-.auth-sso.hidden {
-    display: none;
+.auth-screen {
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+    padding: 4rem 1rem;
 }
 
-.auth-card .card-head {
-    margin-bottom: .75rem;
+.auth-theme {
+    position: absolute;
+    top: 1rem;
+    right: 1rem;
 }
 
-.auth-card .card-head p {
+.auth-card {
+    display: grid;
+    gap: 1rem;
+    width: min(400px, 100%);
+    padding: 1.75rem;
+}
+
+.auth-card .brand {
+    padding: 0;
+}
+
+.auth-card .brand-title {
+    font-size: 1.15rem;
+}
+
+.auth-card .alert {
+    margin: 0;
+}
+
+#authSubtitle {
+    font-size: .88rem;
     color: var(--muted2);
 }
 
-.auth-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
+.auth-fields {
+    display: grid;
     gap: .6rem;
 }
 
-.auth-row input {
-    flex: 1 1 200px;
+.auth-divider {
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+    font-size: .78rem;
+    color: var(--muted2);
+}
+
+.auth-divider::before,
+.auth-divider::after {
+    content: "";
+    flex: 1;
+    border-top: 1px solid var(--border2);
+}
+
+.auth-token {
+    display: flex;
+    gap: .5rem;
+}
+
+.auth-token input {
+    flex: 1;
     min-width: 0;
 }
 
-.auth-sso {
-    display: flex;
-    align-items: center;
-    gap: .5rem;
+.alert-warn {
+    background: rgba(251, 191, 36, .1);
+    border-color: rgba(251, 191, 36, .4);
+    color: var(--text);
 }
 
 .sub-meta {
@@ -403,7 +436,12 @@ legend {
     gap: .5rem;
 }
 
-.card-tools input,
+.card-tools input {
+    flex: 1 1 280px;
+    width: 280px;
+    min-width: 0;
+}
+
 .card-tools select {
     width: auto;
     min-width: 150px;
@@ -474,30 +512,11 @@ legend {
         padding: .8rem 1rem;
     }
 
-    .auth-bar {
-        flex: 1 1 100%;
-        flex-wrap: wrap;
-    }
-
-    .auth-bar input {
-        flex: 1;
-    }
-
-    .auth-row {
-        flex-direction: column;
-        align-items: stretch;
-    }
-
-    .auth-row input {
-        flex: none;
-        width: 100%;
-    }
-
     .stats {
         grid-template-columns: 1fr 1fr;
     }
 
-    main {
+    .main-col > main {
         padding: 1rem;
     }
 }
