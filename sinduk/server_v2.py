@@ -474,7 +474,7 @@ class SyncServerV2Store:
 
     def list_audit(
         self,
-        limit: int = 100,
+        limit: int | None = 100,
         *,
         action: str | None = None,
         vault_name: str | None = None,
@@ -1296,8 +1296,8 @@ def _csv_safe(value: Any) -> str:
     return text
 
 
-def _parse_audit_query_params(default_limit: int) -> dict[str, Any]:
-    raw_limit = request.args.get("limit", str(default_limit))
+def _parse_audit_query_params(default_limit: int | None) -> dict[str, Any]:
+    raw_limit = request.args.get("limit", "")
     limit = int(raw_limit) if raw_limit.isdigit() else default_limit
     raw_since = (request.args.get("since") or "").strip()
     since = int(raw_since) if raw_since.isdigit() else None
@@ -1315,7 +1315,9 @@ def _handle_list_audit(store: SyncServerV2Store):
     if not _can_read_org_metadata(identity):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
     params = _parse_audit_query_params(100)
-    return jsonify({"audit": store.list_audit(**params)})
+    rows = store.list_audit(**params)
+    del params["limit"]
+    return jsonify({"audit": rows, "total": store.meta.count_audit(**params)})
 
 
 def _render_audit_json(rows: list[dict[str, Any]]) -> Response:
@@ -1360,7 +1362,7 @@ def _handle_export_audit(store: SyncServerV2Store):
     fmt = (request.args.get("format") or "csv").strip().lower()
     if fmt not in ("csv", "json"):
         return jsonify({"error": "format must be 'csv' or 'json'"}), 400
-    params = _parse_audit_query_params(1000)
+    params = _parse_audit_query_params(None)  # everything that matches, unless a limit is given
     rows = store.list_audit(**params)
     if fmt == "json":
         return _render_audit_json(rows)

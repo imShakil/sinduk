@@ -6,8 +6,8 @@ const { start, ok, done, C, R, HOME } = require('./lib'); const fs=require('fs')
   await p.goto(R + '/admin'); await p.fill('#tokenInput', tok); await p.click('#connectBtn');
   await p.waitForSelector('text=Olivia Owner');
   ok(await p.locator('#principalsBody tr', { hasText: 'Olivia' }).locator('text=Offboard').count() === 0, 'the owner has no Offboard button');
-  await p.click('#addPrincipalBtn'); await p.click('dialog button:text-is("Add")'); ok(await p.locator('dialog >> text=Enter a name.').isVisible(), 'a name is required');
-  await p.fill('#newName', 'Alice'); await p.fill('dialog .access-row input', 'team-infra'); await p.selectOption('dialog .access-row select', 'write'); await p.click('text=Another vault'); await a.shot('3-add'); await p.click('dialog button:text-is("Add")'); await p.waitForSelector('dialog .ui-secret');
+  await p.click('#addPrincipalBtn'); await p.click('dialog button:text-is("Create invite link")'); ok(await p.locator('dialog >> text=Enter a name.').isVisible(), 'a name is required');
+  await p.fill('#newName', 'Alice'); await p.fill('dialog .access-row input', 'team-infra'); await p.selectOption('dialog .access-row select', 'write'); await p.click('text=Another vault'); await a.shot('3-add'); await p.click('dialog summary'); await p.selectOption('#newConnect', 'token'); await p.click('dialog button:text-is("Add person")'); await p.waitForSelector('dialog .ui-secret');
   await a.shot('1-token'); await p.keyboard.press('Escape'); await p.keyboard.press('Escape');
   ok(await p.locator('dialog[open]').count() === 1, 'one-time token dialog survives Esc');
   await p.click('dialog button:has-text("Copy")'); const cmd = await p.inputValue('dialog input'), aliceTok = cmd.split('--token ')[1]; ok(cmd.startsWith('sinduk sync config set --server '+R+' --token sinduk_tok_'), 'ready-to-run command');

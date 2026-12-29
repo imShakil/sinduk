@@ -47,7 +47,7 @@
         </div>
       </div>
       <nav aria-label="Console sections">
-        <button type="button" class="nav-btn active" data-tab="people">
+        <button type="button" class="nav-btn active" aria-current="page" data-tab="people">
           <i data-icon="users"></i><span>People</span><span id="cntPeople" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="offboarding">
@@ -110,7 +110,8 @@
           <div class="card-head"><div><h2>People and machines</h2><p>Who can connect to this relay. This gives no access to secrets.</p></div>
             <div class="card-tools">
               <input id="peopleFilter" aria-label="Filter people" placeholder="Search name, email, role…" />
-              <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Add</button>
+              <button id="addMachineBtn" type="button" class="btn btn-ghost btn-sm" disabled><i data-icon="plus"></i> Add machine</button>
+              <button id="addPrincipalBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Invite person</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -205,7 +206,16 @@
         <section id="panel-requests" class="card panel">
           <div class="card-head">
             <div><h2>Vault requests</h2><p>Only a vault admin can change who is in a vault. They approve these in <code>sinduk web</code>, under Team → Request Inbox.</p></div>
-            <button id="queueReqBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Queue request</button>
+            <div class="card-tools">
+              <input id="requestsFilter" aria-label="Filter requests" placeholder="Search vault or person…" />
+              <select id="requestsStatusFilter" aria-label="Request status filter">
+                <option value="">All statuses</option>
+                <option value="pending">Pending</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+              </select>
+              <button id="queueReqBtn" type="button" class="btn btn-primary btn-sm" disabled><i data-icon="plus"></i> Queue request</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>

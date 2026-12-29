@@ -16,6 +16,8 @@ let me = {};
 let cachedOffboarding = [];
 let cachedRequests = {};
 let cachedWebhooks = [];
+let cachedInvites = [];
+let auditTotal = 0;
 let webhookEvents = null;
 let connected = false;
 let stale = false;
@@ -62,6 +64,7 @@ function timeCell(seconds) {
   const date = new Date((seconds || 0) * 1000);
   const td = textCell(date.toLocaleString(), true);
   td.title = date.toISOString();
+  td.dataset.sort = String(seconds || 0);
   return td;
 }
 
@@ -93,6 +96,40 @@ function emptyRow(colspan, msg) {
   td.textContent = msg;
   tr.appendChild(td);
   return tr;
+}
+
+const sorting = {}; // tbody id -> { column, descending }
+
+function sortRows(body) {
+  const by = sorting[body.id];
+  if (!by) return;
+  const key = (row) => row.cells[by.column]?.dataset.sort ?? row.cells[by.column]?.textContent ?? "";
+  const rows = [...body.rows].sort((a, b) => key(a).localeCompare(key(b), undefined, { numeric: true, sensitivity: "base" }));
+  body.replaceChildren(...(by.descending ? rows.reverse() : rows));
+}
+
+/** Show rows, in the order the user picked for this table. */
+function fillTable(body, rows) {
+  body.replaceChildren(...rows);
+  sortRows(body);
+}
+
+function makeSortable(table) {
+  const body = table.tBodies[0];
+  const headers = [...table.tHead.rows[0].cells];
+  headers.forEach((th, column) => {
+    const label = th.textContent.trim();
+    if (!label) return;
+    const btn = UI.el("button", { type: "button", className: "th-sort", textContent: label });
+    btn.addEventListener("click", () => {
+      const now = sorting[body.id];
+      sorting[body.id] = { column, descending: now?.column === column && !now.descending };
+      for (const other of headers) other.removeAttribute("aria-sort");
+      th.setAttribute("aria-sort", sorting[body.id].descending ? "descending" : "ascending");
+      sortRows(body);
+    });
+    th.replaceChildren(btn);
+  });
 }
 
 function makeRow(cells) {
@@ -136,18 +173,56 @@ function principalNameCell(x) {
   return td;
 }
 
+/** The person's current invite, if they were invited with a link. */
+function inviteOf(person) {
+  return person.active ? cachedInvites.find((i) => i.principal_id === person.id && i.status !== "cancelled") : undefined;
+}
+
+/** Invited, but with no way in yet. Anyone who has one must stay possible to offboard, even with a new link open. */
+function notJoined(person, invite) {
+  const hasAccess = person.sinduk_user_id || person.idp_issuer || cachedTokens.some((t) => t.principal_id === person.id);
+  return !hasAccess && (invite?.status === "invited" || invite?.status === "expired");
+}
+
+function personStatusCell(person) {
+  const invite = inviteOf(person);
+  if (!person.active) return badgeCell("inactive", "Offboarded");
+  const waiting = invite?.waiting_vaults.length > 0;
+  if (!waiting && !notJoined(person, invite)) {
+    const td = badgeCell("active", invite?.status === "ready" ? "Ready" : "Active");
+    if (invite?.rejected_vaults.length) {
+      td.append(UI.el("div", { className: "sub-meta", textContent: `Rejected for ${invite.rejected_vaults.join(", ")}` }));
+    }
+    return td;
+  }
+  const [label, detail] = {
+    invited: ["Invited", `Link expires ${new Date(invite.expires_at * 1000).toLocaleDateString()}`],
+    expired: ["Invite expired", "Create a new link"],
+    waiting: ["Waiting for vault approval", invite.waiting_vaults.join(", ")],
+  }[waiting ? "waiting" : invite.status];
+  const td = badgeCell(!waiting && invite.status === "expired" ? "revoked" : "pending", label);
+  td.append(UI.el("div", { className: "sub-meta", textContent: detail }));
+  return td;
+}
+
 function principalActionsCell(x, canOffboard, canManagePrincipal, canSetPassword) {
   const td = document.createElement("td");
   const wrap = document.createElement("div");
   wrap.className = "row-actions";
-  if (canSetPassword(x)) {
+  const invite = inviteOf(x);
+  if (invite && canManagePrincipal(x)) {
+    wrap.append(UI.button("New link", "btn-ghost btn-xs", () => resendInvite(x, invite)));
+  }
+  if (canSetPassword(x) && !notJoined(x, invite)) {
     wrap.append(UI.button("Password", "btn-ghost btn-xs", () => setPrincipalPassword(x)));
   }
   if (canManagePrincipal(x)) {
     wrap.append(UI.button("Role", "btn-ghost btn-xs", () => editPrincipalRole(x)));
     wrap.append(UI.button("Email / SSO", "btn-ghost btn-xs", () => editPrincipalEmail(x)));
   }
-  if (canOffboard(x)) {
+  if (notJoined(x, invite)) {
+    if (canManagePrincipal(x)) wrap.append(UI.button("Cancel invite", "btn-danger btn-xs", () => cancelInvite(invite)));
+  } else if (canOffboard(x)) {
     wrap.append(UI.button("Offboard", "btn-danger btn-xs", () => offboard(x)));
   }
   if (wrap.childElementCount) td.append(wrap);
@@ -226,7 +301,7 @@ function matchesSearch(q, fields) {
 }
 
 function buildAuditQueryString(limitVal) {
-  const params = new URLSearchParams({ limit: String(limitVal) });
+  const params = new URLSearchParams(limitVal ? { limit: String(limitVal) } : {});
   const action = document.getElementById("auditActionFilter")?.value.trim();
   const vaultId = document.getElementById("auditVaultFilter")?.value.trim();
   if (action) params.set("action", action);
@@ -241,13 +316,13 @@ function renderAudit() {
   );
   const body = document.getElementById("auditBody");
   const loadMoreBtn = document.getElementById("auditLoadMoreBtn");
-  loadMoreBtn?.classList.toggle("hidden", cachedAudit.length < auditLimit);
+  loadMoreBtn?.classList.toggle("hidden", cachedAudit.length >= auditTotal || cachedAudit.length < auditLimit);
   if (!rows.length) {
     body.replaceChildren(emptyRow(6, "No matching audit entries."));
     return;
   }
-  body.replaceChildren(
-    ...rows.map((x) =>
+  fillTable(body,
+    rows.map((x) =>
       makeRow([
         timeCell(x.timestamp),
         textCell(x.action),
@@ -275,13 +350,13 @@ function renderPrincipals(principals, acls, canManage) {
     body.replaceChildren(emptyRow(6, principals.length ? "No matching people or machines." : "No one here yet."));
     return;
   }
-  body.replaceChildren(
-    ...filtered.map((x) =>
+  fillTable(body,
+    filtered.map((x) =>
       makeRow([
         principalNameCell(x),
         textCell(x.kind === "machine" ? "Machine (CI)" : ROLES[x.org_role] || x.org_role),
         textCell(byVaults(x.id) || "None"),
-        badgeCell(x.active ? "active" : "inactive", x.active ? "Active" : "Offboarded"),
+        personStatusCell(x),
         idCell(x.id),
         principalActionsCell(x, canOffboard, canManagePrincipal, canSetPassword),
       ])
@@ -317,8 +392,8 @@ function renderOffboarding(offboarding, canManage) {
     body.replaceChildren(emptyRow(5, "No offboarding records."));
     return;
   }
-  body.replaceChildren(
-    ...offboarding.map((x) =>
+  fillTable(body,
+    offboarding.map((x) =>
       makeRow([
         textCell(x.name),
         offboardingStatusCell(x),
@@ -344,8 +419,8 @@ function renderDevices(devices, canManage) {
     body.replaceChildren(emptyRow(5, devices.length ? "No matching devices." : "No registered devices."));
     return;
   }
-  body.replaceChildren(
-    ...filtered.map((x) =>
+  fillTable(body,
+    filtered.map((x) =>
       makeRow([
         textCell(x.principal_name || x.principal_id),
         badgeCell(x.status, x.status === "active" ? "Active" : "Revoked"),
@@ -365,8 +440,8 @@ function renderAcls(acls, canManage) {
     body.replaceChildren(emptyRow(4, acls.length ? "No matching access grants." : "No one has access to a vault yet."));
     return;
   }
-  body.replaceChildren(
-    ...filtered.map((x) =>
+  fillTable(body,
+    filtered.map((x) =>
       makeRow([
         textCell(x.vault_id, true),
         textCell(x.principal_name || x.principal_id),
@@ -377,6 +452,12 @@ function renderAcls(acls, canManage) {
   );
 }
 
+function sizeCell(bytes) {
+  const td = textCell(formatBytes(bytes), true);
+  td.dataset.sort = String(bytes || 0);
+  return td;
+}
+
 function formatBytes(bytes) {
   if (!bytes) return "—";
   if (bytes < 1024) return `${bytes} B`;
@@ -385,7 +466,11 @@ function formatBytes(bytes) {
 }
 
 function switchTab(tabName) {
-  for (const b of document.querySelectorAll(".nav-btn")) b.classList.toggle("active", b.dataset.tab === tabName);
+  for (const b of document.querySelectorAll(".nav-btn")) {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+    if (b.dataset.tab === tabName) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
   for (const p of document.querySelectorAll(".panel")) p.classList.toggle("active", p.id === "panel-" + tabName);
 }
 
@@ -398,12 +483,12 @@ function renderVaults(vaults, canManage) {
     body.replaceChildren(emptyRow(6, vaults.length ? "No matching vaults." : "No vaults hosted on this relay yet."));
     return;
   }
-  body.replaceChildren(
-    ...filtered.map((v) =>
+  fillTable(body,
+    filtered.map((v) =>
       makeRow([
         textCell(v.vault_id, true),
         textCell(v.has_bundle ? `v${v.version} · seq ${v.bundle_seq}` : "ACL only", true),
-        textCell(formatBytes(v.size_bytes), true),
+        sizeCell(v.size_bytes),
         v.updated_at ? timeCell(v.updated_at) : textCell("Never pushed"),
         textCell(`${v.acl_count} ACLs · ${v.pending_requests} pending`),
         canManage
@@ -446,8 +531,8 @@ function renderServerPanel(sends, canManage) {
     body.replaceChildren(emptyRow(5, "No active ephemeral Sends."));
     return;
   }
-  body.replaceChildren(
-    ...sends.map((s) =>
+  fillTable(body,
+    sends.map((s) =>
       makeRow([
         idCell(s.id),
         textCell(personName(s.created_by) || s.created_by || "—"),
@@ -509,13 +594,16 @@ function renderRequests(reqData, canManage) {
   const combined = [...joinReqs, ...vaultReqs].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
   const cntEl = document.getElementById("cntRequests");
   if (cntEl) cntEl.textContent = String(combined.filter((r) => r.status === "pending").length);
-  if (!combined.length) {
-    body.replaceChildren(emptyRow(6, "No vault requests."));
+  const q = document.getElementById("requestsFilter").value.trim().toLowerCase();
+  const wanted = document.getElementById("requestsStatusFilter").value;
+  const shown = combined.filter((r) => (!wanted || r.status === wanted) && matchesSearch(q, [r.vault_id, r._subject, r._kindLabel]));
+  if (!shown.length) {
+    body.replaceChildren(emptyRow(6, combined.length ? "No matching requests." : "No vault requests."));
     return;
   }
   const statusBadges = { pending: "pending", approved: "active", rejected: "revoked" };
-  body.replaceChildren(
-    ...combined.map((item) =>
+  fillTable(body,
+    shown.map((item) =>
       makeRow([
         textCell(item._kindLabel),
         textCell(item.vault_id, true),
@@ -532,6 +620,7 @@ function renderRequests(reqData, canManage) {
 const SOURCES = {
   me: { load: () => api("/api/v2/auth/verify"), store: (d) => { me = d; } },
   people: { load: () => api("/api/v2/org/principals"), store: (d) => { cachedPeople = d.principals || []; } },
+  invites: { load: () => api("/api/v2/org/invites"), store: (d) => { cachedInvites = d.invites || []; } },
   offboarding: { load: () => api("/api/v2/org/offboarding"), store: (d) => { cachedOffboarding = d.offboarding || []; } },
   devices: { load: () => api("/api/v2/org/devices"), store: (d) => { cachedDevices = d.devices || []; } },
   acls: { load: () => api("/api/v2/org/acl"), store: (d) => { cachedAcls = d.acl || []; } },
@@ -544,7 +633,7 @@ const SOURCES = {
   },
   audit: {
     load: () => api("/api/v2/org/audit?" + buildAuditQueryString(auditLimit)),
-    store: (d) => { cachedAudit = d.audit || []; },
+    store: (d) => { cachedAudit = d.audit || []; auditTotal = d.total ?? cachedAudit.length; },
   },
   sends: { load: () => api("/api/v2/org/sends"), store: (d) => { cachedSends = d.sends || []; } },
   health: {
@@ -573,7 +662,7 @@ function renderAll() {
     cntVaults: cachedVaults.length,
     cntTokens: cachedTokens.length,
     cntWebhooks: cachedWebhooks.length,
-    cntAudit: cachedAudit.length,
+    cntAudit: auditTotal,
     cntSends: cachedSends.length,
   };
   for (const [id, n] of Object.entries(counts)) document.getElementById(id).textContent = String(n);
@@ -636,6 +725,8 @@ function endSession(kind, message) {
   cachedRequests = {};
   cachedTokens = [];
   cachedWebhooks = [];
+  cachedInvites = [];
+  auditTotal = 0;
   cachedAudit = [];
   cachedSends = [];
   auditLimit = 100;
@@ -660,6 +751,7 @@ function setConsolePermissions(canManage) {
   canManageOrg = canManage;
   const manageControls = [
     "addPrincipalBtn",
+    "addMachineBtn",
     "queueReqBtn",
     "issueTokenBtn",
     "addWebhookBtn",
@@ -708,8 +800,8 @@ function renderTokens(tokens, canManage) {
     body.replaceChildren(emptyRow(8, tokens.length ? "No matching tokens." : "No bearer tokens issued yet."));
     return;
   }
-  body.replaceChildren(
-    ...filtered.map((x) =>
+  fillTable(body,
+    filtered.map((x) =>
       makeRow([
         textCell(x.name),
         textCell(x.principal_name || x.principal_id || "Legacy"),
@@ -742,8 +834,8 @@ function renderWebhooks(webhooks, canManage) {
     body.replaceChildren(emptyRow(5, "No webhooks configured."));
     return;
   }
-  body.replaceChildren(
-    ...webhooks.map((x) =>
+  fillTable(body,
+    webhooks.map((x) =>
       makeRow([
         textCell(x.url, true),
         textCell((x.events || []).join(", ")),
@@ -809,7 +901,7 @@ async function deleteWebhook(hook) {
 async function exportAudit(fmt) {
   if (!adminToken) return;
   try {
-    const res = await fetch("/api/v2/org/audit/export?" + buildAuditQueryString(Math.max(1000, auditLimit)) + "&format=" + encodeURIComponent(fmt), {
+    const res = await fetch("/api/v2/org/audit/export?" + buildAuditQueryString() + "&format=" + encodeURIComponent(fmt), {
       headers: { Authorization: "Bearer " + adminToken },
     });
     if (!res.ok) {
@@ -935,7 +1027,7 @@ async function editPrincipalRole(principal) {
   });
   if (!result) return;
   const payload = { org_role: result.org_role };
-  if (result.sinduk_user_id && result.sinduk_user_id !== (principal.sinduk_user_id || "")) {
+  if (result.sinduk_user_id !== (principal.sinduk_user_id || "")) {
     payload.sinduk_user_id = result.sinduk_user_id;
   }
   try {
@@ -943,7 +1035,7 @@ async function editPrincipalRole(principal) {
       method: "PATCH",
       body: JSON.stringify(payload),
     });
-    await refreshAfter(`Updated ${principal.name}.`, "me", "people", "tokens");
+    await refreshAfter(`Updated ${principal.name}.`, "me", "people", "invites", "tokens");
   } catch (err) { showBanner("err", err.message); }
 }
 
@@ -1023,11 +1115,21 @@ async function offboard(principal) {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    await refreshAfter("Offboarding started (relay access revoked immediately).", "people", "offboarding", "devices", "acls", "vaults", "requests", "tokens");
+    await refreshAfter("Offboarding started (relay access revoked immediately).", "people", "invites", "offboarding", "devices", "acls", "vaults", "requests", "tokens");
   } catch (err) { showBanner("err", err.message); }
 }
 
 async function resolveRelayRequest(item, status) {
+  const approving = status === "approved";
+  const confirmed = await UI.confirm({
+    title: approving ? "Mark this request done?" : "Reject this request?",
+    message: approving
+      ? `Do this once a vault admin has changed ${item.vault_id}. It does not add or remove ${item._subject}.`
+      : `${item._subject}, ${item.vault_id}. This can't be undone.`,
+    confirmLabel: approving ? "Mark done" : "Reject",
+    danger: !approving,
+  });
+  if (!confirmed) return;
   const endpoint = item._kind === "join"
     ? `/api/v2/vaults/${encodeURIComponent(item.vault_id)}/join-requests/${encodeURIComponent(item.id)}/resolve`
     : `/api/v2/vaults/${encodeURIComponent(item.vault_id)}/requests/${encodeURIComponent(item.id)}/resolve`;
@@ -1036,7 +1138,7 @@ async function resolveRelayRequest(item, status) {
     const done = status === "approved"
       ? "Request marked done. This does not change the vault: a vault admin must add or remove the member."
       : "Request rejected.";
-    await refreshAfter(done, "requests", "vaults");
+    await refreshAfter(done, "requests", "vaults", "invites");
   } catch (err) { showBanner("err", err.message); }
 }
 async function completeOffboard(id) {
@@ -1169,6 +1271,7 @@ async function initAuth() {
   } catch { /* keep default form usable if endpoint unavailable */ }
 }
 
+for (const table of document.querySelectorAll("#console table")) makeSortable(table);
 UI.renderIcons();
 UI.initTheme();
 UI.bindActions();
@@ -1186,6 +1289,9 @@ document.getElementById("peopleFilter")?.addEventListener("input", () => renderP
 document.getElementById("devicesFilter")?.addEventListener("input", () => renderDevices(cachedDevices, canManageOrg));
 document.getElementById("devicesStatusFilter")?.addEventListener("change", () => renderDevices(cachedDevices, canManageOrg));
 document.getElementById("aclFilter")?.addEventListener("input", () => renderAcls(cachedAcls, canManageOrg));
+for (const [id, event] of [["requestsFilter", "input"], ["requestsStatusFilter", "change"]]) {
+  document.getElementById(id).addEventListener(event, () => renderRequests(cachedRequests, canManageOrg));
+}
 document.getElementById("vaultsFilter")?.addEventListener("input", () => renderVaults(cachedVaults, canManageOrg));
 document.getElementById("tokensFilter")?.addEventListener("input", () => renderTokens(cachedTokens, canManageOrg));
 document.getElementById("tokensStatusFilter")?.addEventListener("change", () => renderTokens(cachedTokens, canManageOrg));
@@ -1202,117 +1308,263 @@ queueMicrotask(() => {
   void initAuth();
 });
 
-/** Rows of "vault + access" inputs for the Add dialog. */
-function accessRow() {
-  const vault = UI.el("input", { type: "text", placeholder: "Vault name, e.g. app/prod" });
-  vault.setAttribute("list", "knownVaults");
-  vault.setAttribute("aria-label", "Vault name");
-  const perm = UI.el("select", {}, ...Object.entries(PERMS).map(([value, textContent]) => UI.el("option", { value, textContent })));
+function permSelect(value) {
+  const perm = UI.el("select", {}, ...Object.entries(PERMS).map(([v, textContent]) => UI.el("option", { value: v, textContent })));
   perm.setAttribute("aria-label", "Access");
-  perm.value = "write";
+  perm.value = value;
+  return perm;
+}
+
+/** A typed vault, for one that is not on the relay yet. */
+function accessRow(defaultPerm) {
+  const vault = UI.el("input", { type: "text", placeholder: "Vault name, e.g. app/prod" });
+  vault.setAttribute("aria-label", "Vault name");
+  const perm = permSelect(defaultPerm);
   const row = UI.el("div", { className: "access-row" }, vault, perm);
   row.read = () => ({ vault: vault.value.trim(), perm: perm.value });
   return row;
 }
 
+/** A known vault to tick. */
+function vaultChoice(name, defaultPerm) {
+  const box = UI.el("input", { type: "checkbox" });
+  const perm = permSelect(defaultPerm);
+  perm.disabled = true;
+  box.addEventListener("change", () => { perm.disabled = !box.checked; });
+  const row = UI.el("div", { className: "access-row" },
+    UI.el("label", { className: "check-row" }, box, UI.el("span", { textContent: name })), perm);
+  row.read = () => ({ vault: box.checked ? name : "", perm: perm.value });
+  return row;
+}
+
+function vaultPicker(defaultPerm) {
+  const known = [...document.querySelectorAll("#knownVaults option")].map((o) => o.value);
+  const rows = UI.el("div", { className: "vault-picker" }, ...known.map((name) => vaultChoice(name, defaultPerm)));
+  if (!known.length) rows.append(accessRow(defaultPerm));
+  const field = UI.el("fieldset", { className: "field" },
+    UI.el("legend", { textContent: "Vaults they may sync (optional)" }),
+    rows,
+    UI.button("Another vault", "btn-ghost btn-xs", () => {
+      rows.append(accessRow(defaultPerm));
+      rows.lastChild.querySelector("input").focus();
+    }));
+  field.read = () => [...rows.children].map((r) => r.read()).filter((x) => x.vault);
+  return field;
+}
+
+const DAY = 86400;
+
 function askNewPerson() {
   const roleChoices = [
     ["member", "Member: syncs the vaults you choose"],
-    ["machine", "Machine: a CI job or server"],
     ["auditor", "Auditor: sees this console, changes nothing"],
   ];
   if (me.org_role === "owner") {
     roleChoices.push(["org_admin", "Org admin: manages people and access"], ["owner", "Owner: full org control"]);
   }
   return UI.openDialog((close) => {
-    const name = UI.el("input", { type: "text", id: "newName", placeholder: "e.g. Alice, or ci-prod", autocomplete: "off" });
-    const email = UI.el("input", {
-      type: "email",
-      id: "newEmail",
-      placeholder: "alice@example.com (optional, enables SSO invite)",
-      autocomplete: "email",
-    });
-    const password = UI.el("input", {
-      type: "password",
-      id: "newPassword",
-      placeholder: "Optional initial relay password (min 8 chars)",
-      autocomplete: "new-password",
-    });
-    const issueToken = UI.el("input", { type: "checkbox", id: "newIssueToken", checked: true });
+    const name = UI.el("input", { type: "text", id: "newName", placeholder: "e.g. Alice", autocomplete: "off" });
+    const email = UI.el("input", { type: "email", id: "newEmail", placeholder: "Optional, lets them use SSO", autocomplete: "off" });
     const role = buildSelectEl("newRole", roleChoices);
-    const rows = UI.el("div", {}, accessRow());
+    const vaults = vaultPicker("write");
+    const expiry = buildSelectEl("newExpiry", [["24", "1 day"], ["168", "7 days"], ["720", "30 days"]], "168");
+    const connect = buildSelectEl("newConnect", [
+      ["link", "Invite link (recommended)"],
+      ["password", "A password I choose for them"],
+      ["token", "A permanent access token"],
+      ["none", "SSO only"],
+    ]);
+    const password = UI.el("input", { type: "password", id: "newPassword", autocomplete: "new-password", placeholder: "At least 8 characters" });
+    const passwordField = dialogField("newPassword", "Relay password", password);
+    const expiryField = dialogField("newExpiry", "Link works for", expiry);
+    const submitBtn = UI.button("Create invite link", "btn-primary", () => submit());
+    const showChoice = () => {
+      passwordField.classList.toggle("hidden", connect.value !== "password");
+      expiryField.classList.toggle("hidden", connect.value !== "link");
+      submitBtn.textContent = connect.value === "link" ? "Create invite link" : "Add person";
+    };
+    connect.addEventListener("change", showChoice);
+    showChoice();
     const error = UI.el("div", { className: "alert alert-error hidden" });
     const submit = () => {
-      const access = [...rows.children].map((r) => r.read()).filter((x) => x.vault);
       if (!name.value.trim()) return showDialogError(error, "Enter a name.", name);
-      if (password.value && password.value.length < 8) {
+      if (!email.checkValidity()) return showDialogError(error, "Enter a valid email address.", email);
+      if (connect.value === "password" && password.value.length < 8) {
         return showDialogError(error, "Password must be at least 8 characters.", password);
       }
+      if (connect.value === "none" && !email.value.trim()) return showDialogError(error, "SSO needs their email address.", email);
       return close({
         name: name.value.trim(),
-        role: role.value,
         email: email.value.trim(),
+        role: role.value,
+        access: vaults.read(),
+        connect: connect.value,
         password: password.value,
-        issueToken: Boolean(issueToken.checked),
-        access,
+        ttlHours: Number(expiry.value),
       });
     };
     name.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
     return [
-      UI.el("h2", { textContent: "Add or invite a person or machine" }),
+      UI.el("h2", { textContent: "Invite a person" }),
       dialogField("newName", "Name", name),
-      dialogField("newEmail", "Email (for invite / SSO)", email),
-      dialogField("newPassword", "Initial relay password (optional)", password),
+      dialogField("newEmail", "Email", email),
       dialogField("newRole", "Role", role),
-      UI.el("label", { className: "check-row", htmlFor: "newIssueToken" }, issueToken, UI.el("span", { textContent: "Issue initial bearer token now" })),
-      UI.el(
-        "fieldset",
-        { className: "field" },
-        UI.el("legend", { textContent: "Vaults they may sync (optional)" }),
-        rows,
-        UI.button("Another vault", "btn-ghost btn-xs", () => rows.append(accessRow()))
-      ),
+      vaults,
+      expiryField,
+      UI.el("details", { className: "advanced" },
+        UI.el("summary", { textContent: "Advanced" }),
+        dialogField("newConnect", "How they connect", connect),
+        passwordField),
       error,
-      dialogActions(close, "Add", submit),
+      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), submitBtn),
     ];
   });
+}
+
+/** Show a new invite link. It can't be fetched again, only replaced. */
+function showInviteLink({ invite, url }) {
+  return UI.showOnce({
+    title: `Send this link to ${invite.name}`,
+    message: `It works once, until ${new Date(invite.expires_at * 1000).toLocaleString()}. Send it privately: whoever opens it first joins as ${invite.name}.`,
+    value: url,
+    copyLabel: "Copy invite",
+    closeLabel: "Done",
+  });
+}
+
+async function resendInvite(person, invite) {
+  const confirmed = await UI.confirm({
+    title: `New link for ${invite.name}?`,
+    message: notJoined(person, invite)
+      ? "The link you sent before stops working."
+      : "They already joined. A new link reconnects them, using the same Sinduk identity.",
+    confirmLabel: "Create new link",
+  });
+  if (!confirmed) return;
+  try {
+    const res = await api(`/api/v2/org/invites/${encodeURIComponent(invite.id)}/resend`, { method: "POST" });
+    await showInviteLink(res);
+    await refreshAfter(`New link created for ${invite.name}.`, "invites");
+  } catch (err) { showBanner("err", err.message); }
+}
+
+async function cancelInvite(invite) {
+  const confirmed = await UI.confirm({
+    title: `Cancel the invite for ${invite.name}?`,
+    message: "The link stops working, and their unused account is removed.",
+    confirmLabel: "Cancel invite",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await api(`/api/v2/org/invites/${encodeURIComponent(invite.id)}/cancel`, { method: "POST" });
+    await refreshAfter(`Invite for ${invite.name} cancelled.`, "people", "invites", "acls", "vaults");
+  } catch (err) { showBanner("err", err.message); }
+}
+
+/** Grant each vault; returns what failed, so one failure hides neither the others nor a token. */
+async function grantAll(principalId, access) {
+  const failed = [];
+  for (const { vault, perm } of access) {
+    await grantAccess(vault, principalId, perm).catch((err) => failed.push(`${vault}: ${err.message}`));
+  }
+  return failed;
+}
+
+async function finishAdding(name, failed, done) {
+  await refreshAfter(failed.length ? "" : done, "people", "acls", "vaults", "tokens");
+  if (failed.length) showBanner("err", `Added ${name}, but not everything worked. ` + failed.join("; "));
+}
+
+async function addWithoutLink(person) {
+  const payload = { name: person.name, kind: "person", org_role: person.role, issue_token: person.connect === "token" };
+  if (person.email) payload.email = person.email;
+  if (person.connect === "password") payload.password = person.password;
+  const res = await api("/api/v2/org/principals", { method: "POST", body: JSON.stringify(payload) });
+  const failed = await grantAll(res.principal.id, person.access);
+  if (res.token) {
+    await UI.showOnce({
+      title: `Send this to ${res.principal.name}`,
+      message: "Run this on their computer to connect. It contains their personal access token, so send it privately. "
+        + "It can't be shown again.",
+      value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
+    });
+  }
+  const done = person.access.length
+    ? `${res.principal.name} can now sync. To read secrets, a vault admin must also add their Sinduk ID to the vault.`
+    : `Added ${res.principal.name}.`;
+  await finishAdding(res.principal.name, failed, done);
 }
 
 document.getElementById("addPrincipalBtn").addEventListener("click", async () => {
   const person = await askNewPerson();
   if (!person) return;
   try {
-    const payload = {
-      name: person.name,
-      kind: person.role === "machine" ? "machine" : "person",
-      org_role: person.role,
-      issue_token: person.issueToken,
-    };
-    if (person.email) payload.email = person.email;
-    if (person.password) payload.password = person.password;
-    const res = await api("/api/v2/org/principals", {
+    if (person.connect !== "link") return await addWithoutLink(person);
+    const res = await api("/api/v2/org/invites", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        name: person.name,
+        email: person.email,
+        org_role: person.role,
+        vaults: person.access.map(({ vault, perm }) => ({ vault_id: vault, perm })),
+        ttl_hours: person.ttlHours,
+      }),
     });
-    // The token can't be fetched again, so a failed grant must not hide it
-    const failed = [];
-    for (const { vault, perm } of person.access) {
-      await grantAccess(vault, res.principal.id, perm).catch((err) => failed.push(`${vault}: ${err.message}`));
-    }
-    if (res.token) {
+    await showInviteLink(res);
+    await refreshAfter(`Invited ${res.invite.name}. Their progress shows here.`, "people", "invites", "acls", "vaults");
+  } catch (err) { showBanner("err", err.message); }
+});
+
+function askNewMachine() {
+  return UI.openDialog((close) => {
+    const name = UI.el("input", { type: "text", id: "machineName", placeholder: "e.g. ci-prod", autocomplete: "off" });
+    const vaults = vaultPicker("read");
+    const ttl = buildSelectEl("machineTtl", [
+      [String(DAY), "1 day"], [String(30 * DAY), "30 days"], [String(90 * DAY), "90 days"], [String(365 * DAY), "1 year"], ["", "Never"],
+    ], String(90 * DAY));
+    const cidrs = UI.el("input", { type: "text", id: "machineCidrs", placeholder: "Any address, or e.g. 10.0.0.0/8", autocomplete: "off" });
+    const error = UI.el("div", { className: "alert alert-error hidden" });
+    const submit = () => {
+      if (!name.value.trim()) return showDialogError(error, "Enter a name.", name);
+      return close({ name: name.value.trim(), access: vaults.read(), ttl: ttl.value, cidrs: cidrs.value.trim() });
+    };
+    name.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    return [
+      UI.el("h2", { textContent: "Add a machine" }),
+      UI.el("p", { textContent: "A CI job or server that connects with its own token." }),
+      dialogField("machineName", "Name", name),
+      vaults,
+      dialogField("machineTtl", "Token expires after", ttl),
+      dialogField("machineCidrs", "Allowed IP ranges (optional)", cidrs),
+      error,
+      dialogActions(close, "Add machine", submit),
+    ];
+  });
+}
+
+document.getElementById("addMachineBtn").addEventListener("click", async () => {
+  const machine = await askNewMachine();
+  if (!machine) return;
+  try {
+    const { principal } = await api("/api/v2/org/principals", {
+      method: "POST",
+      body: JSON.stringify({ name: machine.name, kind: "machine", org_role: "machine", issue_token: false }),
+    });
+    const failed = await grantAll(principal.id, machine.access);
+    const body = { principal_id: principal.id, label: `machine:${machine.name}`, allowed_cidrs: machine.cidrs };
+    if (machine.ttl) body.ttl_seconds = Number(machine.ttl);
+    try {
+      const { token } = await api("/api/v2/org/tokens", { method: "POST", body: JSON.stringify(body) });
       await UI.showOnce({
-        title: `Send this to ${res.principal.name}`,
-        message: "Run this on their computer to connect. It contains their personal access token, so send it privately. "
-          + "It can't be shown again.",
-        value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
+        title: `Token for ${machine.name}`,
+        message: "Store it as a secret in your CI system or on the server. It can't be shown again.",
+        value: token,
       });
+    } catch (err) {
+      failed.push(`no token was issued (${err.message}). Issue one under Tokens`);
     }
-    let done = res.token ? `Added ${res.principal.name}.` : `Invited ${res.principal.name} (no static bearer token issued).`;
-    if (person.role === "member" && person.access.length) {
-      done = `${res.principal.name} can now sync. To read secrets, a vault admin must also add their Sinduk ID to the vault.`;
-    }
-    await refreshAfter(failed.length ? "" : done, "people", "acls", "vaults", "tokens");
-    if (failed.length) showBanner("err", `Added ${res.principal.name}, but some access was not granted. ` + failed.join("; "));
+    await finishAdding(machine.name, failed, `Added ${machine.name}. A vault admin must also create its key in the vault's Team dialog.`);
   } catch (err) { showBanner("err", err.message); }
 });
 

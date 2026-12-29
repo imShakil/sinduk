@@ -29,9 +29,14 @@ Versions follow [Semantic Versioning](https://semver.org).
 - **Invite links (`#238`, `#239`):** one expiring, single-use link connects a new member. The relay creates the account with
   its role and vault access (`/api/v2/org/invites`), the link opens a page with the steps, and `sinduk join "<link>"` sets up
   the computer, connects it and requests the vaults. A vault admin still compares the safety code and signs.
+- Relay `/admin`: **Invite person** creates a link and the People list shows each person's progress, with **New link** and
+  **Cancel invite** (`#240`). **Add machine** is a separate form with token expiry and allowed IP ranges (`#241`).
+- Relay `/admin`: sortable tables, and search, status filter and confirmation for requests (`#242`).
 
 ### Fixed
 
+- Audit exports from the relay contain every matching entry instead of stopping at 1,000, the sidebar shows the real
+  total, and a person's Sinduk user ID can be cleared (`#242`).
 - Relay `/admin` shows only a sign-in card while signed out, reloads only what an action changed, and keeps the session
   and data when a reload fails (such as on the rate limit). A revoked or expired token now clears the console.
 - Relay `/admin` offers "Complete without proof" only when a signed removal is missing, not after any error.

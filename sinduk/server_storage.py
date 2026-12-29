@@ -342,7 +342,7 @@ class MetaStore(Protocol):
 
     def list_audit(
         self,
-        limit: int = 100,
+        limit: int | None = 100,
         *,
         action: str | None = None,
         vault_name: str | None = None,
@@ -350,6 +350,17 @@ class MetaStore(Protocol):
         since: int | None = None,
     ) -> list[dict[str, Any]]:
         """List recent audit log entries."""
+        ...
+
+    def count_audit(
+        self,
+        *,
+        action: str | None = None,
+        vault_name: str | None = None,
+        principal_id: str | None = None,
+        since: int | None = None,
+    ) -> int:
+        """Count the audit entries that match, however many list_audit returns."""
         ...
 
     def list_tokens(self, principal_id: str | None = None) -> list[dict[str, Any]]:
@@ -672,6 +683,23 @@ class SQLiteBlobStore(_SQLiteConnMixin):
                 ORDER BY updated_at DESC
                 """).fetchall()
             return [dict(r) for r in rows]
+
+
+_AUDIT_WHERE = """
+WHERE (:action IS NULL OR action LIKE :action)
+  AND (:vault IS NULL OR vault_name = :vault)
+  AND (:principal IS NULL OR principal_id = :principal)
+  AND (:since IS NULL OR timestamp >= :since)
+"""
+
+
+def _audit_filters(action: str | None, vault_name: str | None, principal_id: str | None, since: int | None) -> dict:
+    return {
+        "action": f"{action.strip()}%" if action else None,
+        "vault": vault_name.strip() if vault_name else None,
+        "principal": principal_id.strip() if principal_id else None,
+        "since": since,
+    }
 
 
 class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
@@ -2016,43 +2044,36 @@ class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
 
     def list_audit(
         self,
-        limit: int = 100,
+        limit: int | None = 100,
         *,
         action: str | None = None,
         vault_name: str | None = None,
         principal_id: str | None = None,
         since: int | None = None,
     ) -> list[dict[str, Any]]:
-        action_like = f"{action.strip()}%" if action else None
-        clean_vault = vault_name.strip() if vault_name else None
-        clean_principal = principal_id.strip() if principal_id else None
-        since_val = since if since is not None else None
-        row_limit = max(1, min(limit, 5000))
+        """Newest first. limit=None returns every matching entry, for exports."""
+        row_limit = -1 if limit is None else max(1, min(limit, 5000))
         with self._conn() as conn:
             rows = conn.execute(
-                """
-                SELECT id, timestamp, action, vault_name, token_id AS token_label, detail, principal_id, ip
-                FROM server_audit
-                WHERE (? IS NULL OR action LIKE ?)
-                  AND (? IS NULL OR vault_name = ?)
-                  AND (? IS NULL OR principal_id = ?)
-                  AND (? IS NULL OR timestamp >= ?)
-                ORDER BY timestamp DESC, rowid DESC
-                LIMIT ?
-                """,
-                (
-                    action_like,
-                    action_like,
-                    clean_vault,
-                    clean_vault,
-                    clean_principal,
-                    clean_principal,
-                    since_val,
-                    since_val,
-                    row_limit,
-                ),
+                "SELECT id, timestamp, action, vault_name, token_id AS token_label, detail, principal_id, ip "
+                f"FROM server_audit {_AUDIT_WHERE} ORDER BY timestamp DESC, rowid DESC LIMIT :limit",  # nosec B608
+                {**_audit_filters(action, vault_name, principal_id, since), "limit": row_limit},
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def count_audit(
+        self,
+        *,
+        action: str | None = None,
+        vault_name: str | None = None,
+        principal_id: str | None = None,
+        since: int | None = None,
+    ) -> int:
+        with self._conn() as conn:
+            return conn.execute(
+                f"SELECT COUNT(*) FROM server_audit {_AUDIT_WHERE}",  # nosec B608 - constant clause
+                _audit_filters(action, vault_name, principal_id, since),
+            ).fetchone()[0]
 
     def register_device(self, device_id: str, principal_id: str, fingerprint: str) -> dict[str, Any]:
         now = int(time.time())
@@ -2194,11 +2215,12 @@ class SQLiteMetaStore(OrgInvitesMixin, _SQLiteConnMixin):
             conn.commit()
 
     def set_principal_sinduk_user_id(self, principal_id: str, sinduk_user_id: str) -> dict[str, Any]:
+        """Link a principal to a vault identity; an empty value removes the link."""
         clean = (sinduk_user_id or "").strip()
-        if not clean.startswith("sdk_"):
+        if clean and not clean.startswith("sdk_"):
             raise ValueError("sinduk_user_id must be an 'sdk_…' user id")
         with self._conn() as conn:
-            cur = conn.execute("UPDATE principals SET sinduk_user_id = ? WHERE id = ?", (clean, principal_id))
+            cur = conn.execute("UPDATE principals SET sinduk_user_id = ? WHERE id = ?", (clean or None, principal_id))
             conn.commit()
             if cur.rowcount == 0:
                 raise LookupError(f"Principal not found: {principal_id}")
