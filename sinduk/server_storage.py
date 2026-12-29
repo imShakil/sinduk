@@ -27,6 +27,7 @@ ORG_ROLES = ("owner", "org_admin", "member", "auditor", "machine")
 ACL_PERMS = ("read", "write", "owner")
 WEBHOOK_EVENTS = ("bundle.pushed", "request.created", "principal.offboarded")
 _ERR_ACCOUNT_DEACTIVATED = "Account is deactivated"
+_SQL_PURGE_EXPIRED_SENDS = "DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views"
 
 
 def _parse_cidr_json_string(stripped: str) -> list[str]:
@@ -1223,10 +1224,7 @@ class SQLiteMetaStore(GitHubRulesMixin, OrgInvitesMixin, _SQLiteConnMixin):
         expires_at = now + ttl
         send_id = f"snd_{secrets.token_urlsafe(12)}"
         with self._conn() as conn:
-            conn.execute(
-                "DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views",
-                (now,),
-            )
+            conn.execute(_SQL_PURGE_EXPIRED_SENDS, (now,))
             conn.execute(
                 """
                 INSERT INTO ephemeral_sends
@@ -1251,7 +1249,7 @@ class SQLiteMetaStore(GitHubRulesMixin, OrgInvitesMixin, _SQLiteConnMixin):
             return None
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views", (now,))
+            conn.execute(_SQL_PURGE_EXPIRED_SENDS, (now,))
             row = conn.execute(
                 """
                 SELECT id, ciphertext, nonce, expires_at, max_views, view_count
@@ -1298,7 +1296,7 @@ class SQLiteMetaStore(GitHubRulesMixin, OrgInvitesMixin, _SQLiteConnMixin):
     def list_ephemeral_sends(self) -> list[dict[str, Any]]:
         now = int(time.time())
         with self._conn() as conn:
-            conn.execute("DELETE FROM ephemeral_sends WHERE expires_at <= ? OR view_count >= max_views", (now,))
+            conn.execute(_SQL_PURGE_EXPIRED_SENDS, (now,))
             conn.commit()
             rows = conn.execute(
                 """

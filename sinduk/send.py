@@ -35,7 +35,7 @@ def encrypt_send_payload(text: str, name: str = "") -> dict[str, str]:
     raw_key = os.urandom(SEND_KEY_BYTES)
     nonce = os.urandom(SEND_NONCE_BYTES)
     plaintext = json.dumps(
-        {"text": str(text), "name": (name or "").strip()},
+        {"text": text, "name": (name or "").strip()},
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
