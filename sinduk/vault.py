@@ -1597,42 +1597,44 @@ class VaultManager:
         )
         return {"id": secret_id, "label": label, "rolled_back_to": rev, "new_rev": int(rec["rev"])}
 
+    @staticmethod
+    def _read_deleted_secret_entry(conn: sqlite3.Connection, sid: str) -> dict | None:
+        latest = conn.execute(
+            "SELECT rev, label, type, author, updated_at, deleted FROM secret_revisions "
+            "WHERE vault_secret_id = ? ORDER BY rev DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if not latest or int(latest[5]) != 1:
+            return None
+        prev = conn.execute(
+            "SELECT rev, label, type FROM secret_revisions "
+            "WHERE vault_secret_id = ? AND deleted = 0 ORDER BY rev DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        prev_label = prev[1] if prev else ""
+        prev_type = prev[2] if prev else ""
+        return {
+            "id": sid,
+            "label": str(latest[1] or prev_label or sid),
+            "type": str(latest[2] or prev_type or "password"),
+            "author": str(latest[3] or ""),
+            "deleted_at": int(latest[4] or 0),
+            "latest_rev": int(latest[0]),
+            "restore_rev": int(prev[0]) if prev else None,
+        }
+
     def list_deleted_secrets(self, vault_name: str) -> list[dict]:
         """List deleted tombstone secrets whose active row has been removed."""
         self._check_permission(vault_name, "list_secrets")
         conn = self._get_vault_conn(vault_name)
         self._ensure_revisions_table(conn)
         active_ids = {str(r[0]) for r in conn.execute("SELECT id FROM secrets").fetchall()}
-        rev_ids = [str(r[0]) for r in conn.execute("SELECT DISTINCT vault_secret_id FROM secret_revisions").fetchall()]
-        deleted_items: list[dict] = []
-        for sid in rev_ids:
-            if sid in active_ids:
-                continue
-            latest = conn.execute(
-                "SELECT rev, label, type, author, updated_at, deleted FROM secret_revisions "
-                "WHERE vault_secret_id = ? ORDER BY rev DESC LIMIT 1",
-                (sid,),
-            ).fetchone()
-            if not latest or int(latest[5]) != 1:
-                continue
-            prev = conn.execute(
-                "SELECT rev, label, type FROM secret_revisions "
-                "WHERE vault_secret_id = ? AND deleted = 0 ORDER BY rev DESC LIMIT 1",
-                (sid,),
-            ).fetchone()
-            label = str((latest[1] or (prev[1] if prev else "") or sid))
-            stype = str((latest[2] or (prev[2] if prev else "") or "password"))
-            deleted_items.append(
-                {
-                    "id": sid,
-                    "label": label,
-                    "type": stype,
-                    "author": str(latest[3] or ""),
-                    "deleted_at": int(latest[4] or 0),
-                    "latest_rev": int(latest[0]),
-                    "restore_rev": int(prev[0]) if prev else None,
-                }
-            )
+        rev_ids = [
+            str(r[0])
+            for r in conn.execute("SELECT DISTINCT vault_secret_id FROM secret_revisions").fetchall()
+            if str(r[0]) not in active_ids
+        ]
+        deleted_items = [entry for sid in rev_ids if (entry := self._read_deleted_secret_entry(conn, sid)) is not None]
         deleted_items.sort(key=lambda item: item["deleted_at"], reverse=True)
         return deleted_items
 
