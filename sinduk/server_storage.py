@@ -442,6 +442,10 @@ class MetaStore(Protocol):
         """List pending or resolved vault requests."""
         ...
 
+    def list_all_requests(self, status: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        """List vault requests and join requests across all vaults in the organization."""
+        ...
+
     def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict[str, Any]:
         """Mark a vault request approved or rejected."""
         ...
@@ -2180,17 +2184,32 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     def list_vault_requests(self, vault_id: str, status: str | None = None) -> list[dict[str, Any]]:
         safe_vault = validate_vault_id(vault_id)
         with self._conn() as conn:
-            if status:
-                rows = conn.execute(
+            rows = (
+                conn.execute(
                     "SELECT * FROM vault_requests WHERE vault_id = ? AND status = ? ORDER BY created_at DESC",
                     (safe_vault, status),
                 ).fetchall()
-            else:
-                rows = conn.execute(
+                if status
+                else conn.execute(
                     "SELECT * FROM vault_requests WHERE vault_id = ? ORDER BY created_at DESC",
                     (safe_vault,),
                 ).fetchall()
+            )
             return [dict(r) for r in rows]
+
+    @staticmethod
+    def _query_requests(conn: sqlite3.Connection, table: str, status: str | None) -> list[dict[str, Any]]:
+        where = "WHERE status = ? " if status else ""
+        params = (status,) if status else ()
+        rows = conn.execute(f"SELECT * FROM {table} {where}ORDER BY created_at DESC", params).fetchall()  # nosec B608
+        return [dict(r) for r in rows]
+
+    def list_all_requests(self, status: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        with self._conn() as conn:
+            return {
+                "vault_requests": self._query_requests(conn, "vault_requests", status),
+                "join_requests": self._query_requests(conn, "join_requests", status),
+            }
 
     def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict[str, Any]:
         if status not in ("approved", "rejected"):

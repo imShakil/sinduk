@@ -374,6 +374,28 @@ legend {
     width: auto;
 }
 
+.proof-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .3rem;
+    margin-top: .35rem;
+}
+
+.proof-pill {
+    font-family: var(--font-mono);
+    font-size: .72rem;
+    padding: .15rem .45rem;
+    border-radius: 999px;
+    border: 1px solid var(--border2);
+    color: var(--muted2);
+    background: var(--surface2);
+}
+
+.proof-pill.verified {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
 @media (max-width: 820px) {
     .layout {
         grid-template-columns: minmax(0, 1fr);
