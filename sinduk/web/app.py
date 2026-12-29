@@ -83,18 +83,39 @@ def _is_specific_non_loopback_host(host: str | None) -> bool:
         return True
 
 
+def _normalize_allowed_host_entry(raw_item: str) -> set[str]:
+    item = raw_item.strip().lower()
+    if not item:
+        return set()
+    if "://" in item:
+        parsed = urlparse(item)
+        item = (parsed.netloc or parsed.path).strip().lower()
+    else:
+        item = item.split("/", 1)[0].strip()
+    if not item:
+        return set()
+    has_port = (":" in item and not item.startswith("[")) or "]:" in item
+    if has_port:
+        return {item}
+    return {item, f"{item}:80", f"{item}:443"}
+
+
 def _parse_allowed_hosts_env() -> set[str]:
     raw = os.environ.get("SINDUK_WEB_ALLOWED_HOSTS", "")
-    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+    hosts: set[str] = set()
+    for part in raw.split(","):
+        hosts.update(_normalize_allowed_host_entry(part))
+    return hosts
 
 
 def _build_allowed_hosts(host: str | None = None, port: int | str | None = None) -> set[str]:
     extra = _parse_allowed_hosts_env()
     if port is not None:
         p = str(port)
-        allowed = {f"127.0.0.1:{p}", f"localhost:{p}"}
+        allowed = {"127.0.0.1", "localhost", f"127.0.0.1:{p}", f"localhost:{p}"}
         if _is_specific_non_loopback_host(host) and host is not None:
-            allowed.add(f"{host.strip().lower()}:{p}")
+            clean = host.strip().lower()
+            allowed.update({clean, f"{clean}:{p}"})
         return allowed | extra
     return {"127.0.0.1", "localhost", f"127.0.0.1:{DEFAULT_WEB_PORT}", f"localhost:{DEFAULT_WEB_PORT}"} | extra
 
