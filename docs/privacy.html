@@ -7,12 +7,13 @@
   <link rel="icon" type="image/svg+xml" href="logo.svg" />
   <style>
     :root {
-      --bg: #080b0f;
-      --surface: #0e1318;
-      --border: #1e2a35;
-      --accent: #00e5a0;
-      --text: #e4eaf0;
-      --muted: #93a7b8;
+      --bg: #0b0f0e;
+      --surface: #111917;
+      --surface2: #18211e;
+      --border: rgba(52, 211, 153, 0.14);
+      --accent: #34d399;
+      --text: #e2f0eb;
+      --muted: #8aab9c;
     }
     * { box-sizing: border-box; }
     body {
@@ -31,6 +32,17 @@
       border-radius: 14px;
       padding: 2rem;
     }
+    .topbar-links {
+      display: flex;
+      gap: 1rem;
+      margin-bottom: 1.25rem;
+      font-size: 0.85rem;
+    }
+    .topbar-links a {
+      text-decoration: none;
+      color: var(--muted);
+    }
+    .topbar-links a:hover { color: var(--accent); }
     .brand {
       display: flex;
       align-items: center;
@@ -41,10 +53,10 @@
     }
     h1 { font-size: 1.5rem; margin: 0; }
     h2 { font-size: 1.12rem; margin: 1.75rem 0 0.5rem; color: var(--accent); }
-    p, li { color: #d5dfe8; }
+    p, li { color: var(--text); opacity: 0.92; }
     .meta { color: var(--muted); font-size: 0.9rem; margin: 0.25rem 0 0; }
     code {
-      background: #141b22;
+      background: var(--surface2);
       border: 1px solid var(--border);
       border-radius: 5px;
       padding: 0.1rem 0.35rem;
@@ -62,12 +74,17 @@
       border: 1px solid var(--border);
       vertical-align: top;
     }
-    th { background: #141b22; color: var(--text); }
+    th { background: var(--surface2); color: var(--text); }
     a { color: var(--accent); }
   </style>
 </head>
 <body>
   <main>
+    <div class="topbar-links">
+      <a href="./">← Sinduk Portal</a>
+      <a href="./guide/getting-started.html">Docs</a>
+      <a href="./guide/browser-extension.html">Extension Guide</a>
+    </div>
     <div class="brand">
       <img src="logo.svg" alt="Sinduk logo" width="36" height="36" />
       <div>

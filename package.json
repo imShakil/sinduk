@@ -1,0 +1,20 @@
+{
+  "name": "sinduk-docs",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sinduk Developer Portal and Documentation (VitePress)",
+  "scripts": {
+    "docs:prebuild": "node scripts/prepare_docs.mjs",
+    "docs:dev": "npm run docs:prebuild && vitepress dev docs",
+    "docs:build": "npm run docs:prebuild && vitepress build docs",
+    "docs:preview": "vitepress preview docs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imShakil/sinduk.git"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "vitepress": "^1.6.4"
+  }
+}
