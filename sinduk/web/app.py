@@ -16,6 +16,9 @@ from datetime import datetime
 from urllib.parse import urlparse
 import requests as http_requests  # type: ignore
 from ..core.identity import _b64u_encode, create_recovery_identity, decode_sinduk_id
+from ..envops import clone_vault_secrets, compute_label_diff, format_env_template
+from ..exporters import _safe_env_key
+from ..importers import parse_env
 from ..master_rekey import RekeyError, probe_master_key
 from ..send import build_send_url, encrypt_send_payload
 from ..store import MasterKeyError, SecretStore, _get_master_check_path, MASTER_CHECK_PLAINTEXT
@@ -1367,10 +1370,150 @@ def _register_vault_routes(app, store, vault_manager, require_auth):
     """Register all vault/team API endpoints."""
     _register_identity_routes(app, store, require_auth)
     _register_vault_crud_routes(app, store, vault_manager, require_auth)
+    _register_project_and_env_routes(app, store, vault_manager, require_auth)
     _register_vault_secrets_routes(app, store, vault_manager, require_auth)
     _register_vault_members_routes(app, store, vault_manager, require_auth)
     _register_vault_inbox_routes(app, store, vault_manager, require_auth)
     _register_vault_audit_routes(app, vault_manager, require_auth)
+
+
+def _parse_project_envs_param(raw_envs) -> list[str]:
+    if isinstance(raw_envs, list):
+        envs = [str(e).strip().lower() for e in raw_envs if str(e).strip()]
+    elif isinstance(raw_envs, str):
+        envs = [e.strip().lower() for e in raw_envs.split(",") if e.strip()]
+    else:
+        envs = []
+    return envs or ["dev", "staging", "prod"]
+
+
+def _parse_label_filter_set(raw) -> set[str]:
+    if isinstance(raw, list):
+        return {str(item).strip() for item in raw if str(item).strip()}
+    if isinstance(raw, str):
+        return {item.strip() for item in raw.split(",") if item.strip()}
+    return set()
+
+
+def _register_create_project_route(app, store, vault_manager, require_auth):
+    @app.route("/api/projects", methods=["POST"])
+    @require_auth
+    def create_project_route():
+        try:
+            data = request.get_json(silent=True) or {}
+            name = str(data.get("name") or "").strip().lower()
+            description = str(data.get("description") or "").strip()
+            if not name:
+                return jsonify({"error": "Project name is required"}), 400
+            if not get_user_identity():
+                return jsonify({"reason": "no_identity", "error": "Create your identity first."}), 400
+            envs = _parse_project_envs_param(data.get("envs"))
+            created = vault_manager.create_project(name, envs=envs, description=description, master_fernet=store.fernet)
+            from ..sync_client import auto_push_vault
+
+            for meta in created:
+                auto_push_vault(meta["name"], store.fernet)
+            return jsonify({"success": True, "project": name, "vaults": created}), 201
+        except (ValueError, RuntimeError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error("Error creating project: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_env_diff_route(app, vault_manager, require_auth):
+    @app.route("/api/env/diff", methods=["POST"])
+    @require_auth
+    def env_diff_route():
+        try:
+            data = request.get_json(silent=True) or {}
+            vault_a = str(data.get("vault_a") or "").strip()
+            vault_b = str(data.get("vault_b") or "").strip()
+            env_content = data.get("env_content")
+            if not vault_a:
+                return jsonify({"error": "Source vault is required"}), 400
+            rows_a = vault_manager.list_secrets(vault_a)
+            if env_content is not None:
+                entries_b = parse_env(str(env_content))
+                keys_a = [_safe_env_key(r[1]) for r in rows_a]
+                keys_b = [_safe_env_key(e.label) for e in entries_b]
+                label_b = str(data.get("file_name") or ".env").strip() or ".env"
+            else:
+                if not vault_b:
+                    return jsonify({"error": "Target vault or .env file content is required"}), 400
+                rows_b = vault_manager.list_secrets(vault_b)
+                keys_a = [r[1] for r in rows_a]
+                keys_b = [r[1] for r in rows_b]
+                label_b = vault_b
+            return jsonify({"label_a": vault_a, "label_b": label_b, **compute_label_diff(keys_a, keys_b)})
+        except (PermissionError, ValueError, RuntimeError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error("Error computing env diff: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_env_template_route(app, store, vault_manager, require_auth):
+    @app.route("/api/env/template", methods=["POST"])
+    @require_auth
+    def env_template_route():
+        try:
+            data = request.get_json(silent=True) or {}
+            personal = bool(data.get("personal", False))
+            vault_name = str(data.get("vault_name") or "").strip()
+            placeholder = str(data.get("placeholder") or "")
+            if personal or not vault_name:
+                labels = [row[1] for row in store.list_secrets()]
+            else:
+                labels = [row[1] for row in vault_manager.list_secrets(vault_name)]
+            content = format_env_template(labels, placeholder=placeholder)
+            return jsonify({"filename": ".env.example", "content": content, "key_count": len(set(labels))})
+        except (PermissionError, ValueError, RuntimeError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error("Error generating env template: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_env_clone_route(app, store, vault_manager, require_auth):
+    @app.route("/api/env/clone", methods=["POST"])
+    @require_auth
+    def env_clone_route():
+        try:
+            data = request.get_json(silent=True) or {}
+            src_vault = str(data.get("from_vault") or "").strip()
+            dst_vault = str(data.get("to_vault") or "").strip()
+            if not src_vault or not dst_vault:
+                return jsonify({"error": "Both source and target vaults are required"}), 400
+            dry_run = bool(data.get("dry_run", False))
+            overwrite = bool(data.get("overwrite", False))
+            res = clone_vault_secrets(
+                vault_manager,
+                src_vault,
+                dst_vault,
+                store.fernet,
+                only_set=_parse_label_filter_set(data.get("only")),
+                exclude_set=_parse_label_filter_set(data.get("exclude")),
+                overwrite=overwrite,
+                dry_run=dry_run,
+            )
+            if not dry_run and (res["created"] + res["updated"]) > 0:
+                from ..sync_client import auto_push_vault
+
+                auto_push_vault(dst_vault, store.fernet)
+            return jsonify({"success": True, "dry_run": dry_run, "from_vault": src_vault, "to_vault": dst_vault, **res})
+        except (PermissionError, ValueError, RuntimeError) as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logger.error("Error cloning environment: %s", e)
+            return jsonify({"error": str(e)}), 500
+
+
+def _register_project_and_env_routes(app, store, vault_manager, require_auth):
+    _register_create_project_route(app, store, vault_manager, require_auth)
+    _register_env_diff_route(app, vault_manager, require_auth)
+    _register_env_template_route(app, store, vault_manager, require_auth)
+    _register_env_clone_route(app, store, vault_manager, require_auth)
 
 
 def _register_list_vaults_route(app, vault_manager, require_auth):

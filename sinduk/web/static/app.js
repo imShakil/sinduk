@@ -68,6 +68,7 @@ function bindBackdrops() {
     'identity-backdrop': closeIdentityModal,
     'health-backdrop': closeHealthModal,
     'history-backdrop': closeHistoryModal,
+    'env-tools-backdrop': closeEnvToolsModal,
   };
   for (const [id, close] of Object.entries(closers)) {
     const backdrop = document.getElementById(id);
@@ -154,7 +155,7 @@ async function handleGlobalKeydown(e) {
     const open = {
       view: closeViewModal, edit: closeEditModal, ssh: closeSSHModal, backup: closeBackupModal, env: closeEnvModal,
       'new-vault': closeNewVaultModal, team: closeTeamModal, sync: closeSyncModal, audit: closeAuditModal,
-      identity: closeIdentityModal,
+      identity: closeIdentityModal, 'env-tools': closeEnvToolsModal,
     };
     for (const [name, close] of Object.entries(open)) {
       if (!document.getElementById(`${name}-backdrop`).classList.contains('hidden')) { await close(); return; }
@@ -411,6 +412,23 @@ async function loadVaults() {
   renderVaultFolders();
 }
 
+function _groupVaultsByProject(vaults) {
+  const projects = new Map();
+  const standalone = [];
+  for (const v of vaults) {
+    const slash = v.name.indexOf('/');
+    if (slash > 0) {
+      const project = v.name.slice(0, slash);
+      const env = v.name.slice(slash + 1);
+      if (!projects.has(project)) projects.set(project, []);
+      projects.get(project).push({ ...v, project, env });
+    } else {
+      standalone.push(v);
+    }
+  }
+  return { projects, standalone };
+}
+
 function renderVaultFolders() {
   const grid = document.getElementById('vaults-folder-grid');
   if (!grid) return;
@@ -425,7 +443,34 @@ function renderVaultFolders() {
       <div class="vault-folder-meta">Your private encrypted secrets</div>
     </div>`;
 
-  const vaultCards = S.vaults.map(v => `
+  const { projects, standalone } = _groupVaultsByProject(S.vaults);
+  const projectCards = Array.from(projects.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([projName, envs]) => {
+      const totalSecrets = envs.reduce((acc, item) => acc + (item.secret_count ?? 0), 0);
+      const envChips = envs
+        .slice()
+        .sort((a, b) => a.env.localeCompare(b.env))
+        .map(v => `
+          <button type="button" class="env-chip" data-click="openVaultFolder($id)" data-id="${esc(v.name)}">
+            <span>${esc(v.env)}</span>
+            <span class="env-chip-meta">${v.secret_count ?? 0} · ${esc(v.role)}</span>
+          </button>`)
+        .join('');
+      return `
+        <div class="vault-folder-card vault-project-card" data-project="${esc(projName)}">
+          <div class="vault-folder-top">
+            <span class="vault-folder-icon">${icon('folder')}</span>
+            <button type="button" class="btn btn-ghost btn-xs" data-click="openEnvToolsModalForProject($id)" data-id="${esc(projName)}">${icon('settings')} Envs</button>
+          </div>
+          <div class="vault-folder-name">${esc(projName)}</div>
+          <div class="vault-folder-meta">${envs.length} env${envs.length === 1 ? '' : 's'} · ${totalSecrets} secret${totalSecrets === 1 ? '' : 's'}</div>
+          <div class="project-envs-row">${envChips}</div>
+        </div>`;
+    })
+    .join('');
+
+  const vaultCards = standalone.map(v => `
     <div class="vault-folder-card" data-click="openVaultFolder($id)" data-id="${esc(v.name)}">
       <div class="vault-folder-top">
         <span class="vault-folder-icon">${icon('folder')}</span>
@@ -441,7 +486,7 @@ function renderVaultFolders() {
       ${icon('plus')} <span>New vault</span>
     </button>`;
 
-  grid.innerHTML = personalCard + vaultCards + newCard;
+  grid.innerHTML = personalCard + projectCards + vaultCards + newCard;
   updateExplorerVisibility();
 }
 
@@ -531,6 +576,7 @@ function updateExplorerVisibility() {
     }
     actions?.classList.remove('hidden');
     if (inboxBtn) inboxBtn.classList.toggle('hidden', !S.currentVault);
+    document.getElementById('env-tools-btn')?.classList.toggle('hidden', !S.currentVault && S.vaults.length === 0);
   }
   applyWriteRoleState();
 }
@@ -557,8 +603,22 @@ function setViewMode(mode) {
 function renderVaultSelect() {
   const sel = document.getElementById('vault-select');
   if (!sel) return;
-  sel.innerHTML = '<option value="">Personal Store</option>' +
-    S.vaults.map(v => `<option value="${esc(v.name)}" ${S.currentVault === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.role)})</option>`).join('');
+  const { projects, standalone } = _groupVaultsByProject(S.vaults);
+  const standaloneHtml = standalone
+    .map(v => `<option value="${esc(v.name)}" ${S.currentVault === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.role)})</option>`)
+    .join('');
+  const projectsHtml = Array.from(projects.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([projName, envs]) => `
+      <optgroup label="Project: ${esc(projName)}">
+        ${envs
+          .slice()
+          .sort((a, b) => a.env.localeCompare(b.env))
+          .map(v => `<option value="${esc(v.name)}" ${S.currentVault === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.role)})</option>`)
+          .join('')}
+      </optgroup>`)
+    .join('');
+  sel.innerHTML = '<option value="">Personal Store</option>' + standaloneHtml + projectsHtml;
 
   const badgeRow = document.getElementById('vault-badge-row');
   const roleBadge = document.getElementById('vault-role-badge');
@@ -2783,7 +2843,12 @@ function showToast(msg, type = 'success') {
 // Vault Creation (Phase 3)
 // ------------------------------------------------------------------
 function openNewVaultModal() {
-  for (const id of ['new-vault-name', 'new-vault-desc', 'get-vault-name']) document.getElementById(id).value = '';
+  for (const id of ['new-vault-name', 'new-vault-desc', 'new-project-name', 'new-project-desc', 'get-vault-name']) {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  }
+  const envsEl = document.getElementById('new-project-envs');
+  if (envsEl) envsEl.value = 'dev, staging, prod';
   show('new-vault-backdrop');
   pickVaultTab('create', document.getElementById('vault-tab-create'));
 }
@@ -2791,12 +2856,38 @@ function openNewVaultModal() {
 function pickVaultTab(panel, btn) {
   hide('new-vault-error');
   switchTab('vault', panel, btn);
-  document.getElementById('new-vault-submit').textContent = panel === 'get' ? 'Get vault' : 'Create vault';
-  document.getElementById(panel === 'get' ? 'get-vault-name' : 'new-vault-name').focus();
+  const labels = { get: 'Get vault', project: 'Create project', create: 'Create vault' };
+  document.getElementById('new-vault-submit').textContent = labels[panel] || 'Create vault';
+  const focusIds = { get: 'get-vault-name', project: 'new-project-name', create: 'new-vault-name' };
+  document.getElementById(focusIds[panel] || 'new-vault-name').focus();
 }
 
 function submitNewVault() {
-  return document.getElementById('vault-panel-get').classList.contains('active') ? getSharedVault() : doCreateVault();
+  if (document.getElementById('vault-panel-get')?.classList.contains('active')) return getSharedVault();
+  if (document.getElementById('vault-panel-project')?.classList.contains('active')) return doCreateProject();
+  return doCreateVault();
+}
+
+async function doCreateProject() {
+  const name = val('new-project-name').toLowerCase();
+  const envs = val('new-project-envs') || 'dev, staging, prod';
+  const description = val('new-project-desc');
+  if (!name) return showMsg('new-vault-error', 'error', 'Project name is required.');
+  hide('new-vault-error');
+
+  const res = await api('POST', '/api/projects', { name, envs, description });
+  if (res?.reason === 'no_identity') {
+    return askForIdentity('Create your identity first; project vaults are signed with it.');
+  }
+  if (res?.success) {
+    closeNewVaultModal();
+    await loadVaults();
+    const first = res.vaults?.[0]?.name;
+    if (first) await openVaultFolder(first);
+    showToast(`Project '${name}' created (${res.vaults?.length || 0} envs)!`);
+  } else {
+    showMsg('new-vault-error', 'error', res?.error || 'Failed to create project.');
+  }
 }
 
 function closeNewVaultModal() { hide('new-vault-backdrop'); }
@@ -3374,4 +3465,147 @@ function showMsg(id, type, text) {
   el.className = `alert alert-${type}`;
   el.textContent = text;
   el.classList.remove('hidden');
+}
+
+// ------------------------------------------------------------------
+// Environment Tools (Diff, Clone, .env.example Template — Phase W2)
+// ------------------------------------------------------------------
+function _populateEnvToolSelects(defaultVaultA = '', defaultVaultB = '') {
+  const vaultOpts = S.vaults.map(v => `<option value="${esc(v.name)}">${esc(v.name)}</option>`).join('');
+  for (const id of ['env-diff-a', 'env-diff-b', 'env-clone-from', 'env-clone-to']) {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = vaultOpts || '<option value="">No team vaults</option>';
+  }
+  const tplEl = document.getElementById('env-tpl-vault');
+  if (tplEl) {
+    tplEl.innerHTML = '<option value="">Personal Store</option>' + vaultOpts;
+    if (S.currentVault) tplEl.value = S.currentVault;
+  }
+  const setIfPresent = (id, valName) => {
+    const el = document.getElementById(id);
+    if (el && valName && S.vaults.some(v => v.name === valName)) el.value = valName;
+  };
+  setIfPresent('env-diff-a', defaultVaultA || S.currentVault);
+  setIfPresent('env-diff-b', defaultVaultB || S.vaults.find(v => v.name !== (defaultVaultA || S.currentVault))?.name || '');
+  setIfPresent('env-clone-from', defaultVaultA || S.currentVault);
+  setIfPresent('env-clone-to', defaultVaultB || S.vaults.find(v => v.name !== (defaultVaultA || S.currentVault))?.name || '');
+}
+
+function openEnvToolsModalForProject(projectName) {
+  const envs = S.vaults.filter(v => v.name.startsWith(`${projectName}/`)).map(v => v.name).sort();
+  return openEnvToolsModal(envs[0] || '', envs[1] || '');
+}
+
+function openEnvToolsModal(defaultVaultA = '', defaultVaultB = '') {
+  hide('env-tools-msg');
+  document.getElementById('env-diff-result').innerHTML = '';
+  document.getElementById('env-clone-result').innerHTML = '';
+  document.getElementById('env-tpl-output').value = '';
+  _populateEnvToolSelects(defaultVaultA, defaultVaultB);
+  show('env-tools-backdrop');
+}
+
+function closeEnvToolsModal() {
+  hide('env-tools-backdrop');
+}
+
+async function runEnvDiff() {
+  hide('env-tools-msg');
+  const vaultA = document.getElementById('env-diff-a')?.value || '';
+  const vaultB = document.getElementById('env-diff-b')?.value || '';
+  const envText = document.getElementById('env-diff-file-text')?.value || '';
+  if (!vaultA) return showMsg('env-tools-msg', 'error', 'Create at least one vault to compare.');
+
+  const payload = envText.trim()
+    ? { vault_a: vaultA, env_content: envText, file_name: '.env' }
+    : { vault_a: vaultA, vault_b: vaultB };
+  const res = await api('POST', '/api/env/diff', payload);
+  if (!res || res.error) return showMsg('env-tools-msg', 'error', res?.error || 'Diff failed.');
+
+  const listItems = (items, cls, prefix) =>
+    items.length
+      ? items.map(k => `<li class="${cls}">${prefix} ${esc(k)}</li>`).join('')
+      : '<li class="muted">(none)</li>';
+
+  document.getElementById('env-diff-result').innerHTML = `
+    <div class="env-diff-grid">
+      <div class="env-diff-col">
+        <h5>Only in ${esc(res.label_a)} (${res.missing_in_b.length})</h5>
+        <ul class="env-diff-list">${listItems(res.missing_in_b, 'env-diff-rem', '-')}</ul>
+      </div>
+      <div class="env-diff-col">
+        <h5>Only in ${esc(res.label_b)} (${res.missing_in_a.length})</h5>
+        <ul class="env-diff-list">${listItems(res.missing_in_a, 'env-diff-add', '+')}</ul>
+      </div>
+      <div class="env-diff-col">
+        <h5>Common (${res.common.length})</h5>
+        <ul class="env-diff-list">${listItems(res.common, 'env-diff-eq', '=')}</ul>
+      </div>
+    </div>`;
+}
+
+async function runEnvClone(dryRun) {
+  hide('env-tools-msg');
+  const fromVault = document.getElementById('env-clone-from')?.value || '';
+  const toVault = document.getElementById('env-clone-to')?.value || '';
+  const only = val('env-clone-only');
+  const exclude = val('env-clone-exclude');
+  const overwrite = document.getElementById('env-clone-overwrite')?.checked || false;
+  if (!fromVault || !toVault) return showMsg('env-tools-msg', 'error', 'Select both source and target vaults.');
+
+  const res = await api('POST', '/api/env/clone', {
+    from_vault: fromVault,
+    to_vault: toVault,
+    only,
+    exclude,
+    overwrite,
+    dry_run: Boolean(dryRun),
+  });
+  if (!res?.success) return showMsg('env-tools-msg', 'error', res?.error || 'Clone failed.');
+
+  const prefix = dryRun ? 'Dry run preview' : 'Cloned';
+  const summary = `${prefix}: ${res.created} create, ${res.updated} update, ${res.skipped} skip.`;
+  const rows = (res.actions || [])
+    .map(a => `<li><code>${esc(a.action.toUpperCase())}</code> ${esc(a.label)}</li>`)
+    .join('');
+  document.getElementById('env-clone-result').innerHTML = `
+    <div class="alert alert-info">${esc(summary)}</div>
+    ${rows ? `<ul class="env-diff-list" style="margin-top:.5rem">${rows}</ul>` : ''}`;
+
+  if (!dryRun) {
+    showToast(summary);
+    await loadVaults();
+    if (S.currentVault === toVault) await loadSecrets();
+  }
+}
+
+async function generateEnvTemplate() {
+  hide('env-tools-msg');
+  const vaultName = document.getElementById('env-tpl-vault')?.value || '';
+  const placeholder = document.getElementById('env-tpl-placeholder')?.value || '';
+  const res = await api('POST', '/api/env/template', {
+    vault_name: vaultName,
+    personal: !vaultName,
+    placeholder,
+  });
+  if (!res || res.error) return showMsg('env-tools-msg', 'error', res?.error || 'Could not generate template.');
+  document.getElementById('env-tpl-output').value = res.content || '';
+}
+
+async function copyEnvTemplate() {
+  const txt = document.getElementById('env-tpl-output')?.value || '';
+  if (!txt) return showToast('Generate a template first', 'error');
+  if (await UI.copy(txt)) showToast('.env.example copied to clipboard');
+}
+
+function downloadEnvTemplate() {
+  const txt = document.getElementById('env-tpl-output')?.value || '';
+  if (!txt) return showToast('Generate a template first', 'error');
+  const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '.env.example';
+  a.click();
+  URL.revokeObjectURL(url);
 }

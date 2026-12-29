@@ -112,3 +112,88 @@ def resolve_env_interpolation(
     for key in values:
         _resolve_single_key(key, values, fb, memo, [], strict=strict)
     return memo
+
+
+def compute_label_diff(keys_a: Iterable[str], keys_b: Iterable[str]) -> dict[str, list[str]]:
+    """Compare two sets of secret labels without inspecting or returning values."""
+    set_a = set(keys_a)
+    set_b = set(keys_b)
+    return {
+        "missing_in_b": sorted(set_a - set_b),
+        "missing_in_a": sorted(set_b - set_a),
+        "common": sorted(set_a & set_b),
+    }
+
+
+def _clone_secret_row(
+    vm,
+    src_vault: str,
+    dst_vault: str,
+    row: tuple,
+    existing_ids: dict[str, str],
+    fernet,
+    *,
+    only_set: set[str],
+    exclude_set: set[str],
+    overwrite: bool,
+    dry_run: bool,
+    counts: dict[str, int],
+    actions: list[dict[str, str]],
+) -> None:
+    sid, label, stype, _by, _c, _u = row
+    if (only_set and label not in only_set) or label in exclude_set:
+        return
+    data = vm.get_secret_by_id(src_vault, sid, fernet)
+    if not data:
+        return
+    if label in existing_ids:
+        if not overwrite:
+            counts["skipped"] += 1
+            actions.append({"label": label, "action": "skip"})
+            return
+        counts["updated"] += 1
+        actions.append({"label": label, "action": "update"})
+        if not dry_run:
+            vm.update_secret(dst_vault, existing_ids[label], data["secret"], fernet)
+        return
+    counts["created"] += 1
+    actions.append({"label": label, "action": "create"})
+    if not dry_run:
+        vm.save_secret(dst_vault, label, data["secret"], stype, fernet)
+
+
+def clone_vault_secrets(
+    vm,
+    src_vault: str,
+    dst_vault: str,
+    fernet,
+    *,
+    only_set: set[str] | None = None,
+    exclude_set: set[str] | None = None,
+    overwrite: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Clone secrets from src_vault into dst_vault and return counts plus label-only actions."""
+    if src_vault == dst_vault:
+        raise ValueError("Source and target vaults must be different.")
+    src_rows = vm.list_secrets(src_vault)
+    dst_rows = vm.list_secrets(dst_vault)
+    existing_ids = {row[1]: row[0] for row in dst_rows}
+    counts = {"created": 0, "updated": 0, "skipped": 0}
+    actions: list[dict[str, str]] = []
+    for row in src_rows:
+        _clone_secret_row(
+            vm,
+            src_vault,
+            dst_vault,
+            row,
+            existing_ids,
+            fernet,
+            only_set=only_set or set(),
+            exclude_set=exclude_set or set(),
+            overwrite=overwrite,
+            dry_run=dry_run,
+            counts=counts,
+            actions=actions,
+        )
+    return {**counts, "actions": actions}

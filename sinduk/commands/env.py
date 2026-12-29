@@ -15,6 +15,7 @@ from ..core.crypto import decrypt_record_aead, unwrap_vault_key_with_private_key
 from ..core.identity import _b64u_decode, create_machine_identity, get_machine_identity_from_env
 from ..decorators import master_password_required
 from ..envops import (
+    clone_vault_secrets,
     extract_injectable_value,
     format_env_template,
     parse_env_file,
@@ -291,39 +292,6 @@ def _parse_csv_filter(raw: str) -> set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
-def _clone_single_secret(
-    vm: VaultManager,
-    src_vault: str,
-    dst_vault: str,
-    row: tuple,
-    existing_ids: dict[str, str],
-    fernet,
-    *,
-    only_set: set[str],
-    exclude_set: set[str],
-    overwrite: bool,
-    dry_run: bool,
-    counts: dict[str, int],
-) -> None:
-    sid, label, stype, _by, _c, _u = row
-    if (only_set and label not in only_set) or label in exclude_set:
-        return
-    data = vm.get_secret_by_id(src_vault, sid, fernet)
-    if not data:
-        return
-    if label in existing_ids:
-        if not overwrite:
-            counts["skipped"] += 1
-            return
-        counts["updated"] += 1
-        if not dry_run:
-            vm.update_secret(dst_vault, existing_ids[label], data["secret"], fernet)
-        return
-    counts["created"] += 1
-    if not dry_run:
-        vm.save_secret(dst_vault, label, data["secret"], stype, fernet)
-
-
 @env.command("clone")
 @click.argument("project_name", required=False, default=None)
 @click.argument("from_env", required=False, default=None)
@@ -346,31 +314,19 @@ def env_clone(project_name, from_env, to_env, from_vault, to_vault, only, exclud
 
     fernet = SecretStore().require_fernet()
     vm = VaultManager()
-    only_set = _parse_csv_filter(only)
-    exclude_set = _parse_csv_filter(exclude)
-
     try:
-        src_rows = vm.list_secrets(src_vault)
-        dst_rows = vm.list_secrets(dst_vault)
-    except (ValueError, PermissionError, RuntimeError) as e:
-        raise click.ClickException(str(e))
-
-    existing_ids = {row[1]: row[0] for row in dst_rows}
-    counts = {"created": 0, "updated": 0, "skipped": 0}
-    for row in src_rows:
-        _clone_single_secret(
+        counts = clone_vault_secrets(
             vm,
             src_vault,
             dst_vault,
-            row,
-            existing_ids,
             fernet,
-            only_set=only_set,
-            exclude_set=exclude_set,
+            only_set=_parse_csv_filter(only),
+            exclude_set=_parse_csv_filter(exclude),
             overwrite=overwrite,
             dry_run=dry_run,
-            counts=counts,
         )
+    except (ValueError, PermissionError, RuntimeError) as e:
+        raise click.ClickException(str(e))
 
     prefix = "🔍 Dry run" if dry_run else "✅ Cloned"
     click.echo(
