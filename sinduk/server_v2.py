@@ -377,6 +377,9 @@ class SyncServerV2Store:
     def set_org_role(self, principal_id: str, org_role: str) -> dict:
         return self.meta.set_org_role(principal_id, org_role)
 
+    def set_principal_sinduk_user_id(self, principal_id: str, sinduk_user_id: str) -> dict:
+        return self.meta.set_principal_sinduk_user_id(principal_id, sinduk_user_id)
+
     def grant_vault_acl(self, vault_id: str, principal_id: str, perm: str) -> dict:
         return self.meta.grant_vault_acl(vault_id, principal_id, perm)
 
@@ -690,6 +693,9 @@ class SyncServerV2Store:
 
     def list_vault_requests(self, vault_id: str, status: str | None = None) -> list[dict]:
         return self.meta.list_vault_requests(vault_id, status=status)
+
+    def list_all_requests(self, status: str | None = None) -> dict[str, list[dict]]:
+        return self.meta.list_all_requests(status=status)
 
     def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict:
         return self.meta.resolve_vault_request(vault_id, request_id, status, resolved_by)
@@ -1155,37 +1161,63 @@ def _handle_bind_principal_email(store: SyncServerV2Store, principal_id: str):
     return jsonify({"principal": updated}), 200
 
 
+def _validate_principal_patch_permissions(
+    store: SyncServerV2Store,
+    identity: AuthIdentity,
+    principal_id: str,
+    target: dict | None,
+    org_role: str | None,
+):
+    if target is not None and target["org_role"] in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": "Only the owner can change an owner's or org admin's role"}), 403
+    if org_role is None:
+        return None
+    if org_role in ("owner", "org_admin") and identity.org_role != "owner":
+        return jsonify({"error": _ERR_OWNER_ONLY_ROLE}), 403
+    if target is not None and target["org_role"] == "owner" and org_role != "owner":
+        owners = [p for p in store.list_principals() if p["org_role"] == "owner" and p["active"]]
+        if [p["id"] for p in owners] == [principal_id]:
+            return jsonify({"error": "This is the only owner. Make someone else an owner first."}), 409
+    return None
+
+
 def _handle_update_principal_role(store: SyncServerV2Store, principal_id: str):
     identity: AuthIdentity = g.v2_identity
     if not _can_manage_org_principals(identity):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
 
     data = request.get_json(silent=True) or {}
-    org_role = str(data.get("org_role", "")).strip()
-    if org_role in ("owner", "org_admin") and identity.org_role != "owner":
-        return jsonify({"error": _ERR_OWNER_ONLY_ROLE}), 403
+    has_role = "org_role" in data
+    has_sdk_id = "sinduk_user_id" in data
+    org_role = str(data.get("org_role", "")).strip() if has_role or not has_sdk_id else None
     target = store.get_principal(principal_id)
-    if target is not None and target["org_role"] in ("owner", "org_admin") and identity.org_role != "owner":
-        return jsonify({"error": "Only the owner can change an owner's or org admin's role"}), 403
-    if target is not None and target["org_role"] == "owner" and org_role != "owner":
-        owners = [p for p in store.list_principals() if p["org_role"] == "owner" and p["active"]]
-        if [p["id"] for p in owners] == [principal_id]:
-            return jsonify({"error": "This is the only owner. Make someone else an owner first."}), 409
+
+    err = _validate_principal_patch_permissions(store, identity, principal_id, target, org_role)
+    if err is not None:
+        return err
 
     try:
-        updated = store.set_org_role(principal_id, org_role)
+        updated = None
+        if org_role is not None:
+            updated = store.set_org_role(principal_id, org_role)
+            store.log_audit(
+                "org.principal.role", "_org", identity.token_label, identity.principal_id, f"{principal_id}:{org_role}"
+            )
+        if has_sdk_id:
+            sdk_id = str(data.get("sinduk_user_id") or "").strip()
+            updated = store.set_principal_sinduk_user_id(principal_id, sdk_id)
+            store.log_audit(
+                "org.principal.sinduk_id",
+                "_org",
+                identity.token_label,
+                identity.principal_id,
+                f"{principal_id}:{sdk_id}",
+            )
     except (ValueError, TransportError) as e:
         return jsonify({"error": str(e)}), 400
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
 
-    store.log_audit(
-        "org.principal.role",
-        "_org",
-        identity.token_label,
-        identity.principal_id,
-        f"{principal_id}:{org_role}",
-    )
     return jsonify({"principal": updated}), 200
 
 
@@ -1508,6 +1540,13 @@ def _handle_create_vault_request(store: SyncServerV2Store):
     return jsonify({"request": req}), 201
 
 
+def _handle_list_all_requests(store: SyncServerV2Store):
+    if not _can_read_org_metadata(g.v2_identity):
+        return jsonify({"error": _ERR_FORBIDDEN}), 403
+    status = (request.args.get("status") or "").strip() or None
+    return jsonify(store.list_all_requests(status=status))
+
+
 def _handle_list_vault_requests(store: SyncServerV2Store, vault_id: str):
     identity: AuthIdentity = g.v2_identity
     if not (_can_read_org_metadata(identity) or _can_manage_vault_acl(store, vault_id, identity)):
@@ -1656,6 +1695,11 @@ def _register_org_v2_routes(app: Flask, store: SyncServerV2Store, require_auth) 
     @require_auth
     def complete_offboarding_route(principal_id: str):
         return _handle_complete_offboarding(store, principal_id)
+
+    @app.route("/api/v2/org/requests", methods=["GET"])
+    @require_auth
+    def list_all_requests_route():
+        return _handle_list_all_requests(store)
 
     @app.route("/api/v2/org/requests", methods=["POST"])
     @require_auth

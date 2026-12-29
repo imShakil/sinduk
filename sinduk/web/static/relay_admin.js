@@ -3,6 +3,7 @@
 let adminToken = "";
 let cachedAudit = [];
 let cachedPeople = [];
+let cachedAcls = [];
 let me = {};
 
 function showBanner(kind, message) {
@@ -89,23 +90,30 @@ async function api(path, opts = {}) {
 function principalNameCell(x) {
   const td = document.createElement("td");
   td.append(UI.el("div", { textContent: x.name || "" }));
-  if (x.email || x.idp_issuer) {
-    const bits = [];
-    if (x.email) bits.push(x.email);
-    if (x.idp_issuer) {
-      bits.push(String(x.idp_issuer).includes("accounts.google.com") ? "Google verified" : "SSO verified");
-    }
+  const bits = [];
+  if (x.email) bits.push(x.email);
+  if (x.idp_issuer) {
+    bits.push(String(x.idp_issuer).includes("accounts.google.com") ? "Google verified" : "SSO verified");
+  }
+  if (x.sinduk_user_id) {
+    bits.push(x.sinduk_user_id.length > 16 ? x.sinduk_user_id.slice(0, 14) + "…" : x.sinduk_user_id);
+  }
+  if (bits.length) {
     td.append(UI.el("div", { className: "sub-meta", textContent: bits.join(" · ") }));
   }
   return td;
 }
 
-function principalActionsCell(x, canOffboard, canSetPassword) {
+function principalActionsCell(x, canOffboard, canManagePrincipal, canSetPassword) {
   const td = document.createElement("td");
   const wrap = document.createElement("div");
   wrap.className = "row-actions";
   if (canSetPassword(x)) {
     wrap.append(UI.button("Password", "btn-ghost btn-xs", () => setPrincipalPassword(x)));
+  }
+  if (canManagePrincipal(x)) {
+    wrap.append(UI.button("Role", "btn-ghost btn-xs", () => editPrincipalRole(x)));
+    wrap.append(UI.button("Email / SSO", "btn-ghost btn-xs", () => editPrincipalEmail(x)));
   }
   if (canOffboard(x)) {
     wrap.append(UI.button("Offboard", "btn-danger btn-xs", () => offboard(x)));
@@ -207,7 +215,9 @@ function renderAudit() {
 
 function renderPrincipals(principals, acls, canManage) {
   const byVaults = (id) => acls.filter((x) => x.principal_id === id).map((x) => x.vault_id).sort(byName).join(", ");
-  const canOffboard = (x) => canManage && x.active && x.org_role !== "owner" && (x.org_role !== "org_admin" || me.org_role === "owner");
+  const isEditableTarget = (x) => canManage && x.active && ((x.org_role !== "owner" && x.org_role !== "org_admin") || me.org_role === "owner");
+  const canOffboard = (x) => isEditableTarget(x) && x.org_role !== "owner";
+  const canManagePrincipal = (x) => isEditableTarget(x);
   const canSetPassword = (x) => x.active && x.kind === "person" && (
     x.id === me.principal_id || me.org_role === "owner" || (me.org_role === "org_admin" && x.org_role !== "owner" && x.org_role !== "org_admin")
   );
@@ -224,34 +234,56 @@ function renderPrincipals(principals, acls, canManage) {
         textCell(byVaults(x.id) || "None"),
         badgeCell(x.active ? "active" : "inactive", x.active ? "Active" : "Offboarded"),
         idCell(x.id),
-        principalActionsCell(x, canOffboard, canSetPassword),
+        principalActionsCell(x, canOffboard, canManagePrincipal, canSetPassword),
       ])
     )
   );
 }
 
-function renderOffboarding(offboarding) {
+function offboardingStatusCell(x) {
+  const td = document.createElement("td");
+  const vaults = x.vaults || [];
+  const proven = vaults.filter((v) => v.removal_verified).length;
+  const span = UI.el("span", {
+    className: "badge " + (BADGES[x.status] || "badge-bad"),
+    textContent: `${OFFBOARDING[x.status] || x.status} · ${proven} of ${vaults.length} vaults proven`,
+  });
+  td.append(span);
+  if (vaults.length) {
+    const pills = UI.el("div", { className: "proof-list" });
+    for (const v of vaults) {
+      pills.append(UI.el("span", {
+        className: v.removal_verified ? "proof-pill verified" : "proof-pill",
+        textContent: `${v.vault_id}: ${v.removal_verified ? "verified" : "pending"}`,
+      }));
+    }
+    td.append(pills);
+  }
+  return td;
+}
+
+function renderOffboarding(offboarding, canManage) {
   const body = document.getElementById("offboardingBody");
   if (!offboarding.length) {
     body.replaceChildren(emptyRow(5, "No offboarding records."));
     return;
   }
   body.replaceChildren(
-    ...offboarding.map((x) => {
-      const proven = (x.vaults || []).filter((v) => v.removal_verified).length;
-      const total = (x.vaults || []).length;
-      return makeRow([
+    ...offboarding.map((x) =>
+      makeRow([
         textCell(x.name),
-        badgeCell(x.status, `${OFFBOARDING[x.status] || x.status} · ${proven} of ${total} vaults proven`),
+        offboardingStatusCell(x),
         timeCell(x.requested_at),
         idCell(x.principal_id),
-        x.status === "pending" ? actionCell("Finish", "btn-ghost", () => completeOffboard(x.principal_id)) : textCell(""),
-      ]);
-    })
+        x.status === "pending" && canManage
+          ? actionCell("Finish", "btn-ghost", () => completeOffboard(x.principal_id))
+          : textCell(""),
+      ])
+    )
   );
 }
 
-function renderDevices(devices) {
+function renderDevices(devices, canManage) {
   const body = document.getElementById("devicesBody");
   if (!body) return;
   if (!devices.length) {
@@ -265,13 +297,13 @@ function renderDevices(devices) {
         badgeCell(x.status, x.status === "active" ? "Active" : "Revoked"),
         idCell(x.id),
         textCell(x.fingerprint, true),
-        x.status === "active" ? actionCell("Revoke", "btn-danger", () => revokeDevice(x)) : textCell(""),
+        x.status === "active" && canManage ? actionCell("Revoke", "btn-danger", () => revokeDevice(x)) : textCell(""),
       ])
     )
   );
 }
 
-function renderAcls(acls) {
+function renderAcls(acls, canManage) {
   const body = document.getElementById("aclBody");
   if (!acls.length) {
     body.replaceChildren(emptyRow(4, "No one has access to a vault yet."));
@@ -283,7 +315,56 @@ function renderAcls(acls) {
         textCell(x.vault_id, true),
         textCell(x.principal_name || x.principal_id),
         textCell(PERMS[x.perm] || x.perm),
-        actionCell("Revoke", "btn-danger", () => revokeAcl(x)),
+        canManage ? actionCell("Revoke", "btn-danger", () => revokeAcl(x)) : textCell(""),
+      ])
+    )
+  );
+}
+
+function requestActionsCell(item, canManage) {
+  const td = document.createElement("td");
+  if (!canManage || item.status !== "pending") return td;
+  const wrap = UI.el("div", { className: "row-actions" });
+  wrap.append(
+    UI.button("Approve", "btn-ghost btn-xs", () => resolveRelayRequest(item, "approved")),
+    UI.button("Reject", "btn-danger btn-xs", () => resolveRelayRequest(item, "rejected"))
+  );
+  td.append(wrap);
+  return td;
+}
+
+function renderRequests(reqData, canManage) {
+  const body = document.getElementById("requestsBody");
+  if (!body) return;
+  const joinReqs = (reqData.join_requests || []).map((r) => ({
+    ...r,
+    _kind: "join",
+    _kindLabel: "Join invite",
+    _subject: `${r.requester_name || r.requester_user_id}`,
+  }));
+  const vaultReqs = (reqData.vault_requests || []).map((r) => ({
+    ...r,
+    _kind: "vault",
+    _kindLabel: r.action === "remove_member" ? "Remove member" : "Add member",
+    _subject: `${r.subject_name || r.subject_user_id}`,
+  }));
+  const combined = [...joinReqs, ...vaultReqs].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+  const cntEl = document.getElementById("cntRequests");
+  if (cntEl) cntEl.textContent = String(combined.filter((r) => r.status === "pending").length);
+  if (!combined.length) {
+    body.replaceChildren(emptyRow(6, "No vault requests."));
+    return;
+  }
+  const statusBadges = { pending: "pending", approved: "active", rejected: "revoked" };
+  body.replaceChildren(
+    ...combined.map((item) =>
+      makeRow([
+        textCell(item._kindLabel),
+        textCell(item.vault_id, true),
+        textCell(item._subject),
+        badgeCell(statusBadges[item.status] || "pending", item.status),
+        timeCell(item.created_at),
+        requestActionsCell(item, canManage),
       ])
     )
   );
@@ -292,12 +373,13 @@ function renderAcls(acls) {
 async function refreshAll() {
   if (!adminToken) return;
   try {
-    const [who, p, o, d, a, tk, wh, au] = await Promise.all([
+    const [who, p, o, d, a, rq, tk, wh, au] = await Promise.all([
       api("/api/v2/auth/verify"),
       api("/api/v2/org/principals"),
       api("/api/v2/org/offboarding"),
       api("/api/v2/org/devices"),
       api("/api/v2/org/acl"),
+      api("/api/v2/org/requests"),
       api("/api/v2/org/tokens"),
       api("/api/v2/org/webhooks"),
       api("/api/v2/org/audit?limit=100"),
@@ -308,6 +390,7 @@ async function refreshAll() {
     const offboarding = o.offboarding || [];
     const devices = d.devices || [];
     const acls = a.acl || [];
+    cachedAcls = acls;
     const tokens = tk.tokens || [];
     const webhooks = wh.webhooks || [];
     cachedAudit = au.audit || [];
@@ -330,9 +413,10 @@ async function refreshAll() {
     document.getElementById("cntAudit").textContent = String(cachedAudit.length);
 
     renderPrincipals(principals, acls, canManage);
-    renderOffboarding(offboarding);
-    renderDevices(devices);
-    renderAcls(acls);
+    renderOffboarding(offboarding, canManage);
+    renderDevices(devices, canManage);
+    renderAcls(acls, canManage);
+    renderRequests(rq, canManage);
     renderTokens(tokens, canManage);
     renderWebhooks(webhooks, canManage);
     renderAudit();
@@ -346,14 +430,40 @@ async function refreshAll() {
     document.getElementById("exportAuditJsonBtn").disabled = true;
     document.getElementById("authCard")?.classList.remove("hidden");
     document.getElementById("logoutBtn")?.classList.add("hidden");
-    showBanner("err", "Failed to load console data: " + err.message);
+    const roleHint = /forbidden/i.test(err.message)
+      ? " (Relay Admin Console requires an owner, org_admin, or auditor role.)"
+      : "";
+    showBanner("err", "Failed to load console data: " + err.message + roleHint);
   }
 }
 
 function setConsolePermissions(canManage) {
-  document.getElementById("addPrincipalBtn").disabled = !canManage;
-  document.getElementById("issueTokenBtn").disabled = !canManage;
-  document.getElementById("addWebhookBtn").disabled = !canManage;
+  const manageControls = [
+    "addPrincipalBtn",
+    "queueReqBtn",
+    "issueTokenBtn",
+    "addWebhookBtn",
+    "registerDeviceBtn",
+    "grantAclBtn",
+    "dId",
+    "dPrincipal",
+    "dFp",
+    "dIssueToken",
+    "aVault",
+    "aPrincipal",
+    "aPerm",
+    "tPrincipal",
+    "tLabel",
+    "tTtl",
+    "tCidrs",
+    "wUrl",
+    "wEvents",
+    "wSecret",
+  ];
+  for (const id of manageControls) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !canManage;
+  }
   document.getElementById("exportAuditCsvBtn").disabled = false;
   document.getElementById("exportAuditJsonBtn").disabled = false;
 }
@@ -512,19 +622,155 @@ async function setPrincipalPassword(principal) {
   } catch (err) { showBanner("err", err.message); }
 }
 
+async function editPrincipalRole(principal) {
+  const result = await UI.openDialog((close) => {
+    const role = UI.el(
+      "select",
+      { id: "editRoleSel" },
+      UI.el("option", { value: "member", textContent: "Member" }),
+      UI.el("option", { value: "machine", textContent: "Machine" }),
+      UI.el("option", { value: "auditor", textContent: "Auditor" })
+    );
+    if (me.org_role === "owner") {
+      role.append(
+        UI.el("option", { value: "org_admin", textContent: "Org admin" }),
+        UI.el("option", { value: "owner", textContent: "Owner" })
+      );
+    }
+    role.value = principal.org_role || "member";
+    const sdkId = UI.el("input", {
+      type: "text",
+      id: "editSdkId",
+      value: principal.sinduk_user_id || "",
+      placeholder: "Optional sdk_… user identity",
+      autocomplete: "off",
+    });
+    const error = UI.el("div", { className: "alert alert-error hidden" });
+    const submit = () => {
+      const cleanSdk = sdkId.value.trim();
+      if (cleanSdk && !cleanSdk.startsWith("sdk_")) {
+        error.textContent = "Sinduk user ID must start with sdk_";
+        error.classList.remove("hidden");
+        return sdkId.focus();
+      }
+      return close({ org_role: role.value, sinduk_user_id: cleanSdk });
+    };
+    return [
+      UI.el("h2", { textContent: `Update role & identity for ${principal.name}` }),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "editRoleSel", textContent: "Organization role" }), role),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "editSdkId", textContent: "Sinduk User ID (optional, for verified offboarding)" }), sdkId),
+      error,
+      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Save", "btn-primary", submit)),
+    ];
+  });
+  if (!result) return;
+  const payload = { org_role: result.org_role };
+  if (result.sinduk_user_id && result.sinduk_user_id !== (principal.sinduk_user_id || "")) {
+    payload.sinduk_user_id = result.sinduk_user_id;
+  }
+  try {
+    await api("/api/v2/org/principals/" + encodeURIComponent(principal.id), {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    showBanner("ok", `Updated ${principal.name}.`);
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+}
+
+async function editPrincipalEmail(principal) {
+  const result = await UI.openDialog((close) => {
+    const emailInput = UI.el("input", {
+      type: "email",
+      id: "editEmailInput",
+      value: principal.email || "",
+      placeholder: "user@example.com (blank to clear)",
+      autocomplete: "email",
+    });
+    const clearIdp = UI.el("input", { type: "checkbox", id: "editClearIdp" });
+    const submit = () => close({ email: emailInput.value.trim(), clear_idp: Boolean(clearIdp.checked) });
+    emailInput.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    return [
+      UI.el("h2", { textContent: `Email & SSO binding for ${principal.name}` }),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "editEmailInput", textContent: "Email address" }), emailInput),
+      UI.el("label", { className: "check-row", htmlFor: "editClearIdp" }, clearIdp, UI.el("span", { textContent: "Clear existing SSO / IdP binding (user re-links on next login)" })),
+      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Save", "btn-primary", submit)),
+    ];
+  });
+  if (!result) return;
+  try {
+    await api("/api/v2/org/principals/" + encodeURIComponent(principal.id) + "/email", {
+      method: "POST",
+      body: JSON.stringify(result),
+    });
+    showBanner("ok", `Updated email / SSO settings for ${principal.name}.`);
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+}
+
 async function offboard(principal) {
   const id = principal.id;
-  const confirmed = await UI.confirm({
-    title: `Offboard ${principal.name}?`,
-    message: "All their relay tokens stop working immediately. This can't be undone; to let them back in, add them again.\n\n"
-      + "A vault admin must then remove them from each vault, which rotates its key.",
-    confirmLabel: "Offboard",
-    danger: true,
+  const defaultVaults = cachedAcls
+    .filter((a) => a.principal_id === id)
+    .map((a) => a.vault_id)
+    .sort(byName)
+    .join(", ");
+  const opts = await UI.openDialog((close) => {
+    const vaultsIn = UI.el("input", {
+      type: "text",
+      id: "offboardVaults",
+      value: defaultVaults,
+      placeholder: "Comma-separated vault IDs (blank = current ACLs)",
+    });
+    const sdkIn = UI.el("input", {
+      type: "text",
+      id: "offboardSdkId",
+      value: principal.sinduk_user_id || "",
+      placeholder: "Optional sdk_… identity for cryptographic removal proof",
+    });
+    const error = UI.el("div", { className: "alert alert-error hidden" });
+    const submit = () => {
+      const cleanSdk = sdkIn.value.trim();
+      if (cleanSdk && !cleanSdk.startsWith("sdk_")) {
+        error.textContent = "Sinduk user ID must start with sdk_";
+        error.classList.remove("hidden");
+        return sdkIn.focus();
+      }
+      const vaultList = vaultsIn.value.split(",").map((s) => s.trim()).filter(Boolean);
+      return close({ vault_ids: vaultList, sinduk_user_id: cleanSdk });
+    };
+    return [
+      UI.el("h2", { textContent: `Offboard ${principal.name}?` }),
+      UI.el("p", {
+        textContent: "All their relay tokens stop working immediately. A vault admin must then push a signed removal and key rotation for each target vault.",
+      }),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "offboardVaults", textContent: "Target vaults" }), vaultsIn),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "offboardSdkId", textContent: "Sinduk User ID (optional)" }), sdkIn),
+      error,
+      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Offboard", "btn-danger", submit)),
+    ];
   });
-  if (!confirmed) return;
+  if (!opts) return;
+  const payload = {};
+  if (opts.vault_ids.length) payload.vault_ids = opts.vault_ids;
+  if (opts.sinduk_user_id) payload.sinduk_user_id = opts.sinduk_user_id;
   try {
-    await api("/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard", { method: "POST" });
+    await api("/api/v2/org/principals/" + encodeURIComponent(id) + "/offboard", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
     showBanner("ok", "Offboarding started (relay access revoked immediately).");
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+}
+
+async function resolveRelayRequest(item, status) {
+  const endpoint = item._kind === "join"
+    ? `/api/v2/vaults/${encodeURIComponent(item.vault_id)}/join-requests/${encodeURIComponent(item.id)}/resolve`
+    : `/api/v2/vaults/${encodeURIComponent(item.vault_id)}/requests/${encodeURIComponent(item.id)}/resolve`;
+  try {
+    await api(endpoint, { method: "POST", body: JSON.stringify({ status }) });
+    showBanner("ok", `Request ${status}.`);
     await refreshAll();
   } catch (err) { showBanner("err", err.message); }
 }
@@ -625,23 +871,28 @@ async function logout() {
   adminToken = "";
   cachedAudit = [];
   cachedPeople = [];
+  cachedAcls = [];
   me = {};
   document.getElementById("tokenInput").value = "";
   document.getElementById("loginPassword").value = "";
+  const dIssueTok = document.getElementById("dIssueToken");
+  if (dIssueTok) dIssueTok.checked = false;
   for (const id of ["statPrincipals", "statOffboarding", "statDevices", "statAcls"]) {
     document.getElementById(id).textContent = "—";
   }
-  for (const id of ["cntPeople", "cntOffboard", "cntDevices", "cntAcls", "cntTokens", "cntWebhooks", "cntAudit"]) {
-    document.getElementById(id).textContent = "0";
+  for (const id of ["cntPeople", "cntOffboard", "cntDevices", "cntAcls", "cntRequests", "cntTokens", "cntWebhooks", "cntAudit"]) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = "0";
   }
-  document.getElementById("issueTokenBtn").disabled = true;
-  document.getElementById("addWebhookBtn").disabled = true;
+  setConsolePermissions(false);
+  renderPickers([]);
   document.getElementById("exportAuditCsvBtn").disabled = true;
   document.getElementById("exportAuditJsonBtn").disabled = true;
   document.getElementById("principalsBody").replaceChildren(emptyRow(6, "Connect with an org admin token to load principals."));
   document.getElementById("offboardingBody").replaceChildren(emptyRow(5, "No offboarding records."));
   document.getElementById("devicesBody").replaceChildren(emptyRow(5, "No registered devices."));
   document.getElementById("aclBody").replaceChildren(emptyRow(4, "No one has access to a vault yet."));
+  document.getElementById("requestsBody")?.replaceChildren(emptyRow(6, "No vault requests loaded."));
   document.getElementById("tokensBody").replaceChildren(emptyRow(8, "No tokens loaded."));
   document.getElementById("webhooksBody").replaceChildren(emptyRow(5, "No webhooks configured."));
   document.getElementById("auditBody").replaceChildren(emptyRow(5, "No matching audit entries."));
@@ -748,7 +999,10 @@ function askNewPerson() {
       UI.el("option", { value: "auditor", textContent: "Auditor: sees this console, changes nothing" })
     );
     if (me.org_role === "owner") {
-      role.append(UI.el("option", { value: "org_admin", textContent: "Org admin: manages people and access" }));
+      role.append(
+        UI.el("option", { value: "org_admin", textContent: "Org admin: manages people and access" }),
+        UI.el("option", { value: "owner", textContent: "Owner: full org control" })
+      );
     }
     const rows = UI.el("div", {}, accessRow());
     const error = UI.el("div", { className: "alert alert-error hidden" });
@@ -841,16 +1095,82 @@ function grantAccess(vault, principalId, perm) {
   });
 }
 
+document.getElementById("queueReqBtn")?.addEventListener("click", async () => {
+  const req = await UI.openDialog((close) => {
+    const vault = UI.el("input", { type: "text", id: "reqVault", placeholder: "e.g. app/prod", autocomplete: "off" });
+    vault.setAttribute("list", "knownVaults");
+    const action = UI.el(
+      "select",
+      { id: "reqAction" },
+      UI.el("option", { value: "add_member", textContent: "Add member" }),
+      UI.el("option", { value: "remove_member", textContent: "Remove member" })
+    );
+    const subjId = UI.el("input", { type: "text", id: "reqSubjectId", placeholder: "User ID (sdk_... or prn_...)" });
+    const subjName = UI.el("input", { type: "text", id: "reqSubjectName", placeholder: "Display name" });
+    const role = UI.el(
+      "select",
+      { id: "reqRole" },
+      UI.el("option", { value: "viewer", textContent: "Viewer" }),
+      UI.el("option", { value: "editor", textContent: "Editor" }),
+      UI.el("option", { value: "admin", textContent: "Admin" })
+    );
+    const error = UI.el("div", { className: "alert alert-error hidden" });
+    const submit = () => {
+      if (!vault.value.trim() || !subjId.value.trim() || !subjName.value.trim()) {
+        error.textContent = "Vault ID, subject user ID, and display name are required.";
+        error.classList.remove("hidden");
+        return;
+      }
+      return close({
+        vault_id: vault.value.trim(),
+        action: action.value,
+        subject_user_id: subjId.value.trim(),
+        subject_name: subjName.value.trim(),
+        role: role.value,
+      });
+    };
+    return [
+      UI.el("h2", { textContent: "Queue vault membership request" }),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqVault", textContent: "Vault ID" }), vault),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqAction", textContent: "Action" }), action),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqSubjectId", textContent: "Subject User ID" }), subjId),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqSubjectName", textContent: "Subject Name" }), subjName),
+      UI.el("div", { className: "field" }, UI.el("label", { htmlFor: "reqRole", textContent: "Vault role" }), role),
+      error,
+      UI.el("div", { className: "ui-dialog-actions" }, UI.button("Cancel", "btn-ghost", () => close(null)), UI.button("Queue request", "btn-primary", submit)),
+    ];
+  });
+  if (!req) return;
+  try {
+    await api("/api/v2/org/requests", { method: "POST", body: JSON.stringify(req) });
+    showBanner("ok", `Queued ${req.action} request for ${req.vault_id}.`);
+    await refreshAll();
+  } catch (err) { showBanner("err", err.message); }
+});
+
 document.getElementById("registerDeviceBtn").addEventListener("click", async () => {
   try {
-    await api("/api/v2/org/devices", {
+    const issueTokEl = document.getElementById("dIssueToken");
+    const issueToken = Boolean(issueTokEl?.checked);
+    const res = await api("/api/v2/org/devices", {
       method: "POST",
       body: JSON.stringify({
         device_id: document.getElementById("dId").value,
         principal_id: document.getElementById("dPrincipal").value,
         fingerprint: document.getElementById("dFp").value,
+        issue_token: issueToken,
       }),
     });
+    document.getElementById("dId").value = "";
+    document.getElementById("dFp").value = "";
+    if (issueTokEl) issueTokEl.checked = false;
+    if (res.token) {
+      await UI.showOnce({
+        title: "Device-bound token issued",
+        message: "This token is tied to the registered device and is shown once.",
+        value: `sinduk sync config set --server ${location.origin} --token ${res.token}`,
+      });
+    }
     showBanner("ok", "Device registered.");
     await refreshAll();
   } catch (err) { showBanner("err", err.message); }

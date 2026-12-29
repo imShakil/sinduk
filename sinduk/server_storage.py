@@ -442,6 +442,10 @@ class MetaStore(Protocol):
         """List pending or resolved vault requests."""
         ...
 
+    def list_all_requests(self, status: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        """List vault requests and join requests across all vaults in the organization."""
+        ...
+
     def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict[str, Any]:
         """Mark a vault request approved or rejected."""
         ...
@@ -2180,17 +2184,34 @@ class SQLiteMetaStore(_SQLiteConnMixin):
     def list_vault_requests(self, vault_id: str, status: str | None = None) -> list[dict[str, Any]]:
         safe_vault = validate_vault_id(vault_id)
         with self._conn() as conn:
-            if status:
-                rows = conn.execute(
+            rows = (
+                conn.execute(
                     "SELECT * FROM vault_requests WHERE vault_id = ? AND status = ? ORDER BY created_at DESC",
                     (safe_vault, status),
                 ).fetchall()
-            else:
-                rows = conn.execute(
+                if status
+                else conn.execute(
                     "SELECT * FROM vault_requests WHERE vault_id = ? ORDER BY created_at DESC",
                     (safe_vault,),
                 ).fetchall()
+            )
             return [dict(r) for r in rows]
+
+    def list_all_requests(self, status: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        with self._conn() as conn:
+            if status:
+                v_rows = conn.execute(
+                    "SELECT * FROM vault_requests WHERE status = ? ORDER BY created_at DESC",
+                    (status,),
+                ).fetchall()
+                j_rows = conn.execute(
+                    "SELECT * FROM join_requests WHERE status = ? ORDER BY created_at DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                v_rows = conn.execute("SELECT * FROM vault_requests ORDER BY created_at DESC").fetchall()
+                j_rows = conn.execute("SELECT * FROM join_requests ORDER BY created_at DESC").fetchall()
+            return {"vault_requests": [dict(r) for r in v_rows], "join_requests": [dict(r) for r in j_rows]}
 
     def resolve_vault_request(self, vault_id: str, request_id: str, status: str, resolved_by: str) -> dict[str, Any]:
         if status not in ("approved", "rejected"):
