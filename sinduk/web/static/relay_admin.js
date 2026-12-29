@@ -16,6 +16,7 @@ let me = {};
 let cachedOffboarding = [];
 let cachedRequests = {};
 let cachedWebhooks = [];
+let cachedGithubRules = [];
 let cachedInvites = [];
 let auditTotal = 0;
 let webhookEvents = null;
@@ -627,6 +628,7 @@ const SOURCES = {
   vaults: { load: () => api("/api/v2/org/vaults"), store: (d) => { cachedVaults = d.vaults || []; } },
   requests: { load: () => api("/api/v2/org/requests"), store: (d) => { cachedRequests = d; } },
   tokens: { load: () => api("/api/v2/org/tokens"), store: (d) => { cachedTokens = d.tokens || []; } },
+  github: { load: () => api("/api/v2/org/github-rules"), store: (d) => { cachedGithubRules = d.rules || []; } },
   webhooks: {
     load: () => api("/api/v2/org/webhooks"),
     store: (d) => { cachedWebhooks = d.webhooks || []; webhookEvents = d.supported_events; },
@@ -662,6 +664,7 @@ function renderAll() {
     cntVaults: cachedVaults.length,
     cntTokens: cachedTokens.length,
     cntWebhooks: cachedWebhooks.length,
+    cntGithub: cachedGithubRules.length,
     cntAudit: auditTotal,
     cntSends: cachedSends.length,
   };
@@ -674,6 +677,7 @@ function renderAll() {
   renderRequests(cachedRequests, canManageOrg);
   renderTokens(cachedTokens, canManageOrg);
   renderWebhooks(cachedWebhooks, canManageOrg);
+  renderGithubRules(cachedGithubRules, canManageOrg);
   renderAudit();
   renderServerPanel(cachedSends, canManageOrg);
 }
@@ -725,6 +729,7 @@ function endSession(kind, message) {
   cachedRequests = {};
   cachedTokens = [];
   cachedWebhooks = [];
+  cachedGithubRules = [];
   cachedInvites = [];
   auditTotal = 0;
   cachedAudit = [];
@@ -752,6 +757,7 @@ function setConsolePermissions(canManage) {
   const manageControls = [
     "addPrincipalBtn",
     "addMachineBtn",
+    "addGithubBtn",
     "queueReqBtn",
     "issueTokenBtn",
     "addWebhookBtn",
@@ -814,6 +820,40 @@ function renderTokens(tokens, canManage) {
       ])
     )
   );
+}
+
+function renderGithubRules(rules, canManage) {
+  const body = document.getElementById("githubBody");
+  if (!rules.length) {
+    body.replaceChildren(emptyRow(6, "No repositories yet."));
+    return;
+  }
+  fillTable(body,
+    rules.map((x) =>
+      makeRow([
+        textCell(x.repository, true),
+        textCell(x.ref.replace(/^refs\/heads\//, "") || "Any", true),
+        textCell(x.environment || "Any"),
+        textCell(x.principal_active ? x.principal_name : `${x.principal_name} (offboarded)`),
+        x.last_used_at ? timeCell(x.last_used_at) : textCell("Never"),
+        canManage ? actionCell("Remove", "btn-danger", () => removeGithubRule(x)) : textCell(""),
+      ])
+    )
+  );
+}
+
+async function removeGithubRule(rule) {
+  const confirmed = await UI.confirm({
+    title: `Remove ${rule.repository}?`,
+    message: `Its workflows can no longer sign in as ${rule.principal_name}. Sessions from GitHub end now.`,
+    confirmLabel: "Remove",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await api("/api/v2/org/github-rules/" + encodeURIComponent(rule.id), { method: "DELETE" });
+    await refreshAfter(`Removed ${rule.repository}.`, "github", "tokens");
+  } catch (err) { showBanner("err", err.message); }
 }
 
 function webhookActionsCell(hook, canManage) {
@@ -1471,8 +1511,8 @@ async function grantAll(principalId, access) {
   return failed;
 }
 
-async function finishAdding(name, failed, done) {
-  await refreshAfter(failed.length ? "" : done, "people", "acls", "vaults", "tokens");
+async function finishAdding(name, failed, done, ...alsoChanged) {
+  await refreshAfter(failed.length ? "" : done, "people", "acls", "vaults", "tokens", ...alsoChanged);
   if (failed.length) showBanner("err", `Added ${name}, but not everything worked. ` + failed.join("; "));
 }
 
@@ -1516,6 +1556,63 @@ document.getElementById("addPrincipalBtn").addEventListener("click", async () =>
   } catch (err) { showBanner("err", err.message); }
 });
 
+/** The repository, branch and environment that may sign in. read() returns null after showing what is wrong. */
+function githubFields(errorEl) {
+  const text = (id, placeholder) => UI.el("input", { type: "text", id, placeholder, autocomplete: "off", spellcheck: false });
+  const repository = text("ghRepository", "owner/name");
+  const ref = text("ghRef", "Any, or e.g. main or refs/tags/v*");
+  const environment = text("ghEnvironment", "Any, or e.g. production");
+  const field = UI.el("div", {},
+    dialogField("ghRepository", "GitHub repository", repository),
+    dialogField("ghRef", "Branch or tag", ref),
+    dialogField("ghEnvironment", "GitHub environment", environment),
+    UI.el("p", { textContent: "Without a branch or environment, anyone who can push to the repository can use it." }));
+  field.read = () => {
+    if (!cachedAuthMethods.github_actions) {
+      showDialogError(errorEl, "Set SINDUK_PUBLIC_URL on the relay first, then refresh this page.", repository);
+      return null;
+    }
+    if (!/^[^\s/]+\/[^\s/]+$/.test(repository.value.trim())) {
+      showDialogError(errorEl, "Enter the repository as owner/name.", repository);
+      return null;
+    }
+    return { repository: repository.value.trim(), ref: ref.value.trim(), environment: environment.value.trim() };
+  };
+  return field;
+}
+
+function addGithubRule(principalId, github) {
+  return api("/api/v2/org/github-rules", { method: "POST", body: JSON.stringify({ principal_id: principalId, ...github }) });
+}
+
+const GITHUB_NEXT_STEP = "Give its job the permission 'id-token: write' and leave out the relay token.";
+
+document.getElementById("addGithubBtn").addEventListener("click", async () => {
+  const machines = cachedPeople.filter((x) => x.active && x.kind === "machine" && x.org_role === "machine");
+  if (!machines.length) return UI.notify("Add a machine first", "A repository signs in as a machine. Use Add machine under People, and choose GitHub Actions there.");
+  const rule = await UI.openDialog((close) => {
+    const machine = buildSelectEl("ghMachine", machines.map((x) => [x.id, personLabel(x, machines)]));
+    const error = UI.el("div", { className: "alert alert-error hidden" });
+    const github = githubFields(error);
+    const submit = () => {
+      const read = github.read();
+      if (read) close({ principalId: machine.value, github: read });
+    };
+    return [
+      UI.el("h2", { textContent: "Allow a repository" }),
+      dialogField("ghMachine", "Signs in as", machine),
+      github,
+      error,
+      dialogActions(close, "Allow", submit),
+    ];
+  });
+  if (!rule) return;
+  try {
+    await addGithubRule(rule.principalId, rule.github);
+    await refreshAfter(`${rule.github.repository} can sign in. ${GITHUB_NEXT_STEP}`, "github");
+  } catch (err) { showBanner("err", err.message); }
+});
+
 function askNewMachine() {
   return UI.openDialog((close) => {
     const name = UI.el("input", { type: "text", id: "machineName", placeholder: "e.g. ci-prod", autocomplete: "off" });
@@ -1525,18 +1622,32 @@ function askNewMachine() {
     ], String(90 * DAY));
     const cidrs = UI.el("input", { type: "text", id: "machineCidrs", placeholder: "Any address, or e.g. 10.0.0.0/8", autocomplete: "off" });
     const error = UI.el("div", { className: "alert alert-error hidden" });
+    const connect = buildSelectEl("machineConnect", [["token", "An access token"], ["github", "GitHub Actions, without a token"]]);
+    const tokenFields = UI.el("div", {},
+      dialogField("machineTtl", "Token expires after", ttl),
+      dialogField("machineCidrs", "Allowed IP ranges (optional)", cidrs));
+    const github = githubFields(error);
+    const showChoice = () => {
+      tokenFields.classList.toggle("hidden", connect.value !== "token");
+      github.classList.toggle("hidden", connect.value !== "github");
+    };
+    connect.addEventListener("change", showChoice);
+    showChoice();
     const submit = () => {
       if (!name.value.trim()) return showDialogError(error, "Enter a name.", name);
-      return close({ name: name.value.trim(), access: vaults.read(), ttl: ttl.value, cidrs: cidrs.value.trim() });
+      const repo = connect.value === "github" ? github.read() : undefined;
+      if (repo === null) return undefined;
+      return close({ name: name.value.trim(), access: vaults.read(), ttl: ttl.value, cidrs: cidrs.value.trim(), github: repo });
     };
     name.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
     return [
       UI.el("h2", { textContent: "Add a machine" }),
-      UI.el("p", { textContent: "A CI job or server that connects with its own token." }),
+      UI.el("p", { textContent: "A CI job or server with its own access." }),
       dialogField("machineName", "Name", name),
       vaults,
-      dialogField("machineTtl", "Token expires after", ttl),
-      dialogField("machineCidrs", "Allowed IP ranges (optional)", cidrs),
+      dialogField("machineConnect", "How it connects", connect),
+      tokenFields,
+      github,
       error,
       dialogActions(close, "Add machine", submit),
     ];
@@ -1552,6 +1663,10 @@ document.getElementById("addMachineBtn").addEventListener("click", async () => {
       body: JSON.stringify({ name: machine.name, kind: "machine", org_role: "machine", issue_token: false }),
     });
     const failed = await grantAll(principal.id, machine.access);
+    if (machine.github) {
+      await addGithubRule(principal.id, machine.github).catch((err) => failed.push(`GitHub Actions: ${err.message}`));
+      return await finishAdding(machine.name, failed, `Added ${machine.name}. ${GITHUB_NEXT_STEP} A vault admin must also create its key in the vault's Team dialog.`, "github");
+    }
     const body = { principal_id: principal.id, label: `machine:${machine.name}`, allowed_cidrs: machine.cidrs };
     if (machine.ttl) body.ttl_seconds = Number(machine.ttl);
     try {

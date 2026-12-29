@@ -486,6 +486,59 @@ def org_token_revoke(token_id: str, server_url: str | None, token: str | None):
     click.echo(f"🚫 Revoked token {tok.get('id', token_id)} ({tok.get('name', '')}).")
 
 
+@org.group("github")
+def org_github():
+    """Let GitHub Actions workflows sign in as a machine, without a stored token."""
+
+
+@org_github.command("list")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_github_list(server_url: str | None, token: str | None):
+    """List the repositories that may sign in, and as which machine."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    rules = _handle_response(requests.get(f"{base_url}/api/v2/org/github-rules", headers=headers, timeout=15))["rules"]
+    if not rules:
+        click.echo("(No GitHub Actions rules found)")
+    for r in rules:
+        click.echo(
+            f"{r['id']}  {r['repository']}  ref={r['ref'] or 'any'}  environment={r['environment'] or 'any'}  "
+            f"machine={r['principal_name']}"
+        )
+
+
+@org_github.command("add")
+@click.argument("principal_id")
+@click.argument("repository")
+@click.option("--ref", default="", help="Branch, or a full ref such as 'refs/tags/v*'. Default: any.")
+@click.option("--environment", default="", help="GitHub environment the job must use. Default: any.")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_github_add(
+    principal_id: str, repository: str, ref: str, environment: str, server_url: str | None, token: str | None
+):
+    """Let workflows of REPOSITORY (owner/name) sign in as the machine PRINCIPAL_ID."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    payload = {"principal_id": principal_id, "repository": repository, "ref": ref, "environment": environment}
+    resp = requests.post(f"{base_url}/api/v2/org/github-rules", json=payload, headers=headers, timeout=15)
+    rule = _handle_response(resp)["rule"]
+    click.echo(f"✅ {rule['repository']} can sign in as {rule['principal_name']} (rule {rule['id']}).")
+    if not rule["ref"] and not rule["environment"]:
+        click.echo("⚠️  Any branch can use it. Limit it with --ref or --environment.")
+
+
+@org_github.command("remove")
+@click.argument("rule_id")
+@click.option("--server", "server_url", default=None, help=_OPT_SERVER_HELP)
+@click.option("--token", default=None, help=_OPT_TOKEN_HELP)
+def org_github_remove(rule_id: str, server_url: str | None, token: str | None):
+    """Remove a rule and end the sessions its machine got from GitHub."""
+    base_url, headers = _resolve_relay_client(server_url, token)
+    r_q = urllib.parse.quote(rule_id, safe="")
+    _handle_response(requests.delete(f"{base_url}/api/v2/org/github-rules/{r_q}", headers=headers, timeout=15))
+    click.echo(f"🚫 Removed rule {rule_id}.")
+
+
 @org.group("webhook")
 def org_webhook():
     """Manage metadata-only Relay webhooks."""

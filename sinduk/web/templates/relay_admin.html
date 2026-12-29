@@ -68,6 +68,9 @@
         <button type="button" class="nav-btn" data-tab="tokens">
           <i data-icon="key-round"></i><span>Tokens</span><span id="cntTokens" class="nav-count">0</span>
         </button>
+        <button type="button" class="nav-btn" data-tab="github">
+          <i data-icon="terminal"></i><span>GitHub Actions</span><span id="cntGithub" class="nav-count">0</span>
+        </button>
         <button type="button" class="nav-btn" data-tab="webhooks">
           <i data-icon="globe"></i><span>Webhooks</span><span id="cntWebhooks" class="nav-count">0</span>
         </button>
@@ -260,6 +263,20 @@
               <caption>Issued relay bearer tokens and status</caption>
               <thead><tr><th scope="col">Label</th><th scope="col">Principal</th><th scope="col">Auth</th><th scope="col">Allowed CIDRs</th><th scope="col">Expires</th><th scope="col">Status</th><th scope="col">ID</th><th scope="col" aria-label="Actions"></th></tr></thead>
               <tbody id="tokensBody"><tr><td colspan="8" class="empty">No tokens loaded.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="panel-github" class="card panel">
+          <div class="card-head">
+            <div><h2>GitHub Actions</h2><p>Repositories whose workflows sign in as a machine with GitHub's own identity, so no relay token is stored there.</p></div>
+            <div class="card-tools"><button id="addGithubBtn" type="button" class="btn btn-primary btn-sm" disabled>Allow a repository</button></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <caption>Repositories that may sign in from GitHub Actions</caption>
+              <thead><tr><th scope="col">Repository</th><th scope="col">Branch or tag</th><th scope="col">Environment</th><th scope="col">Signs in as</th><th scope="col">Last used</th><th scope="col" aria-label="Actions"></th></tr></thead>
+              <tbody id="githubBody"><tr><td colspan="6" class="empty">No repositories yet.</td></tr></tbody>
             </table>
           </div>
         </section>

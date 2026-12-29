@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ""
   token:
-    description: "Sinduk Relay API bearer token (sets SINDUK_SYNC_TOKEN)."
+    description: "Relay token. Leave empty to sign in with the workflow's own identity (needs permissions: id-token: write)."
     required: false
     default: ""
   package-spec:
@@ -74,6 +74,10 @@ runs:
           ARGS+=(--project "$IN_PROJECT" --env "$IN_ENV")
         else
           echo "::error::Provide either 'vault' or both 'project' and 'env'."
+          exit 1
+        fi
+        if [ -n "$SINDUK_SYNC_SERVER" ] && [ -z "$SINDUK_SYNC_TOKEN" ] && [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::Add 'permissions: id-token: write' to this job to sign in to the relay, or pass 'token'."
           exit 1
         fi
         sinduk run "${ARGS[@]}" -- bash -c "$IN_COMMAND"

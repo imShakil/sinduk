@@ -2281,6 +2281,7 @@ def _register_auth_v2_routes(
                     "issuer": settings.oidc_issuer if settings.oidc_enabled else None,
                     "device_flow": settings.oidc_enabled,
                 },
+                "github_actions": bool(settings.public_url),
             }
         )
 
@@ -2372,5 +2373,8 @@ def register_v2_routes(
     from .server_invites import register_org_invite_routes  # uses the helpers above
 
     register_org_invite_routes(app, store, require_auth, settings)
+    from .server_github import register_github_routes
+
+    register_github_routes(app, store, require_auth, settings)
     _register_sends_v2_routes(app, store, require_auth)
     return store

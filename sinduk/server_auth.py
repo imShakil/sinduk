@@ -299,6 +299,7 @@ class OIDCClient:
     """Minimal OIDC Authorization Code + PKCE client backed by requests and cryptography."""
 
     _CACHE_TTL = 3600
+    REQUIRED_ENDPOINTS: tuple[str, ...] = ("authorization_endpoint", "token_endpoint", "jwks_uri")
 
     def __init__(self, settings: AuthSettings, session: requests.Session | None = None) -> None:
         self.settings = settings
@@ -318,7 +319,7 @@ class OIDCClient:
         resp = self.session.get(url, timeout=10)
         resp.raise_for_status()
         doc = resp.json()
-        for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+        for key in self.REQUIRED_ENDPOINTS:
             if not doc.get(key):
                 raise ValueError(f"OIDC discovery document missing '{key}'")
         with self._lock:
@@ -389,12 +390,20 @@ class OIDCClient:
 
     def verify_id_token(self, id_token: str, expected_nonce: str, now: int | None = None) -> dict[str, Any]:
         """Verify ID token signature, issuer, audience, expiration, and nonce."""
+        claims = self.verify_signed_claims(id_token)
+        self._validate_claims(claims, expected_nonce=expected_nonce, now=now)
+        return claims
+
+    def verify_signed_claims(self, id_token: str) -> dict[str, Any]:
+        """The token's claims, if the issuer signed them. The claims themselves are not checked yet."""
         parts = id_token.split(".")
         if len(parts) != 3:
             raise ValueError("Malformed JWT id_token")
         header_b64, payload_b64, sig_b64 = parts
         header = json.loads(_b64u_decode(header_b64).decode("utf-8"))
         claims = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
+        if not isinstance(header, dict) or not isinstance(claims, dict):
+            raise ValueError("Malformed JWT id_token")
 
         alg = header.get("alg", "")
         kid = header.get("kid")
@@ -413,8 +422,6 @@ class OIDCClient:
             _verify_jwt_signature(signing_input, signature, alg, pub_key)
         except InvalidSignature as exc:
             raise ValueError("Invalid id_token signature") from exc
-
-        self._validate_claims(claims, expected_nonce=expected_nonce, now=now)
         return claims
 
     def _validate_issuer(self, claims: dict[str, Any]) -> None:
@@ -438,7 +445,8 @@ class OIDCClient:
         if aud != cid:
             raise ValueError("id_token audience mismatch")
 
-    def _validate_claims(self, claims: dict[str, Any], expected_nonce: str, now: int | None = None) -> None:
+    def validate_standard_claims(self, claims: dict[str, Any], now: int | None = None) -> None:
+        """Check who issued the token, for whom, and that it is valid now."""
         current = int(time.time()) if now is None else now
         self._validate_issuer(claims)
         self._validate_audience(claims)
@@ -450,6 +458,8 @@ class OIDCClient:
         if nbf is not None and int(nbf) > current + 60:
             raise ValueError("id_token not yet valid")
 
+    def _validate_claims(self, claims: dict[str, Any], expected_nonce: str, now: int | None = None) -> None:
+        self.validate_standard_claims(claims, now=now)
         nonce = str(claims.get("nonce", ""))
         if not expected_nonce or not hmac.compare_digest(nonce, expected_nonce):
             raise ValueError("id_token nonce mismatch")

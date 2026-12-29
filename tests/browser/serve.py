@@ -7,6 +7,7 @@ import threading
 if not os.path.exists(os.path.join(os.environ["HOME"], ".sinduk-browser-test")):
     sys.exit("Refusing to run: start this through run.sh, which sets up a throwaway HOME.")
 
+os.environ["SINDUK_PUBLIC_URL"] = "http://127.0.0.1:58480"
 os.environ["SINDUK_WEB_HOST"], os.environ["SINDUK_WEB_PORT"] = "127.0.0.1", "58471"
 
 from sinduk.server import SyncServerDB, create_sync_server_app  # noqa: E402

@@ -10,7 +10,8 @@ from typing import Any
 from .envops import extract_injectable_value, parse_env_file, resolve_env_interpolation
 from .exporters import _safe_env_key
 from .store import SecretStore
-from .sync_client import RelayTransport, resolve_server_params
+from .github_login import resolve_relay_access
+from .sync_client import RelayTransport
 from .trust_store import check_pinned_genesis, load_trust, save_trust
 from .vault import VaultManager, get_user_identity, linked_device_id, load_identity_keys
 from .core.bundle import decode_and_verify_bundle_v2
@@ -86,7 +87,6 @@ def _collect_sdk_rows(
     from .exporters import collect_personal_export_rows, collect_vault_export_rows
 
     machine = get_machine_identity_from_env()
-    resolved_server, resolved_token = resolve_server_params(server_url, token)
     if target_vault and machine is not None:
         fernet = None
         store = None
@@ -99,6 +99,7 @@ def _collect_sdk_rows(
     if not target_vault:
         return collect_personal_export_rows(store)
 
+    resolved_server, resolved_token = resolve_relay_access(server_url, token)
     explicit_remote = bool(server_url or os.environ.get("SINDUK_SYNC_SERVER"))
     if resolved_server and resolved_token and (explicit_remote or VaultManager().get_vault(target_vault) is None):
         return _load_relay_rows_sdk(target_vault, resolved_server, resolved_token, fernet=fernet)
