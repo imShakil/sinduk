@@ -272,7 +272,7 @@ Features in the Local Web UI:
 - **Rich Items, 2FA & Organization:** Store **Note** items alongside Password/Token/SSH, attach folders, tags, multiple URIs, expiration dates, and TOTP seeds (live 30s countdown & copy in View modal; CLI: `sinduk get <label> --totp`, `sinduk list --folder ... --tag ...`).
 - **Vault Health & Passphrase Generator:** Run `sinduk generate --passphrase`, `sinduk doctor [--hibp]`, or click **Health** in the Local Web UI (HIBP breach checks are opt-in and transmit only the 5-character SHA-1 prefix).
 - **Revision History & Soft-Delete Trash:** Roll back Personal Store or team vault secrets (`sinduk history` / `sinduk rollback` or **History** in the View modal), and restore or purge soft-deleted Personal Store items (`sinduk trash list|restore|purge` or **Trash** in the sidebar).
-- **📥 Request Inbox:** Inside a team vault, open the Team modal to review pending `add_member` / `remove_member` requests, verify safety codes, and click **Approve & Sign** (which wraps keys or removes members + rotates the vault key).
+- **📥 Request Inbox:** Inside a team vault, open the Team modal to review pending join, `add_member` and `remove_member` requests (including those waiting on the relay), compare safety codes, and click **Approve & Sign** (which wraps keys or removes members + rotates the vault key).
 
 ---
 
@@ -310,7 +310,8 @@ This revokes the device, rotates keys in every affected vault, and cuts off its 
    Bob's relay tokens are revoked immediately (`HTTP 401`), and offboarding status becomes `offboarding pending`.
    `--user-id` is Bob's vault identity (`sdk_…`, shown by `sinduk team vault-info <vault>`); the relay needs it to check the removal.
 2. **Cryptographic removal & rotation (Vault Admin):**
-   Open `sinduk web` (or `sinduk team remove-member <vault> <user_id>`), approve the `remove_member` request in the **Request Inbox** (which rotates the vault key), and push (`sinduk sync push <vault>`).
+   In `sinduk web`, open the vault's **Team → Request Inbox**, check which member the removal is for and click **Approve & Sign**. This removes them, rotates the vault key and syncs. Seeing the relay's requests needs relay **Owner** access to that vault, or an org admin account.
+   Or from a terminal: `sinduk team remove-member <vault> <user_id>`, then `sinduk sync push <vault>`.
    The relay marks a vault done only when the pushed Bundle v2 carries a signed `remove_member` for Bob followed by `rotate_key`, in the same vault (same genesis) it held when offboarding started. Approving or rejecting relay requests proves nothing. When every vault is proven, the status becomes `completed`.
    For vaults that cannot carry that proof (for example a vault that was never pushed), an org admin can force completion; it is then recorded as `completed_unverified`.
 

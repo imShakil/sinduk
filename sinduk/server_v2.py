@@ -1648,7 +1648,14 @@ def _handle_list_vault_requests(store: SyncServerV2Store, vault_id: str):
     if not (_can_read_org_metadata(identity) or _can_manage_vault_acl(store, vault_id, identity)):
         return jsonify({"error": _ERR_FORBIDDEN}), 403
     status = request.args.get("status")
-    return jsonify({"requests": store.list_vault_requests(vault_id, status=status)})
+    rows = store.list_vault_requests(vault_id, status=status)
+    for row in rows:
+        if row["action"] == "remove_member":
+            # Offboarding files requests under the relay principal; a vault knows people by their sdk_ user id
+            subject = row["subject_user_id"]
+            principal = store.get_principal(subject) or {}
+            row["member_user_id"] = principal.get("sinduk_user_id") or (subject if subject.startswith("sdk_") else "")
+    return jsonify({"requests": rows})
 
 
 def _handle_resolve_vault_request(store: SyncServerV2Store, vault_id: str, request_id: str):

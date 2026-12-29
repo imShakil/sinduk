@@ -677,9 +677,17 @@ async function refreshInboxBadge() {
   if (!badge || !S.currentVault) return;
   try {
     const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox?status=pending`);
+    const vault = S.currentVault;
+    const showCount = (count) => {
+      badge.textContent = String(count);
+      badge.classList.toggle('hidden', count === 0);
+    };
     const count = (res?.requests || []).length;
-    badge.textContent = String(count);
-    badge.classList.toggle('hidden', count === 0);
+    showCount(count);
+    // Not awaited: opening a vault must not wait for the relay
+    void api('GET', `/api/vaults/${encodeURIComponent(vault)}/relay-requests`).then(relay => {
+      if (vault === S.currentVault) showCount(count + (relay?.requests || []).length);
+    });
   } catch (_) {
     badge.classList.add('hidden');
   }
@@ -3282,15 +3290,94 @@ async function openTeamModal() {
   await loadVaultInbox();
 }
 
+const VAULT_ROLES = [['viewer', 'Viewer'], ['editor', 'Editor'], ['admin', 'Admin']];
+
+function relayRequestRow(r, members) {
+  const key = esc(`${r.kind}:${r.id}`);
+  const options = (items, selected) => items.map(([v, label]) =>
+    `<option value="${esc(v)}"${v === selected ? ' selected' : ''}>${esc(label)}</option>`).join('');
+  const removing = r.action === 'remove_member';
+  const picker = removing
+    ? options([['', 'Choose the member'], ...members.map(m => [m.user_id, m.name])], r.user_id)
+    : options(VAULT_ROLES, r.role);
+  const detail = removing
+    ? 'Removing a member also changes the vault key.'
+    : `Safety code: <code class="inline-code">${esc(r.safety_code)}</code>`;
+  return `
+    <div class="member-row relay-request">
+      <div>
+        <div><strong>${r.kind === 'join' ? 'Wants to join' : removing ? 'Remove' : 'Add'}</strong> · ${esc(r.name)}</div>
+        <div class="relay-request-detail">${r.problems.length ? `Don't approve: ${esc(r.problems.join('; '))}.` : detail}</div>
+      </div>
+      <div class="relay-request-actions">
+        ${r.problems.length ? '' : `
+        <select aria-label="${removing ? 'Member to remove' : 'Vault role'}" data-relay-pick="${key}">${picker}</select>
+        <button class="btn btn-primary btn-sm" data-click="approveRelayReq($id)" data-id="${key}">Approve &amp; Sign</button>`}
+        <button class="btn btn-danger btn-sm" data-click="rejectRelayReq($id)" data-id="${key}">Reject</button>
+      </div>
+    </div>`;
+}
+
+/** Requests waiting on the relay. Loaded after the local ones, as the relay may be slow or away. */
+async function loadRelayRequests() {
+  const list = document.getElementById('team-relay-list');
+  const vault = S.currentVault;
+  const res = await api('GET', `/api/vaults/${encodeURIComponent(vault)}/relay-requests`);
+  if (vault !== S.currentVault) return;
+  S.relayRequests = res?.requests || [];
+  list.innerHTML = res?.note
+    ? `<div class="relay-request-detail">Requests from the relay: ${esc(res.note)}</div>`
+    : S.relayRequests.map(r => relayRequestRow(r, res.members)).join('');
+  if (S.relayRequests.length && !S.localInboxCount) document.getElementById('team-inbox-list').innerHTML = '';
+}
+
+async function resolveRelayReq(key, verb, body) {
+  hide('team-msg');
+  const [kind, id] = key.split(':');
+  const res = await api('POST', `/api/vaults/${encodeURIComponent(S.currentVault)}/relay-requests/${kind}/${encodeURIComponent(id)}/${verb}`, body);
+  await loadTeamDetails();
+  await loadVaultInbox();
+  await refreshInboxBadge();
+  if (res?.error || !res) showMsg('team-msg', 'error', res?.error || 'The request could not be completed.');
+  return Boolean(res && !res.error);
+}
+
+async function approveRelayReq(key) {
+  const req = S.relayRequests.find(r => `${r.kind}:${r.id}` === key);
+  const pick = document.querySelector(`[data-relay-pick="${CSS.escape(key)}"]`);
+  if (!req || !pick) return;
+  const removing = req.action === 'remove_member';
+  if (removing && !pick.value) return showMsg('team-msg', 'error', 'Choose which member to remove.');
+  const chosen = pick.selectedOptions[0].textContent;
+  const confirmed = await UI.confirm(removing ? {
+    title: `Remove ${chosen}?`,
+    message: `They lose access to ${S.currentVault}, and the vault key changes. Replace any secrets they have seen.`,
+    confirmLabel: 'Remove and sign',
+    danger: true,
+  } : {
+    title: `Add ${req.name} as ${chosen.toLowerCase()}?`,
+    message: `Ask ${req.name} for their safety code in person or on a call. Continue only if it is exactly:\n\n${req.safety_code}`,
+    confirmLabel: 'The codes match',
+  });
+  if (!confirmed) return;
+  const body = removing ? { member_id: pick.value } : { fingerprint: req.fingerprint, role: pick.value };
+  if (await resolveRelayReq(key, 'approve', body)) showToast(removing ? `Removed ${chosen}` : `Added ${req.name}`);
+}
+
+async function rejectRelayReq(key) {
+  await resolveRelayReq(key, 'reject');
+}
+
 async function loadVaultInbox() {
   const list = document.getElementById('team-inbox-list');
   if (!list || !S.currentVault) return;
   try {
     const res = await api('GET', `/api/vaults/${encodeURIComponent(S.currentVault)}/inbox?status=pending`);
     const reqs = res?.requests || [];
+    S.localInboxCount = reqs.length;
     if (!reqs.length) {
       list.innerHTML = '<div class="muted" style="font-size:.85rem;padding:.5rem 0;">No pending requests in inbox.</div>';
-      return;
+      return await loadRelayRequests();
     }
     list.innerHTML = reqs.map(r => `
       <div class="member-row" style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.6rem 0;border-bottom:1px solid var(--border);">
@@ -3303,6 +3390,7 @@ async function loadVaultInbox() {
           <button class="btn btn-danger btn-sm" data-click="rejectInboxReq($id)" data-id="${esc(r.id)}">Reject</button>
         </div>
       </div>`).join('');
+    await loadRelayRequests();
   } catch (e) {
     list.innerHTML = `<div class="alert alert-error">${esc(e.message)}</div>`;
   }

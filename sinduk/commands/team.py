@@ -10,6 +10,7 @@ import datetime
 from ..vault import VaultManager, set_user_identity, get_user_identity
 from ..store import SecretStore
 from ..decorators import master_password_required
+from ..relay_requests import check_request_identity
 from ..log import get_logger
 
 logger = get_logger("sinduk.commands.team")
@@ -496,7 +497,7 @@ def team_invite(vault_name: str, server_url: str | None, token: str | None, ttl_
     vault_data = vm.get_vault(vault_name)
     if not vault_data:
         raise click.ClickException(f"Vault '{vault_name}' not found.")
-    vault_id = vault_data.get("vault_id") or vault_name
+    vault_id = vault_name  # the relay stores vaults, and who may use them, by name
 
     invite_id = str(uuid.uuid4())
     raw_secret, secret_hash = generate_invite_secret()
@@ -572,10 +573,7 @@ def team_requests(vault_name: str, server_url: str | None, token: str | None):
 
     res_url, res_token = _resolve_team_relay(server_url, token)
 
-    vm = VaultManager()
-    vault_data = vm.get_vault(vault_name)
-    vault_id = (vault_data.get("vault_id") if vault_data else None) or vault_name
-
+    vault_id = vault_name
     resp = requests.get(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
         f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/join-requests",
         params={"status": "pending"},
@@ -591,7 +589,7 @@ def team_requests(vault_name: str, server_url: str | None, token: str | None):
         return
     for r in reqs:
         try:
-            checked = _check_join_request(r)
+            checked = check_request_identity(r)
         except ValueError as e:
             click.echo(f"{r.get('id')}  ⛔ unreadable sinduk_id ({e}); don't approve")
             continue
@@ -611,7 +609,7 @@ def team_requests(vault_name: str, server_url: str | None, token: str | None):
 def _confirm_join_request(req: dict, expected_fp: str | None, safety_code: str | None):
     """Return the request's identity once it's verified and confirmed; raise ClickException otherwise."""
     try:
-        checked = _check_join_request(req)
+        checked = check_request_identity(req)
     except ValueError as e:
         raise click.ClickException(f"Request '{req.get('id')}' has an unreadable sinduk_id: {e}")
     ident = checked["identity"]
@@ -629,26 +627,6 @@ def _confirm_join_request(req: dict, expected_fp: str | None, safety_code: str |
     elif not click.confirm("Does this safety code match the one the requester sees?"):
         raise click.ClickException("Not approved.")
     return ident
-
-
-def _check_join_request(req: dict) -> dict:
-    """
-    Decode a relay join request locally (#150). The relay and requester control every field,
-    so the identity, name and safety code come only from the sinduk_id; other fields that
-    disagree with it are reported as problems.
-    """
-    import hashlib
-
-    from ..core.identity import decode_sinduk_id
-
-    ident = decode_sinduk_id(req.get("sinduk_id", ""))
-    problems = []
-    if req.get("safety_code") and req["safety_code"] != ident.safety_code:
-        problems.append("the relay's safety code doesn't match this sinduk_id")
-    if req.get("requester_user_id") and req["requester_user_id"] != ident.user_id:
-        problems.append("the relay's user id doesn't match this sinduk_id")
-    fingerprint = hashlib.sha256(req["sinduk_id"].strip().encode("utf-8")).hexdigest()[:16]
-    return {"identity": ident, "problems": problems, "fingerprint": fingerprint}
 
 
 @team.command("approve")
@@ -684,9 +662,7 @@ def team_approve(
     store = SecretStore()
     fernet = store.require_fernet()
     vm = VaultManager()
-    vault_data = vm.get_vault(vault_name)
-    vault_id = (vault_data.get("vault_id") if vault_data else None) or vault_name
-
+    vault_id = vault_name
     resp = requests.get(  # NOSONAR - pythonsecurity:S5144: CLI connects to user-configured relay URL
         f"{res_url}/api/v2/vaults/{urllib.parse.quote(vault_id, safe='')}/join-requests",
         params={"status": "pending"},
